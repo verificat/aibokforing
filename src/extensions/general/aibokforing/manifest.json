@@ -1,0 +1,20 @@
+{
+  "id": "aibokforing",
+  "sector": "general",
+  "exportName": "aibokforingBrandingExtension",
+  "entryPoint": "@/extensions/general/aibokforing",
+  "workspace": null,
+  "branding": true,
+  "requiredEnvVars": [],
+  "optionalEnvVars": [],
+  "npmDependencies": [],
+  "definition": {
+    "name": "Whitelabel AI Bokföring",
+    "category": "operations",
+    "icon": "Palette",
+    "dataPattern": "core",
+    "readsCoreTables": [],
+    "description": "Whitelabel for AI Bokföring",
+    "longDescription": "All customizations for AI Bokföring."
+  }
+}
