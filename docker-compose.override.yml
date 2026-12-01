@@ -1,0 +1,18 @@
+# AI Bokföring: build our own image, with the aibokforing branding extension,
+# instead of pulling upstream's ghcr.io/erp-mafia/gnubok image (which has
+# upstream's extensions and branding baked in).
+#
+# Compose merges this file into docker-compose.yml automatically whenever no
+# -f flag is given, so a plain `docker compose up -d --build` uses it.
+# The Dockerfile copies docker/extensions.${EXTENSIONS_PRESET}.json over
+# extensions.config.json, so the extension list lives in
+# docker/extensions.aibokforing.json.
+services:
+  app:
+    image: aibokforing-app:local
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      args:
+        EXTENSIONS_PRESET: aibokforing
+    pull_policy: build
