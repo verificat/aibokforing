@@ -16,3 +16,9 @@ services:
       args:
         EXTENSIONS_PRESET: aibokforing
     pull_policy: build
+    environment:
+      # PORT in .env sets the HOST port ("127.0.0.1:${PORT}:3000"), but
+      # env_file: .env would also pass it into the container, where Next.js
+      # would listen on it instead of 3000, and the health check and port
+      # mapping (both 3000) would fail. environment: wins over env_file:.
+      PORT: "3000"
