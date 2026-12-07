@@ -20,6 +20,7 @@ import { isUuid } from '@/lib/invariants/uuid'
 import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-invoice-mode'
 import { isHandledElsewhere } from '@/lib/pending-operations/handled-elsewhere'
 import { closedByRefusalReason } from '@/lib/pending-operations/approval-refusal'
+import { batchInOneCurrency } from '@/lib/payments/orders/batch-currency'
 import { currencyForField } from './preview-facts'
 import { bankRowDocumentRef, proposalDocumentRef, type DocumentFileRef, type ProposalDocumentRef } from './proposal-document'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
@@ -356,17 +357,21 @@ export function postedVerifikat(previewData: unknown): Data[][] {
 // payment, the sum of a batch.
 const HEADLINE_KEYS = ['total', 'amount', 'transaction_amount', 'payment_amount', 'total_amount', 'tx_sum'] as const
 
-// Proposals that move no money and whose preview's `total` is a count: a
-// pairing of documents with verifikat states how many files it links, which
-// read as kronor would be a headline of "2 kr" for two files.
-const NO_AMOUNT_TYPES: ReadonlySet<string> = new Set(['link_documents_to_vouchers'])
+// Proposals that move no money, so a figure in their preview is never their
+// headline: a pairing of documents with verifikat states how many files it
+// links (read as kronor, "2 kr" for two files), and removing an inbox item
+// states the amount read off its document to tell one item from another
+// (as a headline it read as something to book). That amount stays a line of
+// the proposal.
+const NO_AMOUNT_TYPES: ReadonlySet<string> = new Set(['link_documents_to_vouchers', 'delete_inbox_item'])
 
 /**
  * The headline number of a proposal: the amount its preview states, else the
  * debit total of the verifikat it posts (always SEK). Null when it names no
- * amount (a new customer, a pairing of documents). `currency` is null when the
- * preview names some other field's currency only: the figure then shows
- * without a unit.
+ * amount (a new customer, a pairing of documents), and when the sum of a batch
+ * would add up amounts in more than one currency (batchInOneCurrency): each
+ * line states its own. `currency` is null when the preview names some other
+ * field's currency only: the figure then shows without a unit.
  */
 export function headlineAmount(
   op: Pick<PendingOperation, 'preview_data'> & Partial<Pick<PendingOperation, 'operation_type'>>,
@@ -375,7 +380,9 @@ export function headlineAmount(
   const data = record(op.preview_data)
   for (const key of HEADLINE_KEYS) {
     const value = finite(data[key])
-    if (value !== null) return { value, currency: currencyForField(key, data) }
+    if (value === null) continue
+    if (key === 'total_amount' && !batchInOneCurrency(data)) return null
+    return { value, currency: currencyForField(key, data) }
   }
   const stated = finite(data.total_debit)
   if (stated !== null) return { value: stated, currency: 'SEK' }

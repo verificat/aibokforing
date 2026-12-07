@@ -110,6 +110,38 @@ describe('preparePaymentOrders: a payment abroad', () => {
     vi.unstubAllEnvs()
   })
 
+  it('states no total in the dry run when a payment abroad sits beside kronor ones, and the total in one currency', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', COMPANY)
+    db.setTable('suppliers', { data: [SUPPLIER, ABROAD_CARD] })
+    const dryRun = async (invoices: Array<ReturnType<typeof invoice>>) => {
+      db.setTable('supplier_invoices', { data: invoices })
+      const result = await preparePaymentOrders(ctx, {
+        supplierInvoiceIds: invoices.map((row) => row.id),
+        cashAccountId: 'acct-1',
+        today: '2026-09-30',
+        dryRun: true,
+      })
+      if (!result.ok || !result.dryRun) throw new Error(`unexpected: ${JSON.stringify(result)}`)
+      return result.preview as { lines: Array<{ supplier_invoice_id: string; amount: number; currency: string }>; total_amount: number | null; currency: string }
+    }
+
+    // 737.50 kr and 130 EUR: 867.50 is an amount in neither currency.
+    const mixed = await dryRun([invoice('a'), eur])
+    expect(mixed.lines.map((line) => [line.supplier_invoice_id, line.amount, line.currency])).toEqual([
+      ['a', 737.5, 'SEK'],
+      ['e', 130, 'EUR'],
+    ])
+    expect(mixed.total_amount).toBeNull()
+
+    expect(await dryRun([invoice('a'), invoice('b', { remaining_amount: 1200.25 })])).toMatchObject({ total_amount: 1937.75, currency: 'SEK' })
+    const second = invoice('f', { supplier_id: 'sup-2', currency: 'EUR', remaining_amount: 70.1, exchange_rate: 11.3, payment_reference: 'RF18539007547034' })
+    expect(await dryRun([eur, second])).toMatchObject({
+      total_amount: 200.1,
+      currency: 'EUR',
+    })
+    vi.unstubAllEnvs()
+  })
+
   it('leaves it foreign_currency outside the pilot', async () => {
     vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', '')
     db.setTable('suppliers', { data: [ABROAD_CARD] })
@@ -435,7 +467,8 @@ describe('preparePaymentOrders', () => {
     expect(lines.map((l) => l.supplier_invoice_id)).toEqual(['a', 'b', 'c'])
     expect(lines[0]).toMatchObject({
       payee: { label: 'BG 5050-1055' },
-      reference: { type: 'message', value: 'F-a' },
+      // The reference that fails the OCR check is paid as the message, so it is the one the document states.
+      reference: { type: 'message', value: '4400112234' },
       document: {
         document_id: DOC,
         mime_type: 'application/pdf',
@@ -445,7 +478,7 @@ describe('preparePaymentOrders', () => {
         amount: 737.5,
         currency: 'SEK',
         due_date: '2026-10-20',
-        checks: { payee: 'differs', reference: 'differs' },
+        checks: { payee: 'differs', reference: 'same' },
       },
     })
     expect(lines[1]).toMatchObject({ document: { payee: 'BG 5050-1055', checks: { payee: 'same', reference: 'same' } } })

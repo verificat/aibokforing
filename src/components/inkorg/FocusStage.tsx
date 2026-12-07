@@ -13,7 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import type { InboxPurchaseCategory } from '@/lib/categories/inbox-purchase-category'
 import type { PurchaseCategoryAlternative } from '@/lib/categories/propose-purchase-category'
 import type { DocumentReading } from '@/lib/documents/reading/types'
-import type { BankMatch } from '@/lib/documents/inbox-bank-match'
+import type { BankMatch, BankMatchNoMatchReason } from '@/lib/documents/inbox-bank-match'
 import { inboxKindLabelKey, isOwnIssuedInvoice } from '@/lib/documents/inbox-kind'
 import { formatAccountWithName } from '@/lib/bookkeeping/client-account-names'
 import { shortDate, shortDateTime } from '@/lib/inkorg/dates'
@@ -45,6 +45,8 @@ interface ItemDetail {
   reading?: DocumentReading
   /** The bank row the Inkorg found when the document arrived (match on arrival), or null. */
   bank_match?: BankMatch | null
+  /** Why the bank check found none, while that still holds, or null. */
+  bank_match_no_match_reason?: BankMatchNoMatchReason | null
   /** The supplier card the reading matched, whose accounts the document's are checked against. */
   matched_supplier_id?: string | null
   /** The posted verifikat the same file sits on already, or null. */
@@ -163,8 +165,8 @@ export function FocusStage({
   ownerAccount?: string | null
   /** Back to the list, the item untouched: an answer that writes nothing. */
   onBack?: () => void
-  /** One click: the page holds the booking a moment (Ångra), then sends it. */
-  onBook?: (booking: OneClickBooking) => void
+  /** One click: the page holds the booking a moment (Ångra), then sends it; registersOnly: it books nothing (one-click-words.ts). */
+  onBook?: (booking: OneClickBooking, registersOnly: boolean) => void
   /** Bumped when a one-click booking came back refused for its date: the editor opens, prefilled. */
   openEditor?: number | null
   /** False for a read-only member: every answer and edit is locked. */
@@ -230,9 +232,12 @@ export function FocusStage({
   ]
   const metaParts = metaFacts.filter((part): part is { text: string; sender?: boolean } => Boolean(part.text))
 
-  // The company's own invoice bought nothing: no category is asked for.
+  // The company's own invoice bought nothing, and a letter about the skattekonto is no purchase: no category is asked for.
   const category =
-    item.extracted_data && !isOwnIssuedInvoice(item.extracted_data) && detail?.purchase_category !== undefined ? (
+    item.extracted_data &&
+    !isOwnIssuedInvoice(item.extracted_data) &&
+    decision.evidence?.kind !== 'tax_account' &&
+    detail?.purchase_category !== undefined ? (
       <PurchaseCategoryChip
         itemId={item.id}
         value={detail.purchase_category}
@@ -366,6 +371,7 @@ export function FocusStage({
             onBook={onBook}
             canWrite={canWrite}
             openEditor={openEditor}
+            noMatchReason={detail?.bank_match_no_match_reason ?? null}
           />
 
           <div className="border-t-hairline">

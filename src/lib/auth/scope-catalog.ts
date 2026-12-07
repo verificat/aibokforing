@@ -337,10 +337,14 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_create_customer:                 'customers:write',
   gnubok_update_customer:                 'customers:write',
   gnubok_merge_customers:                 'customers:write',
+  // Archive one customer or up to 200 under one approval (lib/customers/archive-many.ts).
+  gnubok_archive_customers:               'customers:write',
   // Articles (artikelregister)
   gnubok_list_articles:                   'articles:read',
   gnubok_create_article:                  'articles:write',
   gnubok_update_article:                  'articles:write',
+  // Deactivate one article or up to 200 under one approval (lib/articles/deactivate-many.ts).
+  gnubok_deactivate_articles:             'articles:write',
   // Invoices
   gnubok_list_invoices:                   'invoices:read',
   gnubok_get_invoice:                     'invoices:read',
@@ -353,6 +357,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_update_invoice:                  'invoices:draft',
   gnubok_delete_draft_invoice:            'invoices:write',
   gnubok_send_invoice:                    'invoices:write',
+  gnubok_bulk_send_invoices:              'invoices:write',
   gnubok_attach_invoice_underlag:         'invoices:write',
   gnubok_detach_invoice_underlag:         'invoices:write',
   gnubok_mark_invoice_as_paid:            'invoices:write',
@@ -446,6 +451,13 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_get_oss_underlag: 'reports:read',
   // Dröjsmålsränta per customer invoice (lib/operations/late-payment-interest.ts).
   gnubok_get_late_payment_interest: 'invoices:read',
+  gnubok_list_spend_connections: 'transactions:read',
+  gnubok_disconnect_spend_connection: 'companies:write',
+  gnubok_update_spend_settings: 'companies:write',
+  gnubok_list_spend_items: 'transactions:read',
+  gnubok_get_spend_item: 'transactions:read',
+  gnubok_book_spend_item: 'bookkeeping:write',
+  gnubok_book_spend_items: 'bookkeeping:write',
   // Collections (served while COLLECTIONS_ENABLED is set).
   gnubok_list_collection_candidates: 'invoices:read',
   gnubok_get_collection_case: 'invoices:read',
@@ -473,6 +485,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_agi_validate_huvuduppgift: 'compliance:read',
   // Operation registry, wave 3: documents, transactions, rättelse, filing.
   gnubok_delete_document: 'documents:write',
+  gnubok_strike_document_link: 'documents:write',
   gnubok_set_document_type: 'documents:write',
   gnubok_detach_document_from_transaction: 'transactions:write',
   gnubok_delete_inbox_item: 'documents:write',
@@ -498,6 +511,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_commit_k3_transition: 'bookkeeping:write',
   gnubok_redate_entry: 'bookkeeping:write',
   gnubok_mark_no_document_required: 'bookkeeping:write',
+  gnubok_mark_no_document_required_by_filter: 'bookkeeping:write',
   gnubok_get_rattelse_log: 'reports:read',
   gnubok_get_ink2_declaration: 'reports:read',
   gnubok_get_ink3_underlag: 'reports:read',
@@ -525,6 +539,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_complete_deadline: 'bookkeeping:write',
   // Remove a deadline from the list (lib/deadlines/removal.ts), the scope of ticking one off.
   gnubok_delete_deadline: 'bookkeeping:write',
+  // Add a deadline by hand (lib/deadlines/creation.ts), the scope of ticking one off.
+  gnubok_create_deadline: 'bookkeeping:write',
   // Rename, pause, resume or always review a learned booking rule (lib/operations/counterparty-templates.ts).
   gnubok_rename_counterparty_template: 'bookkeeping:write',
   gnubok_update_counterparty_template: 'bookkeeping:write',
@@ -541,6 +557,10 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_delete_payslip_line: 'payroll:write',
   gnubok_correct_salary_run: 'payroll:write',
   gnubok_mark_salary_run_paid: 'payroll:write',
+  // The review step's adjustment of skatt and avgifter (lib/operations/salary-run-adjustment.ts).
+  gnubok_set_payslip_adjustment: 'payroll:write',
+  // A salary run's net pay as draft bank payments (lib/operations/salary-run-bank-payment.ts).
+  gnubok_prepare_salary_payments: 'payroll:write',
   gnubok_list_salary_payment_files: 'payroll:read',
   // Fora's monthly report, summary only (lib/operations/salary-fora-report.ts).
   gnubok_get_fora_report: 'payroll:read',
@@ -586,6 +606,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_list_company_roles: 'companies:read',
   gnubok_add_company_role: 'companies:write',
   gnubok_end_company_role: 'companies:write',
+  gnubok_correct_company_role: 'companies:write',
+  gnubok_remove_company_role: 'companies:write',
   gnubok_set_signatory_rule: 'companies:write',
   gnubok_get_beneficial_owners: 'companies:read',
   gnubok_confirm_beneficial_owners: 'companies:write',
@@ -596,6 +618,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_book_dividend: 'bookkeeping:write',
   gnubok_pay_dividend: 'bookkeeping:write',
   gnubok_cancel_dividend: 'bookkeeping:write',
+  gnubok_record_ledger_dividend: 'companies:write',
   gnubok_create_shareholder_contribution: 'bookkeeping:write',
   gnubok_create_capital_change: 'companies:write',
   gnubok_book_capital_change: 'bookkeeping:write',

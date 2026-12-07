@@ -377,13 +377,114 @@ describe('mapOrderToWebshopRow', () => {
     expect(mapOrderToWebshopRow(connection, 's', makeOrder({ total: '0.00' }))).toEqual([])
   })
 
-  it('captures the billing country uppercased', () => {
+  it('stores the billing country, uppercased, for an order placed without a shipping line', () => {
     const rows = mapOrderToWebshopRow(
       connection,
       's',
       makeOrder({ billing: { first_name: 'A', last_name: 'B', country: 'dk' } }),
     )
-    expect(rows[0].customer_country).toBe('DK')
+    expect(rows[0]).toMatchObject({
+      customer_country: 'DK',
+      customer_country_taxed: true,
+      customer_address_country: 'DK',
+    })
+  })
+
+  it('stores where the goods go as the country, and keeps the billing country for the invoice customer', () => {
+    // Billed in Sweden, shipped to Germany: a distance sale taxed in Germany.
+    const [row] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'de' },
+        shipping_lines: [{ method_title: 'DHL', total: '80.00', total_tax: '20.00' }],
+      }),
+    )
+    expect(row).toMatchObject({
+      customer_country: 'DE',
+      customer_country_taxed: true,
+      customer_address_country: 'SE',
+    })
+
+    // Billed in Germany, shipped to a Swedish address: taxed in Sweden.
+    const [home] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'DE' },
+        shipping: { country: 'SE' },
+        shipping_lines: [{ method_title: 'Postnord', total: '0.00', total_tax: '0.00' }],
+      }),
+    )
+    expect(home.customer_country).toBe('SE')
+    expect(home.customer_address_country).toBe('DE')
+  })
+
+  it('never guesses the billing country for goods with a shipping line but no address (a local pickup)', () => {
+    const [row] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'DK' },
+        shipping: { country: '' },
+        shipping_lines: [{ method_title: 'Hämta i butik', total: '0.00', total_tax: '0.00' }],
+      }),
+    )
+    expect(row.customer_country).toBeNull()
+    expect(row.customer_country_taxed).toBe(true)
+    expect(row.customer_address_country).toBe('DK')
+  })
+
+  it('never takes the copied address of an order picked up with WooCommerce\'s pickup method', () => {
+    // The classic checkout copies billing into shipping, so a German billing
+    // address shows up as the shipping country of a pickup in Sweden.
+    // legacy_local_pickup: core's own list (woocommerce_local_pickup_methods) names it too.
+    for (const method_id of ['local_pickup', 'pickup_location', 'legacy_local_pickup']) {
+      const [row] = mapOrderToWebshopRow(
+        connection,
+        's',
+        makeOrder({
+          billing: { first_name: 'A', country: 'DE' },
+          shipping: { country: 'DE' },
+          shipping_lines: [{ method_id, method_title: 'Hämta i butik', total: '0.00', total_tax: '0.00' }],
+        }),
+      )
+      expect(row.customer_country).toBeNull()
+      expect(row.customer_country_taxed).toBe(true)
+      expect(row.customer_address_country).toBe('DE')
+    }
+
+    // A pickup line beside a line that ships: the shipping address counts.
+    const [mixed] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'DE' },
+        shipping_lines: [
+          { method_id: 'local_pickup', total: '0.00', total_tax: '0.00' },
+          { method_id: 'flat_rate', method_title: 'DHL', total: '80.00', total_tax: '20.00' },
+        ],
+      }),
+    )
+    expect(mixed.customer_country).toBe('DE')
+  })
+
+  it('gives a refund row its order\'s country and reading', () => {
+    const [refundRow] = mapRefundToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'FI' },
+        shipping_lines: [{ method_title: 'Posti', total: '80.00', total_tax: '20.00' }],
+      }),
+      { id: 79, amount: '250.00', reason: 'Retur', date_created_gmt: '2026-08-03T10:00:00' },
+    )
+    expect(refundRow.customer_country).toBe('FI')
+    expect(refundRow.customer_country_taxed).toBe(true)
+    expect(refundRow.customer_address_country).toBeUndefined()
   })
 
   it('captures the billing address for the invoice customer, trimmed, blank as null', () => {

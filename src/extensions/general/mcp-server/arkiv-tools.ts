@@ -28,6 +28,7 @@ import { getVoucherLinks, toCompactLinks } from '@/lib/links/voucher-links'
 import { readLinksPart } from '@/lib/documents/read/document-detail'
 import { readTransactionWithVouchers } from '@/lib/transactions/read-with-vouchers'
 import { documentLedgerLinks, invoiceLinks, readSkattekontoRow, supplierInvoiceLinks, transactionLinks, verifikatBookedRecords, type RecordLink } from '@/lib/links/record-links'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
 const receiptLog = createLogger('mcp-get-record')
 
@@ -229,7 +230,7 @@ interface Deps {
     companyId: string,
     userId: string,
     operationType: string,
-    title: string,
+    title: StagedTitle,
     params: Record<string, unknown>,
     previewData: Record<string, unknown>,
     actor?: ActorContext,
@@ -1212,7 +1213,7 @@ export function createArkivTools(deps: Deps): McpTool[] {
         properties: {
           type: {
             type: 'string',
-            description: 'A doc_type (receipt, supplier_invoice, agreement.loan...) or a folder: agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other, untyped.',
+            description: 'A doc_type (receipt, supplier_invoice, agreement.loan...) or a folder: agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other, untyped.',
           },
           uploaded_from: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Uploaded on or after this date.' },
           uploaded_to: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$', description: 'Uploaded on or before this date.' },
@@ -1374,7 +1375,7 @@ export function createArkivTools(deps: Deps): McpTool[] {
           companyId,
           userId,
           'arkiv_propose_fact',
-          `Faktum: ${def.label} = ${String(params.value)}`,
+          stagedTitle('arkiv_propose_fact')`Faktum: ${def.label} = ${String(params.value)}`,
           params,
           {
             predicate: def.label,

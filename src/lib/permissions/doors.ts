@@ -305,13 +305,17 @@ export const OPERATION_DOORS: Readonly<Record<string, DoorSpec>> = Object.freeze
   'employees.recurring-lines.update': PAYROLL_RECORD,
   'employees.recurring-lines.delete': PAYROLL_RECORD,
   'employees.worked-days.upsert': PAYROLL_RECORD,
+  // The körjournal: logging a trip records underlag, like the session route
+  // and log_mileage_trip.
+  'mileage-trips.create': PAYROLL_RECORD,
   'employees.worked-days.delete': PAYROLL_RECORD,
   // Filings and moms.
   'agi-filings.mark': TAX,
-  // A tick on a reminder, or its removal, changes no books, like the
-  // dashboard's /api/deadlines.
+  // A tick on a reminder, its removal or a new one changes no books, like
+  // the dashboard's /api/deadlines.
   'deadlines.complete': BOOK_HOUSE,
   'deadlines.delete': BOOK_HOUSE,
+  'deadlines.create': BOOK_HOUSE,
   'vat-filings.mark': TAX,
   'vat-filings.unmark': TAX,
   'vat-check-reviews.mark': TAX_RECORD,
@@ -461,12 +465,11 @@ export const PENDING_TYPE_DOORS: Readonly<Record<string, DoorSpec>> = Object.fre
   create_invoice: INVOICING,
   update_invoice: INVOICING,
   create_invoice_from_sales_order: INVOICING,
-  create_recurring_schedule: INVOICING,
-  update_recurring_schedule: INVOICING,
   convert_invoice: INVOICING,
   credit_invoice: INVOICING,
   delete_draft_invoice: INVOICING,
   send_invoice: INVOICING,
+  bulk_send_invoices: INVOICING,
   mark_invoice_paid: INVOICING,
   mark_invoice_sent: INVOICING,
   link_invoice_voucher: INVOICING,
@@ -483,6 +486,7 @@ export const PENDING_TYPE_DOORS: Readonly<Record<string, DoorSpec>> = Object.fre
   delete_asset: BOOK_RECORD,
   dispose_asset: BOOK,
   arkiv_propose_fact: BOOK_HOUSE,
+  remember_fact: BOOK_HOUSE,
   link_document_to_voucher: BOOK_HOUSE,
   link_documents_to_vouchers: BOOK_HOUSE,
   create_transaction: BOOK,
@@ -649,6 +653,9 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/settings/registered-office': SETTINGS,
     '/api/settings/collections': SETTINGS,
     '/api/settings/data-sharing': SETTINGS,
+    '/api/settings/agent-memory': SETTINGS,
+    // Whether Accounted's question agent may ask the company (lib/questions/consent.ts).
+    '/api/settings/agent-questions': SETTINGS,
     '/api/settings/skattekonto-account': SETTINGS,
     'POST /api/settings/skattekonto-account/transfer-draft': PAYMENTS,
     '/api/settings/booking-templates': BOOK_RECORD,
@@ -752,6 +759,13 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/pos-sales': BOOK_RECORD,
     'POST /api/pos-sales/fetch': BOOK_HOUSE,
     'POST /api/pos-sales/days/:id/book': BOOK,
+    // Kortköp (spend platforms through Accounted Connect), the same doors as
+    // the kassa: connecting, the accounts and disconnecting are records, the
+    // fetch is housekeeping, booking an expense posts its verifikat.
+    '/api/spend': BOOK_RECORD,
+    'POST /api/spend/fetch': BOOK_HOUSE,
+    'POST /api/spend/items/:id/book': BOOK,
+    'POST /api/spend/items/book': BOOK,
     '/api/webshop-orders': BOOK,
     'POST /api/webshop-orders/:id/create-invoice': INVOICING,
     // Reads a Kustom settlement file onto the Orders page; books nothing.
@@ -819,6 +833,9 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/salary': PAYROLL,
     '/api/salary/employees': PAYROLL_RECORD,
     '/api/salary/premium-rules': PAYROLL_RECORD,
+    // An employee's reported absence: approving registers payroll days,
+    // like POST /api/salary/employees/:id/absence.
+    '/api/salary/absence-requests': PAYROLL_RECORD,
     '/api/salary/runs/:id/payment': PAYMENTS,
     // The vacation liability method: requireAdmin today.
     'POST /api/salary/vacation-liability/method': SETTINGS,
@@ -855,6 +872,8 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'DELETE /api/extensions/ext/mail/connections': READER_HOUSE,
     '/api/extensions/ext/shopify': BOOK_HOUSE,
     '/api/extensions/ext/stripe': BOOK_HOUSE,
+    // Where the Stripe balance books: requireAdmin, as the ledger change of any account is owner/admin.
+    'PATCH /api/extensions/ext/stripe/balance-account': SETTINGS_LEDGER,
     '/api/extensions/ext/woocommerce': BOOK_HOUSE,
     '/api/extensions/ext/zettle': BOOK_HOUSE,
     '/api/extensions/ext/skatteverket': TAX,

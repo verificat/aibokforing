@@ -23,7 +23,7 @@ Returns the grant of the key that makes the request: `mode` (`live` or `test`), 
 - With `company_access` `all_memberships`, companies the user joins later become reachable too; an `allowlist` key never reaches a company outside its list, including one it creates with POST /companies.
 - A non-owner membership in a company whose multi-user plan has lapsed is refused on every call (403 with reason `multi_user_frozen`); this response does not show that state.
 - Archived companies are not listed, the same as GET /api/v1/companies.
-- A service account's key reaches only the account's company, and every write it makes is recorded under the account's name. When the sponsor stops being an owner or admin, the key is refused with 403 SERVICE_ACCOUNT_SUSPENDED, here too.
+- A service account's key reaches only the account's company, and every write it makes is recorded under the account's name. When the sponsor stops being an owner or admin, or the company is archived, the key is refused with 403 SERVICE_ACCOUNT_SUSPENDED, here too. Restoring the sponsor's role lifts only the first.
 - While the person responsible for the agent has paused it, every key of the agent is refused with 403 AGENT_PAUSED, here too. Tell the user; only that person can resume it, under Settings.
 
 Response `200`:
@@ -707,7 +707,8 @@ Peppol is part of the paid plans. For a company on a paid plan (or a trial with 
 - A company that already has access answers 409 PEPPOL_ACCESS_ALREADY_ENABLED; receiving is switched on with POST /peppol/registration, a higher cap through support.
 - A company whose Peppol the operators switched off answers 403 PEPPOL_ACCESS_DISABLED: getting it back goes through support.
 - wants_receiving=true is for owners and admins (it publishes the company in the Peppol directory): a member key gets 403 FORBIDDEN.
-- A company that cannot be a Peppol participant answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_REGISTRATION_PERSONAL_NUMBER for a sole trader identified by personnummer); nothing is recorded.
+- A company that cannot send answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_SENDER_GLN_REQUIRED for a sole trader without its own GLN: the user sends it to support, which adds it once it has checked that it is the firm's); nothing is recorded.
+- wants_receiving=true for a company that cannot register to receive (a sole trader) answers 422 PEPPOL_REGISTRATION_PERSONAL_NUMBER; ask without it to switch on sending.
 - plan_required=true means nothing was switched on: tell the user Peppol needs a paid plan (Inställningar > Abonnemang); it switches on by itself once they pay.
 
 | Parameter | In | Type | Required | Notes |
@@ -778,13 +779,13 @@ Example response `200`:
 **Read the company's Peppol receiving status: access grant, eligibility and registration.**
 `scope:companies:read · risk:low · idempotent`
 
-Whether this environment has an access point and whether it supports receiving, the company's Peppol access (sending cap, whether receiving is chosen), whether it needs a paid plan first (plan_required), whether the company can be registered at all (a 10-digit organisation number that is not a personnummer, a company name), and the registration of its participant id (0007 + org number) with its status and last error.
+Whether this environment has an access point and whether it supports receiving, the company's Peppol access (sending cap, whether receiving is chosen), whether it needs a paid plan first (plan_required), whether the company can use Peppol at all (participant: a 10-digit organisation number that is not a personnummer, or for a sole trader its own GLN, and a company name), whether it can also register to receive (receiving_participant: a legal person only), and the registration of its participant id (0007 + org number) with its status and last error.
 
 **Use when:** Before POST /peppol/registration, or to explain why the company does not receive e-invoices.
 **Do not use for:** Sending (GET /invoices/{id}/peppol checks an invoice) or reading received e-invoices (they arrive in the invoice inbox).
 
 **Pitfalls:**
-- participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means a sole trader identified by personnummer: it cannot be published in the Peppol directory.
+- participant.ok=false with PEPPOL_SENDER_GLN_REQUIRED means a sole trader (its org number is the owner's personnummer) without its own GLN: it sends e-invoices with the GLN as Peppol id, which Accounted support adds (peppol_gln, read-only in GET /settings) once it has checked that the GLN is the firm's. receiving_participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means it cannot register to receive: that would publish the personnummer in the Peppol directory.
 - registration.can_retry says whether registering again can help; a permanent verdict (e.g. CONNECTOR_PEPPOL_PARTICIPANT_TAKEN) needs support.
 - plan_required=true: the company has no Peppol yet and no paid plan. Peppol is switched on by itself within minutes of the company choosing a plan (or adding a card to its trial).
 
@@ -801,6 +802,7 @@ Response `200`:
     access: { status: "none" | "requested" | "enabled" | "disabled", send_enabled: boolean, receive_enabled?: boolean, max_sends: number | null, sent_count: number, remaining_sends: number | null },
     plan_required: boolean,
     participant: { ok: boolean, code: string | null },
+    receiving_participant: { ok: boolean, code: string | null },
     registration: { registration_id: string, provider: string, participant_scheme: string, participant_identifier: string, status: "pending" | "registered" | "failed" | "deregistered", registered_at: string | null, deregistered_at: string | null, last_error_code: string | null, stale_pending: boolean, can_retry: boolean, updated_at: string } | null
   },
   meta: {
@@ -835,6 +837,10 @@ Example response `200`:
     },
     "plan_required": false,
     "participant": {
+      "ok": true,
+      "code": null
+    },
+    "receiving_participant": {
       "ok": true,
       "code": null
     },
@@ -941,7 +947,7 @@ Returns every service account of the company, live ones first, then the revoked 
 
 **Pitfalls:**
 - Needs a person's key with service_accounts:manage, held by an owner or admin of the company. A service account's own key is refused (403 SERVICE_ACCOUNT_KEY_NOT_PERMITTED).
-- status suspended means the sponsor is no longer an owner or admin: the account's keys answer 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored.
+- status suspended means the sponsor is no longer an owner or admin, or the company is archived: the account's keys answer 403 SERVICE_ACCOUNT_SUSPENDED until that changes. Restoring the sponsor's role lifts only the first.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1003,7 +1009,7 @@ Creates a service account in the company: a non-human principal for an integrati
 **Do not use for:** Giving a person access (invite them to the company instead). Changing the sponsor or the name: revoke the account and create a new one.
 
 **Pitfalls:**
-- A service account can never do more than its sponsor: when the sponsor stops being an owner or admin, every key of the account is refused (403 SERVICE_ACCOUNT_SUSPENDED) until the role is restored.
+- A service account can never do more than its sponsor: when the sponsor stops being an owner or admin, every key of the account is refused (403 SERVICE_ACCOUNT_SUSPENDED) until the role is restored. While the company is archived its keys are refused with the same code, whatever the sponsor's role.
 - Names are unique among the company's live accounts (409 SERVICE_ACCOUNT_NAME_TAKEN); a revoked account frees its name.
 - At most 25 live service accounts per company (409 SERVICE_ACCOUNT_LIMIT).
 - Not available with a test key (403 TEST_KEY_WRITE_BLOCKED): there is no dry-run.
@@ -1175,7 +1181,7 @@ Creates a gnubok_sk_ key that acts as the service account: it reaches only the a
 - Each requested scope must be held by the calling key (403 SERVICE_ACCOUNT_SCOPE_NOT_HELD, details.not_held lists the rest).
 - A staging write scope together with pending_operations:approve needs acknowledge_sod: true (409 API_KEY_SOD_CONFLICT otherwise).
 - At most 5 live keys per account (409 SERVICE_ACCOUNT_KEY_LIMIT). A revoked account takes no new key (409 SERVICE_ACCOUNT_REVOKED); a suspended one neither (403 SERVICE_ACCOUNT_SUSPENDED).
-- When the sponsor stops being an owner or admin, the key is refused at every call with 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored.
+- When the sponsor stops being an owner or admin, the key is refused at every call with 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored. While the company is archived it is refused with the same code, whatever the role.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1429,7 +1435,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1469,6 +1477,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1490,6 +1499,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1503,6 +1513,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1518,6 +1529,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -1594,6 +1606,7 @@ Patches any subset of the non-legal company settings: contact and address, invoi
 - invoice_email_texts only accepts the placeholders {fakturanummer} {kundnamn} {förnamn} {företag} {förfallodatum} {belopp}.
 - reminder_days_level_1 < _2 < _3 must hold after the change (stored values fill in the ones not sent).
 - The booking engine reads default_voucher_series_per_source_type, not default_voucher_series: send the map to move bookings to another series.
+- receipt_voucher_series is the series of vouchers whose underlag is a receipt, whatever way they are booked; it is not a key of default_voucher_series_per_source_type. null or "" clears it.
 - salary_vacation_year_basis cannot change while open vacation balances exist.
 - Turning dimensions_enabled on also registers the dimension codes already on journal lines as archived registry values, as the settings page does; the warning DIMENSION_CODES_IMPORTED says how many.
 
@@ -1634,6 +1647,7 @@ Request body:
   invoice_payment_accounts?: Record<string, { bank_name?: string | null, clearing_number?: string | null | "", account_number?: string | null | "", bankgiro?: string | null | "", plusgiro?: string | null | "", swish?: string | null, iban?: string | null | "", bic?: string | null | "", bank_code?: string | null | "", foreign_account_number?: string | null | "" }>,
   invoice_prefix?: string | null,
   next_invoice_number?: number,
+  next_quote_number?: number,
   next_arrival_number?: number,
   invoice_default_days?: number,
   invoice_default_notes?: string | null,
@@ -1647,6 +1661,7 @@ Request body:
   invoice_qr_mode?: "auto" | "bank_app" | "swish" | "payment_link" | "none",
   invoice_show_logo?: boolean,
   invoice_show_article_number?: boolean,
+  invoice_show_project?: boolean,
   invoice_show_company_name?: boolean,
   invoice_company_name_position?: "header" | "footer",
   invoice_late_fee_text?: string | null,
@@ -1667,6 +1682,7 @@ Request body:
   invoice_font_family?: "Helvetica" | "Times-Roman" | "Courier" | "Source Sans 3" | "Source Serif 4" | "Custom",
   invoice_header_text?: string | null,
   invoice_footer_text?: string | null,
+  invoice_layout?: "standard" | "letter" | "centered",
   send_invoice_reminders?: boolean,
   reminder_days_level_1?: number,
   reminder_days_level_2?: number,
@@ -1681,6 +1697,7 @@ Request body:
   reminder_interest_rate_override?: number | null,
   default_voucher_series?: string,
   default_voucher_series_per_source_type?: Record<string, string>,
+  receipt_voucher_series?: string | null,
   voucher_series_labels?: Record<string, string>,
   sector_slug?: string | null,
   dimensions_enabled?: boolean,
@@ -1715,7 +1732,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1755,6 +1774,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1776,6 +1796,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1789,6 +1810,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1804,6 +1826,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -1903,7 +1926,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1943,6 +1968,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1964,6 +1990,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1977,6 +2004,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1992,6 +2020,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -2230,7 +2259,7 @@ Patches the settings that decide how the books are kept and declared: VAT regist
 - Saving regenerates the system tax deadlines for this year and next; completed deadlines keep their status.
 - preliminary_tax_first_due_date removes the open F-skatt deadlines due from today until its month; one already past due stays: remove it under Deadlines in the app or with accounted_delete_deadline.
 - vat_registered=true needs vat_number (SE + 12 digits) and moms_period, stored or sent.
-- vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled.
+- vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled; vat_registered=true turns off vat_small_business_exemption.
 - vat_taxable_base_over_40m requires moms_period=monthly; periodisk sammanställning requires VAT registration and EU trade.
 - An enskild firma must keep fiscal_year_start_month=1 (BFL 3 kap.).
 - aktiekapital and antal_aktier are set or cleared together.
@@ -2249,6 +2278,7 @@ Request body:
 {
   f_skatt?: boolean,
   vat_registered?: boolean,
+  vat_small_business_exemption?: boolean,
   vat_number?: string | null,
   moms_period?: "monthly" | "quarterly" | "yearly" | null,
   vat_taxable_base_over_40m?: boolean,
@@ -2296,7 +2326,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -2336,6 +2368,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -2357,6 +2390,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -2370,6 +2404,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -2385,6 +2420,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,

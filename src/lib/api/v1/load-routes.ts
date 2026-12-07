@@ -57,6 +57,7 @@ import '@/app/api/v1/companies/[companyId]/fiscal-periods/[id]/currency-revaluat
 import '@/app/api/v1/companies/[companyId]/documents/route'
 import '@/app/api/v1/companies/[companyId]/documents/[id]/download/route'
 import '@/app/api/v1/companies/[companyId]/documents/[id]/link/route'
+import '@/app/api/v1/companies/[companyId]/documents/[id]/strike/route'
 
 // Phase 2 PR-A: invoice + customer reads.
 import '@/app/api/v1/companies/[companyId]/invoices/route'
@@ -72,11 +73,17 @@ import '@/app/api/v1/companies/[companyId]/invoices/[id]/quote-status/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/cancel/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/link-credit-note/route'
 import '@/app/api/v1/companies/[companyId]/invoices/bulk-create/route'
+// Recurring invoice schedules (återkommande fakturor): list, create, change.
+import '@/app/api/v1/companies/[companyId]/recurring-invoice-schedules/route'
+import '@/app/api/v1/companies/[companyId]/recurring-invoice-schedules/[id]/route'
 // Phase 2 PR-B-3: invoice PDF + customer bulk-create.
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/pdf/route'
 // Underlag behind an invoice (accounted#42, lib/operations/invoice-underlag.ts).
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/underlag/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/underlag/[documentId]/route'
+// Files emailed with a draft invoice (lib/operations/invoice-attachments.ts).
+import '@/app/api/v1/companies/[companyId]/invoices/[id]/attachments/route'
+import '@/app/api/v1/companies/[companyId]/invoices/[id]/attachments/[documentId]/route'
 // Dröjsmålsränta per invoice: lib/operations/late-payment-interest.ts
 import '@/app/api/v1/companies/[companyId]/invoices/late-payment-interest/route'
 import '@/app/api/v1/companies/[companyId]/customers/bulk-create/route'
@@ -130,6 +137,10 @@ import '@/app/api/v1/companies/[companyId]/supplier-invoices/[id]/mark-paid/rout
 import '@/app/api/v1/companies/[companyId]/supplier-invoices/[id]/credit/route'
 // Självfaktura document (crm#1367).
 import '@/app/api/v1/companies/[companyId]/supplier-invoices/[id]/self-billing-pdf/route'
+import '@/app/api/v1/companies/[companyId]/supplier-invoices/self-billing-drafts/route'
+import '@/app/api/v1/companies/[companyId]/supplier-invoices/self-billing-drafts/[id]/route'
+import '@/app/api/v1/companies/[companyId]/supplier-invoices/self-billing-drafts/[id]/issue/route'
+import '@/app/api/v1/companies/[companyId]/supplier-invoices/self-billing-drafts/[id]/pdf/route'
 
 // Phase 5 PR-1: Payroll registers: employees + salary-runs CRUD.
 import '@/app/api/v1/companies/[companyId]/employees/route'
@@ -333,6 +344,7 @@ import '@/app/api/v1/companies/[companyId]/journal-entries/[id]/notes/route'
 import '@/app/api/v1/companies/[companyId]/journal-entries/[id]/no-document-required/route'
 import '@/app/api/v1/companies/[companyId]/journal-entries/[id]/rattelse-log/route'
 import '@/app/api/v1/companies/[companyId]/journal-entries/no-document-required/route'
+import '@/app/api/v1/companies/[companyId]/journal-entries/no-document-required/by-filter/route'
 import '@/app/api/v1/companies/[companyId]/reports/ink2/route'
 import '@/app/api/v1/companies/[companyId]/reports/ink2/sru/route'
 import '@/app/api/v1/companies/[companyId]/reports/ink3/route'
@@ -381,6 +393,15 @@ import '@/app/api/v1/companies/[companyId]/collections/settlements/[settlementId
 import '@/app/api/v1/companies/[companyId]/collections/payments/[paymentId]/book/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/collection/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/collection/actions/route'
+// Spend (company card and spend platforms through Accounted Connect): lib/operations/spend.ts
+import '@/app/api/v1/companies/[companyId]/spend/connections/route'
+import '@/app/api/v1/companies/[companyId]/spend/connections/[connectionId]/disconnect/route'
+import '@/app/api/v1/companies/[companyId]/spend/connections/[connectionId]/settings/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/book/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/book/route'
+import '@/app/api/v1/companies/[companyId]/spend/fetch/route'
 // Operation registry, wave 2: booking, payment files, utlägg, payroll.
 import '@/app/api/v1/companies/[companyId]/salary-runs/[id]/send-payslips/route'
 import '@/app/api/v1/companies/[companyId]/salary-runs/[id]/revert/route'
@@ -421,6 +442,8 @@ import '@/app/api/v1/companies/[companyId]/share-classes/route'
 import '@/app/api/v1/companies/[companyId]/share-classes/[id]/route'
 import '@/app/api/v1/companies/[companyId]/company-roles/route'
 import '@/app/api/v1/companies/[companyId]/company-roles/[id]/end/route'
+import '@/app/api/v1/companies/[companyId]/company-roles/[id]/correct/route'
+import '@/app/api/v1/companies/[companyId]/company-roles/[id]/route'
 import '@/app/api/v1/companies/[companyId]/signatory-rules/route'
 import '@/app/api/v1/companies/[companyId]/beneficial-owners/route'
 import '@/app/api/v1/companies/[companyId]/beneficial-owners/assessments/route'
@@ -476,6 +499,8 @@ import '@/app/api/v1/companies/[companyId]/expense-claims/payouts/route'
 import '@/app/api/v1/companies/[companyId]/deadlines/route'
 import '@/app/api/v1/companies/[companyId]/deadlines/[id]/complete/route'
 import '@/app/api/v1/companies/[companyId]/transactions/[id]/match-expense-payout/route'
+import '@/app/api/v1/companies/[companyId]/mileage-trips/route'
+import '@/app/api/v1/companies/[companyId]/mileage-trips/book/route'
 // Operation registry, wave 1: setup capabilities.
 import '@/app/api/v1/companies/[companyId]/cash-accounts/[id]/route'
 import '@/app/api/v1/companies/[companyId]/cash-accounts/[id]/set-primary/route'

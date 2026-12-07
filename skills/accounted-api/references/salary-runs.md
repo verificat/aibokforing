@@ -470,6 +470,7 @@ Creates 1-4 journal entries (1 if the run pays, withholds or expenses anything: 
 
 **Pitfalls:**
 - Run must be in `paid`: non-`paid` runs return 400 SALARY_RUN_BOOK_NOT_PAID.
+- An employee whose net pay is negative (net deductions larger than the pay) returns 400 SALARY_RUN_NEGATIVE_NET_PAY, naming each employee in details.reason; nothing is posted. The dry run answers the same.
 - payment_date must fall in an open fiscal period: locked period returns 400 PERIOD_LOCKED with `fiscal_period_id` and a hint of what unlock action is needed.
 - A run that pays out with a payment_date after today (Swedish calendar day) returns 422 SALARY_RUN_PAYMENT_DATE_AHEAD_UNCONFIRMED (details.payment_date) unless the body has confirm_payment_date_ahead: true: the salary verifikation credits the net pay to the bank account on payment_date. Confirm only when the salaries have gone out or the payment is scheduled in the bank; otherwise book on or after payment_date.
 - BFL 5 kap immutability: once `:book` succeeds the verifikationer cannot be edited or deleted. Corrections require `:correct` (Phase 5 PR-3) which does a storno-then-rebook.
@@ -1274,7 +1275,7 @@ Generates the arbetsgivardeklaration-på-individnivå XML for the run (HU sectio
 - Generating AGI from a `review`-status run risks submitting figures that will change at `:approve`. The dashboard allows this for flexibility; agents should prefer `approved+` unless an early-warning workflow specifically wants the preview.
 - Subsequent calls for the same period UPDATE the agi_declarations row (is_correction=true) and overwrite the XML, until it is filed: a run whose declaration carries its kvittens gets the stored, filed XML back and nothing is rewritten. The FK570 specifikationsnummer stays consistent per employee: different number = new record per Skatteverket spec.
 - AGI_PERIOD_CONFLICT (409): another live run is paid out in the same month, whether or not it already holds the declaration of the period. Runs are not combined into one declaration; details.other_salary_run_id names the other run. AGI_GENERATION_CONFLICT (409): the declaration changed while it was generated (another generation or a submission); retry.
-- AGI_INCOMPLETE_DATA returns 400 when company contact info is missing (org_number, contact name, phone, email). Fix via /settings/company before retrying.
+- AGI_INCOMPLETE_DATA (400): details.missing_fields names what is missing and error.message says only that. With details.reason company_data_missing it is the company's own data: organisationsnummer, kontaktperson (namn), telefon, e-post (the tax contact, settings tax_contact_name / tax_contact_phone / tax_contact_email). Fill those in and retry.
 - The XML content is räkenskapsinformation: BFL 7 kap retention applies. The agi_declarations row is never auto-deleted.
 
 | Parameter | In | Type | Required | Notes |
@@ -1740,7 +1741,7 @@ Response `200` (`application/pdf`).
 **Send a salary run in review back to draft so it can be edited.**
 `scope:payroll:write · risk:low · idempotent · dry-run · reversible`
 
-Moves the run from `review` to `draft`. Nothing is deleted or booked: the calculated figures stay on the run until it is recalculated, and payslip lines, employees and salaries become editable again. Run POST /salary-runs/{id}/calculate afterwards to get back to review. Idempotent. Dry-runnable.
+Moves the run from `review` to `draft`. Nothing is booked: the calculated figures stay on the run until it is recalculated, and payslip lines, employees and salaries become editable again. An AGI generated from the run in review that is only generated is deleted, since the recalculation (or a new payment date, which moves the redovisningsperiod) replaces its figures; one Skatteverket has, is signing or holds the underlag of, one exported as a file, and one the tax was paid from are left as they are. Run POST /salary-runs/{id}/calculate afterwards to get back to review. Idempotent. Dry-runnable.
 
 **Use when:** A calculated run needs a change before approval: a missing line, an employee added or removed, a corrected salary or absence in the deviation period.
 **Do not use for:** An approved run (POST /salary-runs/{id}/unapprove first) or a paid or booked run (POST /salary-runs/{id}/correct).
@@ -1890,14 +1891,14 @@ Example response `200`:
 **Recall the approval of a salary run (approved back to review).**
 `scope:payroll:write · risk:medium · idempotent · dry-run · reversible`
 
-Moves an approved run back to `review` and clears the approver, the AGI generation stamp and the payment-file tracking. A generated or exported AGI declaration that never reached Skatteverket is deleted, because its amounts may change. Refused once the AGI is being signed or has been filed: the period is then changed with a corrected AGI. A paid or booked run is never unapproved; it is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.
+Moves an approved run back to `review` and clears the approver, the AGI generation stamp and the payment-file tracking. A generated AGI declaration that never reached Skatteverket is deleted, because its amounts may change; one whose underlag Skatteverket holds, or that the tax was paid from, is kept. Refused once the AGI is being signed, has been filed or was exported as a file (which may have been filed by hand): the period is then changed with a corrected AGI. A paid or booked run is never unapproved; it is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.
 
 **Use when:** An approved run turns out wrong before it was paid and before the AGI was filed, and must be recalculated.
 **Do not use for:** A paid or booked run (POST /salary-runs/{id}/correct) or a period whose AGI was filed (file a corrected AGI).
 
 **Pitfalls:**
 - Only an `approved` run: anything else returns 400 SALARY_RUN_UNAPPROVE_NOT_APPROVED.
-- An AGI in pending_signature, submitted or accepted (or agi_submitted_at set) returns 409 SALARY_RUN_UNAPPROVE_AGI_FILED.
+- An AGI in pending_signature, exported, submitted or accepted (or agi_submitted_at set) returns 409 SALARY_RUN_UNAPPROVE_AGI_FILED.
 - A payment file generated for the run may already be with the bank: the API cannot know. Check before recalling, or salaries may be paid on the old amounts.
 - To edit the run afterwards, also revert it to draft (POST /salary-runs/{id}/revert).
 

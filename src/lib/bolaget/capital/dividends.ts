@@ -21,8 +21,13 @@
  *   recordLedgerDividend
  *                    the one-time "who received" step for a dividend booked
  *                    before the aktiebok existed: recipients and amounts
- *                    entered by hand against the 2898 payout already in the
- *                    ledger, so KU31 can be filed for it.
+ *                    against the 2898 payout already in the ledger, so KU31
+ *                    can be filed for it. listPayoutsAwaitingRecipients
+ *                    lists those payouts with the aktiebok's split as the
+ *                    start; the person confirms or changes it.
+ *                    recordLedgerPayout takes one such payout by its
+ *                    verifikat and starts where the step starts (the
+ *                    machine door).
  *
  * The functions take plain inputs, so a stämma decision (W2) or an owner
  * tax view (W4) can call them. Every write is dry-runnable; the dry run
@@ -36,8 +41,9 @@ import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { fetchEntryLines } from '@/lib/bookkeeping/entry-lines'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { roundOre, sumOre } from '@/lib/money'
+import { normalizeOrgNumber } from '@/lib/invariants/org-number'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
-import { ensureRegisterParty, loadRegisterParties, type PartyRef } from '../people'
+import { checkPartyRef, ensureRegisterParty, loadRegisterParties, loadRegisterPeople, matchRegisterPerson, PartyRefError, type PartyRef } from '../people'
 import { loadShareRegisterData } from '../share-register'
 import { HOLDING_KINDS, type RegisterParty } from '../types'
 import { splitDividend, type DistributionRow } from './dividend-math'
@@ -1113,6 +1119,129 @@ export async function listLedgerDividendPayouts(supabase: SupabaseClient, compan
   return unlinkedPayouts(supabase, companyId, `${year}-01-01`, `${year}-12-31`)
 }
 
+/**
+ * Of these posted verifikat, the ones whose credits are all on eget kapital
+ * (20xx): a decision undone by hand (D 2898 / K 2098), not money paid out.
+ */
+async function equityOnlyEntries(supabase: SupabaseClient, companyId: string, entryIds: readonly string[]): Promise<Set<string>> {
+  if (entryIds.length === 0) return new Set()
+  const lines = await fetchEntryLines<{ journal_entry_id: string; account_number: string }>({
+    supabase,
+    lineColumns: 'journal_entry_id, account_number, credit_amount',
+    filterEntries: (q) => q.eq('company_id', companyId).in('id', [...entryIds]),
+    filterLines: (q) => q.gt('credit_amount', 0),
+  })
+  const credited = new Map<string, string[]>()
+  for (const line of lines) credited.set(line.journal_entry_id, [...(credited.get(line.journal_entry_id) ?? []), line.account_number])
+  return new Set([...credited].filter(([, accounts]) => accounts.length > 0 && accounts.every((a) => a.startsWith('20'))).map(([id]) => id))
+}
+
+/** The most payouts searched for a set that pays a dividend together; past it only a payout of the whole amount is matched. */
+const MAX_PAYOUTS_SEARCHED = 12
+
+/**
+ * Of these payouts (in date order), the ones that pay `amount` to the öre:
+ * one payout of the whole amount when there is one (what the pay step
+ * links), else the first set adding up to it exactly, as a dividend paid
+ * with a transfer to each holder is. None when nothing adds up: such a
+ * payout pays no dividend in the register and waits for its recipients.
+ */
+function payoutsPaying(candidates: readonly LedgerPayout[], amount: number): Set<string> {
+  const whole = candidates.find((p) => p.amount === amount)
+  if (whole) return new Set([whole.journal_entry_id])
+  if (candidates.length > MAX_PAYOUTS_SEARCHED) return new Set()
+  const search = (from: number, rest: number): LedgerPayout[] | null => {
+    for (let i = from; i < candidates.length; i++) {
+      const payout = candidates[i]!
+      if (payout.amount === rest) return [payout]
+      if (payout.amount < rest) {
+        const more = search(i + 1, roundOre(rest - payout.amount))
+        if (more) return [payout, ...more]
+      }
+    }
+    return null
+  }
+  return new Set((search(0, amount) ?? []).map((p) => p.journal_entry_id))
+}
+
+/**
+ * The payouts of a year in the ledger that KU31 still lacks the recipients
+ * of: listLedgerDividendPayouts less a decision undone by hand (only eget
+ * kapital credited) and less what a dividend in the register pays, on or
+ * after its decision day: recording recipients for those would report the
+ * same money twice. A dividend names one payout verifikat when it is marked
+ * paid, but the bank feed books one per transfer, and a dividend is often
+ * paid with a transfer to each holder: what its own verifikat (none until
+ * it is paid) leaves of its amount is paid by the payouts that add up to it.
+ * Those are matched from its decision day on, across the years since, so a
+ * transfer that paid it in an earlier year is never matched again against
+ * one of this year.
+ */
+export async function payoutsAwaitingRecipients(
+  supabase: SupabaseClient,
+  companyId: string,
+  year: number,
+  dividends: ReadonlyArray<Pick<DividendRow, 'origin' | 'status' | 'decided_on' | 'total_amount' | 'payout_entry_id'>>,
+): Promise<LedgerPayout[]> {
+  const from = `${year}-01-01`
+  const to = `${year}-12-31`
+  // A record from the ledger names its own payout and no other.
+  const register = dividends.filter((d) => d.status !== 'cancelled' && d.origin !== 'ledger' && d.decided_on <= to)
+  const since = register.reduce((earliest, d) => (d.decided_on < earliest ? d.decided_on : earliest), from)
+  const payouts = await unlinkedPayouts(supabase, companyId, since, to)
+  if (!payouts.some((p) => p.entry_date >= from)) return []
+  const undone = await equityOnlyEntries(supabase, companyId, payouts.map((p) => p.journal_entry_id))
+  let left = payouts.filter((p) => !undone.has(p.journal_entry_id))
+  for (const d of register) {
+    const candidates = left.filter((p) => p.entry_date >= d.decided_on)
+    if (candidates.length === 0) continue
+    const own = d.payout_entry_id ? await payoutEntry(supabase, companyId, d.payout_entry_id) : null
+    const unpaid = roundOre(Number(d.total_amount) - (own?.debit ?? 0))
+    if (unpaid <= 0) continue
+    const paying = payoutsPaying(candidates, unpaid)
+    left = left.filter((p) => !paying.has(p.journal_entry_id))
+  }
+  return left.filter((p) => p.entry_date >= from)
+}
+
+/** Who received a payout, as the aktiebok splits it: where "who received" starts. */
+export interface LedgerRecipientSuggestion {
+  /** The aktiebok day the split rests on: the payout's day, or today when the aktiebok has no holders on it. */
+  as_of: string
+  rows: Array<{ party_id: string; name: string; share_count: number; amount: number }>
+}
+
+export interface LedgerPayoutAwaiting extends LedgerPayout {
+  suggestion: LedgerRecipientSuggestion
+}
+
+async function suggestLedgerRecipients(ctx: OperationContext, payout: LedgerPayout): Promise<LedgerRecipientSuggestion> {
+  const on = (day: string) =>
+    splitFromRegister(ctx, { recordDate: day, decidedOn: day, paymentDate: day, shareClassIds: null, amountPerShare: null, total: payout.amount })
+  let split = await on(payout.entry_date)
+  // An aktiebok set up after the payout has no holders on its day: today's holders are the better start.
+  if (split.rows.length === 0) split = await on(todayIsoStockholm())
+  return {
+    as_of: split.asOf,
+    rows: split.rows.map((r) => ({ party_id: r.party_id, name: split.parties.get(r.party_id)?.name ?? '', share_count: r.share_count, amount: r.amount })),
+  }
+}
+
+/**
+ * The payouts of a year awaiting recipients (payoutsAwaitingRecipients),
+ * each with the split the aktiebok gives it: the payout as a total over the
+ * holders' shares, in whole öre summing to the payout (splitDividend). A
+ * suggestion the person checks and changes before it is saved; no holders
+ * gives no rows.
+ */
+export async function listPayoutsAwaitingRecipients(ctx: OperationContext, year: number): Promise<LedgerPayoutAwaiting[]> {
+  const dividends = await loadDividends(ctx.supabase, ctx.companyId)
+  const payouts = await payoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year, dividends)
+  const out: LedgerPayoutAwaiting[] = []
+  for (const payout of payouts) out.push({ ...payout, suggestion: await suggestLedgerRecipients(ctx, payout) })
+  return out
+}
+
 export interface LedgerDividendInput {
   decided_on: string
   decided_by: DividendDecidedBy
@@ -1145,7 +1274,9 @@ export async function recordLedgerDividend(
   for (const entryId of [input.payout_entry_id, input.decision_entry_id].filter((id): id is string => Boolean(id))) {
     if (await entryTaken(ctx.supabase, ctx.companyId, entryId, null)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
   }
-  const total = sumOre(input.recipients.map((r) => r.amount))
+  // Checked as recorded: each amount to the öre, the distribution row it becomes.
+  const amounts = input.recipients.map((r) => roundOre(r.amount))
+  const total = sumOre(amounts)
   if (total !== roundOre(debit)) {
     return {
       ok: false,
@@ -1154,7 +1285,7 @@ export async function recordLedgerDividend(
       messageSv: `Mottagarnas belopp (${total} kr) stämmer inte med utbetalningen på 2898 (${debit} kr).`,
     }
   }
-  if (input.recipients.some((r) => !(r.amount > 0))) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Varje mottagare ska ha ett belopp över noll.' }
+  if (amounts.some((a) => !(a > 0))) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Varje mottagare ska ha ett belopp över noll.' }
 
   if (dryRun) {
     return {
@@ -1219,4 +1350,176 @@ export async function recordLedgerDividend(
     },
     created: true,
   }
+}
+
+export interface LedgerPayoutRecordInput {
+  /** The payout verifikat in the ledger (D 2898), one the "who received" step offers. */
+  payout_entry_id: string
+  decided_by: DividendDecidedBy
+  /** The payout's day when omitted, as the app's step starts. */
+  decided_on?: string | null
+  /**
+   * The day the dividend could be disposed of, whose year is the KU31
+   * inkomstår: the stämma day unless the stämma decided a later
+   * betalningsdag. Never in a year after the payout verifikat; the payout's
+   * day when omitted.
+   */
+  paid_on?: string | null
+  /** The aktiebok's split on the payout's day when omitted (listPayoutsAwaitingRecipients). */
+  recipients?: LedgerDividendInput['recipients'] | null
+  note?: string | null
+}
+
+/**
+ * The "who received" step for one payout, as a machine door stages it: the
+ * payout named by its verifikat, the days and the recipients starting where
+ * the app's step starts them (the payout's day, the aktiebok's split), then
+ * recordLedgerDividend. Only a payout the step offers is taken: not one
+ * already linked to a dividend, one that undoes a decision, or one an unpaid
+ * dividend in the register pays with its own pay step (recording recipients
+ * for it would report the same money twice). KU31 reports a dividend in the
+ * year of its payment_date (ku31.ts), the year it could be disposed of: the
+ * stämma day unless the stämma decided a later betalningsdag (Skatteverket,
+ * KU31; IL 42 kap. 12 §), and at the latest the day the money left. So the
+ * payment day may lie before the payout verifikat, back to the decision (a
+ * dividend decided in December and paid out in January is reported for
+ * December's year), but never in a year after it. The dry run checks every
+ * recipient the commit would register, once each, and previews each with its
+ * name, the payout's voucher and the stämma that decided.
+ */
+export async function recordLedgerPayout(
+  ctx: OperationContext,
+  input: LedgerPayoutRecordInput,
+  { dryRun }: { dryRun: boolean },
+): Promise<OperationOutcome<DividendCreated>> {
+  const entry = await payoutEntry(ctx.supabase, ctx.companyId, input.payout_entry_id)
+  if (entry === null || entry.debit <= 0) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+  const year = Number(entry.entry_date.slice(0, 4))
+  const payout = (await listPayoutsAwaitingRecipients(ctx, year)).find((p) => p.journal_entry_id === input.payout_entry_id)
+  if (!payout) {
+    if (await entryTaken(ctx.supabase, ctx.companyId, input.payout_entry_id, null)) return { ok: false, code: 'DIVIDEND_ENTRY_TAKEN' }
+    const unclaimed = await payoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year, [])
+    if (!unclaimed.some((p) => p.journal_entry_id === input.payout_entry_id)) return { ok: false, code: 'DIVIDEND_PAYOUT_ENTRY_INVALID' }
+    return {
+      ok: false,
+      code: 'DIVIDEND_ENTRY_TAKEN',
+      details: { register_dividend_unpaid: true },
+      messageSv: 'Utbetalningen betalar en utdelning i registret, ensam eller tillsammans med andra utbetalningar efter beslutet, och redovisas därifrån. Är utdelningen inte markerad som utbetald, markera den och koppla verifikatet där.',
+      messageEn: 'The payout pays a dividend in the register, alone or together with other payouts after the decision, and is reported from there. If that dividend is not marked paid, mark it paid and link this voucher there.',
+    }
+  }
+
+  const recipients: LedgerDividendInput['recipients'] =
+    input.recipients && input.recipients.length > 0
+      ? input.recipients
+      : payout.suggestion.rows.map((r) => ({ party_id: r.party_id, name: r.name, share_count: r.share_count, amount: r.amount }))
+  // Who each one is, before anything is staged: a party of this company, or
+  // a name the commit registers (never a personnummer, checkPartyRef).
+  const known = await loadRegisterParties(ctx.companyId, recipients.flatMap((r) => (r.party_id ? [r.party_id] : [])))
+  try {
+    for (const r of recipients) {
+      if (r.party_id && !known.has(r.party_id)) return { ok: false, code: 'BOLAGET_PARTY_NOT_FOUND' }
+      if (!r.party_id) checkPartyRef(r, 'mottagaren')
+    }
+  } catch (error) {
+    if (error instanceof PartyRefError) return { ok: false, code: error.code, messageSv: error.message }
+    throw error
+  }
+  const repeated = await repeatedRecipient(ctx, recipients, known)
+  if (repeated !== null) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      details: { recipient: repeated },
+      messageSv: `Samma mottagare finns med två gånger (${repeated}).`,
+      messageEn: `The same recipient is listed twice (${repeated}).`,
+    }
+  }
+  const named = recipients.map((r) => ({ ...r, name: (r.party_id ? known.get(r.party_id)?.name : null) ?? r.name ?? null }))
+
+  // A day before the decision is refused by recordLedgerDividend.
+  const paidOn = input.paid_on ?? payout.entry_date
+  if (paidOn.slice(0, 4) > payout.entry_date.slice(0, 4)) {
+    return {
+      ok: false,
+      code: 'BOLAGET_DATES_INVALID',
+      details: { paid_on: paidOn, payout_entry_date: payout.entry_date },
+      messageSv: `Utbetalningsdagen kan inte ligga ett senare år än utbetalningens verifikat (${payout.entry_date}): utdelningen kunde disponeras senast när den betalades ut, och det året avgör vilken KU31 den redovisas i.`,
+      messageEn: `The payment day cannot be in a later year than the payout's verifikat (${payout.entry_date}): the dividend could be disposed of when it was paid out at the latest, and that year decides which KU31 reports it.`,
+    }
+  }
+
+  const ledgerInput: LedgerDividendInput = {
+    decided_on: input.decided_on ?? payout.entry_date,
+    decided_by: input.decided_by,
+    paid_on: paidOn,
+    payout_entry_id: input.payout_entry_id,
+    recipients: named,
+    note: input.note ?? null,
+  }
+  let outcome: OperationOutcome<DividendCreated>
+  try {
+    outcome = await recordLedgerDividend(ctx, ledgerInput, { dryRun })
+  } catch (error) {
+    // A party removed or renamed between the preview and the approval.
+    if (error instanceof PartyRefError) return { ok: false, code: error.code, messageSv: error.message }
+    throw error
+  }
+  if (!outcome.ok || !outcome.dryRun) return outcome
+  return {
+    ok: true,
+    dryRun: true,
+    preview: {
+      ...outcome.preview,
+      voucher: payout.voucher,
+      decided_by: input.decided_by,
+      recipients: named.map((r) => ({
+        party_id: r.party_id ?? null,
+        name: r.name,
+        kind: r.kind ?? null,
+        org_number: r.org_number ?? null,
+        share_count: r.share_count ?? null,
+        amount: roundOre(r.amount),
+      })),
+    },
+  }
+}
+
+/**
+ * The first recipient the commit would register as somebody already in the
+ * list, by its name, or null when each is somebody else. Mirrors
+ * ensureRegisterParty in the commit's order, without writing: a party_id; a
+ * person's name matched against the register people and the names before it
+ * (matchRegisterPerson); a company's organisationsnummer, which ensure_party
+ * finds. A company without one is always new.
+ */
+async function repeatedRecipient(
+  ctx: OperationContext,
+  recipients: LedgerDividendInput['recipients'],
+  known: Map<string, RegisterParty>,
+): Promise<string | null> {
+  const isPerson = (r: PartyRef) => !r.party_id && r.kind !== 'company' && !r.org_number
+  const people = recipients.some(isPerson) ? await loadRegisterPeople(ctx.supabase, ctx.companyId) : []
+  const byOrg = new Map<string, string>()
+  for (const p of known.values()) {
+    const org = normalizeOrgNumber(p.org_number)
+    if (org) byOrg.set(org, p.party_id)
+  }
+  const seen = new Set<string>()
+  for (const [i, r] of recipients.entries()) {
+    let id: string
+    if (r.party_id) id = r.party_id
+    else if (isPerson(r)) {
+      const match = matchRegisterPerson(people, r.name ?? '')
+      id = match?.id ?? `new-person:${i}`
+      if (!match) people.push({ id, display_name: (r.name ?? '').trim() })
+    } else {
+      // ensure_party finds a company by a valid organisationsnummer only (createRegisterParty).
+      const org = normalizeOrgNumber(r.org_number)
+      id = org ? (byOrg.get(org) ?? `org:${org}`) : `new-company:${i}`
+    }
+    if (seen.has(id)) return (r.party_id ? known.get(r.party_id)?.name : null) ?? r.name ?? id
+    seen.add(id)
+  }
+  return null
 }

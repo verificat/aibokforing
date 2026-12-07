@@ -90,6 +90,16 @@ describe('readCompanyPayer', () => {
     expect(await readCompanyPayer(db.supabase as unknown as SupabaseClient, COMPANY)).toEqual({ kind: 'byra', teamName: 'Byrån AB' })
   })
 
+  it('names the byrå for a client it pays for on its own subscription, after its agreement ended', async () => {
+    // The team's manual grants ended; the company holds the byrå's grants itself.
+    const bySource = (chain: { method: string; args: unknown[] }[]) =>
+      chain.some((c) => c.method === 'eq' && c.args[0] === 'source' && c.args[1] === 'byra')
+        ? { data: [{ expires_at: '2027-01-04T00:00:00Z' }] }
+        : { data: [{ expires_at: '2026-01-01T00:00:00Z' }] }
+    const db = createTableMockSupabase({ ...byra, capability_grants: bySource })
+    expect(await readCompanyPayer(db.supabase as unknown as SupabaseClient, COMPANY)).toEqual({ kind: 'byra', teamName: 'Byrån AB' })
+  })
+
   it('has no payer for a byrå client whose agreement ended, nor for a sandbox', async () => {
     const ended = createTableMockSupabase({ ...byra, capability_grants: { data: [{ expires_at: '2026-01-01T00:00:00Z' }] } })
     expect(await readCompanyPayer(ended.supabase as unknown as SupabaseClient, COMPANY)).toBeNull()
@@ -164,6 +174,47 @@ describe('readAgreementCovered', () => {
     const db = createTableMockSupabase({ capability_grants: { data: null, error: { message: 'boom' } } })
     await expect(readAgreementCovered(db.supabase as unknown as SupabaseClient, ['c1'])).rejects.toThrow(/capability_grants read failed/)
   })
+
+  it('reads every grant of a hundred companies, past the 1000 rows one PostgREST answer holds', async () => {
+    const companies = Array.from({ length: 100 }, (_, i) => `c${String(i).padStart(3, '0')}`)
+    // In id order: eleven trial grants for each company first, then the one
+    // agreement grant that covers the last company.
+    const trial = companies.flatMap((company, c) =>
+      Array.from({ length: 11 }, (_, k) => ({ id: `g${String(c * 11 + k).padStart(5, '0')}`, company_id: company, capability_key: 'ai', source: 'trial', team_id: null, expires_at: null })),
+    )
+    const rows = [...trial, { id: 'g99999', company_id: 'c099', capability_key: 'ai', source: 'manual', team_id: null, expires_at: null }]
+    const ranges: Array<[number, number]> = []
+    const orders: unknown[][] = []
+    // PostgREST's max-rows: at most 1000 rows per answer, without an error;
+    // .range() picks the page.
+    const service = {
+      from: () => {
+        let range: [number, number] = [0, rows.length - 1]
+        const builder = {
+          select: () => builder,
+          in: () => builder,
+          order: (...args: unknown[]) => {
+            orders.push(args)
+            return builder
+          },
+          range: (from: number, to: number) => {
+            range = [from, to]
+            ranges.push(range)
+            return builder
+          },
+          then: (resolve: (value: unknown) => unknown, reject?: (reason: unknown) => unknown) =>
+            Promise.resolve({ data: rows.slice(range[0], Math.min(range[1] + 1, range[0] + 1000)), error: null }).then(resolve, reject),
+        }
+        return builder
+      },
+    }
+    expect(await readAgreementCovered(service as unknown as SupabaseClient, companies)).toEqual(new Set(['c099']))
+    expect(ranges).toEqual([
+      [0, 999],
+      [1000, 1999],
+    ])
+    expect(orders).toContainEqual(['id', { ascending: true }])
+  })
 })
 
 describe('readByraAgreements', () => {
@@ -175,6 +226,19 @@ describe('readByraAgreements', () => {
     })
     expect(await readByraAgreements(db.supabase as unknown as SupabaseClient, ['c1', 'c2', 'c3'])).toEqual(new Map([['c1', { teamId: 't1', teamName: 'Byrån AB' }]]))
     expect(db.findCalls('capability_grants', 'neq')).toContainEqual(['capability_key', 'multi_user'])
+  })
+
+  it('maps a client the byrå pays for on its own subscription to its byrå', async () => {
+    const bySource = (chain: { method: string; args: unknown[] }[]) =>
+      chain.some((c) => c.method === 'eq' && c.args[0] === 'source' && c.args[1] === 'byra')
+        ? { data: [{ company_id: 'c1', expires_at: '2027-01-04T00:00:00Z' }, { company_id: 'c4', expires_at: '2026-01-01T00:00:00Z' }] }
+        : { data: [] }
+    const db = createTableMockSupabase({
+      companies: { data: [{ id: 'c1', team_id: 't1' }, { id: 'c4', team_id: 't1' }] },
+      teams: { data: [{ id: 't1', name: 'Byrån AB', kind: 'byra' }] },
+      capability_grants: bySource,
+    })
+    expect(await readByraAgreements(db.supabase as unknown as SupabaseClient, ['c1', 'c4'])).toEqual(new Map([['c1', { teamId: 't1', teamName: 'Byrån AB' }]]))
   })
 
   it('throws on a failed read rather than bill a byrå client to nobody', async () => {

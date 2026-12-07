@@ -15,7 +15,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Whether a credit note is active: mocked so it takes no slot in the Supabase
 // mock; the read is pinned by lib/invoices/__tests__/active-credit-note.test.ts.
 const { mockHasActiveCreditNote } = vi.hoisted(() => ({ mockHasActiveCreditNote: vi.fn(async (..._args: unknown[]) => false) }))
-vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceHasActiveCreditNote: mockHasActiveCreditNote }))
+vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceCreditedInFull: mockHasActiveCreditNote }))
 import { createTableMockSupabase } from '@/tests/helpers'
 import { formatAmount } from '@/lib/utils'
 
@@ -230,6 +230,57 @@ describe('gnubok_mark_invoice_as_paid: the preview shows the entry the method bo
     expect(entry.lines.map((l) => l.account_number)).toEqual(['1930', '1510'])
     // The 1510 clearing needs no invoice rows.
     expect(findCalls('invoice_items', 'select')).toHaveLength(0)
+  })
+})
+
+/**
+ * An agent's payment landed in a series the approver did not
+ * expect, which showed only once it was posted. The preview names the series
+ * the engine numbers the payment in: the company's per-type setting, read
+ * through resolveDefaultSeriesForSource, as createDraftEntry does.
+ */
+describe('gnubok_mark_invoice_as_paid: the preview names the verifikationsserie', () => {
+  const SERIES = { default_voucher_series_per_source_type: { invoice_paid: 'C', invoice_cash_payment: 'K' } }
+  const stagePaid = async (mock: ReturnType<typeof setup>) =>
+    (await markPaid.execute(
+      { invoice_id: INVOICE_ID, payment_date: '2026-09-15' },
+      'company-1', 'user-1', mock.supabase as never, { type: 'api_key' } as never,
+    )) as { preview: Record<string, unknown>; next?: { description: string } }
+
+  it('faktureringsmetoden: the series the company gives a payment, to the agent and on the approval card', async () => {
+    const mock = setup({ accounting_method: 'accrual', ...SERIES }, sentInvoice({ journal_entry_id: 'je-issue' }))
+    const result = await stagePaid(mock)
+
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'C' })
+    expect(result.next?.description).toContain('as a verifikat in series C')
+    expect(stagedInsert(mock.findCall).preview_data.journal_entry_preview).toMatchObject({ voucher_series: 'C' })
+  })
+
+  it('kontantmetoden: the series of a cash payment, its own source type', async () => {
+    const result = await stagePaid(setup({ accounting_method: 'cash', ...SERIES }, sentInvoice()))
+    expect(result.preview.source_type).toBe('invoice_cash_payment')
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'K' })
+    expect(result.next?.description).toContain('series K')
+  })
+
+  it('a company without a per-type setting: A, as the engine falls back', async () => {
+    const result = await stagePaid(
+      setup({ accounting_method: 'accrual', default_voucher_series_per_source_type: null }, sentInvoice({ journal_entry_id: 'je-issue' })),
+    )
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'A' })
+  })
+
+  it('states no series when the setting cannot be read', async () => {
+    const mock = setup({ accounting_method: 'accrual' }, sentInvoice({ journal_entry_id: 'je-issue' }))
+    mock.setTable('company_settings', (chain) =>
+      chain.some((c) => c.method === 'select' && String(c.args[0]).includes('default_voucher_series_per_source_type'))
+        ? { data: null, error: { message: 'read failed' } }
+        : { data: { entity_type: 'enskild_firma', accounting_method: 'accrual', ...SELLER } },
+    )
+    const result = await stagePaid(mock)
+
+    expect(result.preview.journal_entry_preview).not.toHaveProperty('voucher_series')
+    expect(result.next?.description).not.toContain('series')
   })
 })
 

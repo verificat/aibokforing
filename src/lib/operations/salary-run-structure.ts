@@ -35,6 +35,7 @@ import { createPayslipLine, deletePayslipLine, type SalaryLineItemRow } from '@/
 import { isTextRow, normalizeTextRow, TEXT_ROW_MAX_LENGTH } from '@/lib/salary/text-rows'
 import { addEmployeeToRun, removeEmployeeFromRun } from '@/lib/salary/run-employees'
 import { defineOperation, type OperationOutcome } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const SALARY_RUN_ID = z.string().uuid().describe('The salary run (salary_run_id from gnubok_list_salary_runs).')
 const EMPLOYEE_ID = z
@@ -248,7 +249,7 @@ export const salaryRunsEmployeesAdd = defineOperation({
     keywords: ['lägg till anställd', 'anställd i lönekörning', 'ny anställd lönekörning', 'saknas i lönekörningen', 'timlön timmar'],
     stage: {
       pendingType: 'add_salary_run_employee',
-      title: () => 'Lägg till anställd i lönekörningen',
+      title: () => stagedTitle('add_salary_run_employee')`Lägg till anställd i lönekörningen`,
     },
   },
   run: async (ctx, { salary_run_id, employee_id, hours_worked }, { dryRun }) => {
@@ -335,7 +336,7 @@ export const salaryRunsEmployeesRemove = defineOperation({
     keywords: ['ta bort anställd', 'ta bort från lönekörning', 'ingen lön denna månad', 'tjänstledig hela månaden'],
     stage: {
       pendingType: 'remove_salary_run_employee',
-      title: () => 'Ta bort anställd från lönekörningen',
+      title: () => stagedTitle('remove_salary_run_employee')`Ta bort anställd från lönekörningen`,
     },
   },
   run: async (ctx, { salary_run_id, employee_id }, { dryRun }) => {
@@ -448,7 +449,7 @@ export const salaryRunsLinesCreate = defineOperation({
       'A 0 kr line is refused with VALIDATION_ERROR (details.field amount), also when the amount rounds to 0 at whole öre: every line but a text row needs a non-zero amount, except a vacation line carrying its days in quantity. For words without money use item_type text.',
       `A text row (item_type text): description is the whole row, at most ${TEXT_ROW_MAX_LENGTH} characters, line breaks become spaces. Omit amount (0 is accepted), quantity and unit_price, otherwise VALIDATION_ERROR. account_number is ignored: the row is stored with no account. A standing text on every payslip is a recurring line (gnubok_add_employee_recurring_line).`,
       'account_number is an override only: omit it and the line stores null and books on the account the booking resolves from item_type, the employee\'s employment_type and personnel_category (a company owner\'s bonus on "7220", an arbetare\'s on "7010", a tjänsteman\'s on "7210").',
-      'one_off_tax_percent is the percentage YOU verified against Skatteverket\'s engångsbelopp table for the employee\'s yearly income; it is never estimated. It is refused (VALIDATION_ERROR) on deductions, benefits, non-taxable rows and non-positive amounts. A valid jämkning decision on the employee overrides it. Equal percentages are summed before the öre are dropped, so splitting one bonus over two rows never changes the withholding.',
+      'one_off_tax_percent is the percentage YOU verified against Skatteverket\'s engångsbelopp table for the employee\'s yearly income; it is never estimated. It is refused (VALIDATION_ERROR) on deductions, benefits, non-taxable rows and non-positive amounts. A valid jämkning decision on the employee overrides it. Equal percentages are summed before the öre are dropped, so splitting one bonus over two rows never changes the withholding. Deductions larger than the rest of the taxable pay reduce the engångsbelopp before the percentage applies. When they do and the engångsbelopp carry more than one percentage, gnubok_calculate_salary_run refuses with VALIDATION_ERROR (details.reason one_off_tax_several_rates), unless no taxable pay is left: then every engångsbelopp becomes 0 and nothing is refused.',
       'vacation_category is only valid on item_type vacation (VALIDATION_ERROR otherwise) and vacation_saved_year only with category saved. Omitted category = paid. The vacation ledger splits the booked run\'s days by category: saved consumes the named origin year, or the oldest saved year first when omitted; unpaid and advance consume their own pools.',
       'A vacation line with days and no amount is priced by the calculation from the employee\'s vacation rule, on rows of its own (calculation_source vacation_pay, never edited by hand): sammalöneregeln a semestertillägg per paid day, procentregeln a semesterlöneavdrag plus the semesterlön from the previous year\'s payslips, unpaid days a deduction, advance days nothing. An amount on the line replaces that and is paid as entered: send one only when the agreement prices the days differently. A procentregeln base Accounted does not hold refuses the calculation with SALARY_RUN_VACATION_PAY_UNDETERMINED.',
       'Under sammalöneregeln the semesterlön of the variable pay (övertid, OB, bonus, provision) is accrued every run and paid after the semesterår by the calculation itself. A semesterersattning line does not change that unless it carries settles_variable_vacation_pay: true, which is the user\'s confirmation that a central kollektivavtal lets that semesterlön be paid with the salary (Semesterlagen 2 a § andra stycket); ask the user, never assume it. The line then counts as already paid: it lowers the accrual and the payout after the semesterår. Only on a positive semesterersattning line of an employee on sammalöneregeln (VALIDATION_ERROR otherwise), and on the same payslip as the variable pay it is for: gnubok_calculate_salary_run refuses with SALARY_RUN_VARIABLE_VACATION_PAY_WITH_SALARY_INVALID when it is more than that payslip\'s own variable pay earns. The confirmation is logged, and it cannot be changed by an update: delete the line and add it again.',
@@ -548,14 +549,16 @@ export const salaryRunsLinesCreate = defineOperation({
       pendingType: 'add_payslip_line',
       // A text row has no amount: name its words instead, never "NaN kr".
       title: (input) => {
-        if (isTextRow(input)) return `Lägg till lönebeskedsrad: Textrad "${normalizeTextRow(String(input.description ?? ''))}"`
+        if (isTextRow(input)) {
+          return stagedTitle('add_payslip_text_row')`Lägg till lönebeskedsrad: Textrad "${normalizeTextRow(String(input.description ?? ''))}"`
+        }
         const amount = Number(input.amount)
         // The approver confirms the kollektivavtal with this approval: say so.
         const label =
           input.settles_variable_vacation_pay === true
-            ? `Lägg till lönebeskedsrad: ${String(input.description)}, semesterlön rörliga lönedelar enligt centralt kollektivavtal`
-            : `Lägg till lönebeskedsrad: ${String(input.description)}`
-        return Number.isFinite(amount) ? `${label} (${roundOre(amount)} kr)` : label
+            ? stagedTitle('add_payslip_line_variable_vacation_pay')`Lägg till lönebeskedsrad: ${String(input.description)}, semesterlön rörliga lönedelar enligt centralt kollektivavtal`
+            : stagedTitle('add_payslip_line')`Lägg till lönebeskedsrad: ${String(input.description)}`
+        return Number.isFinite(amount) ? stagedTitle('add_payslip_line_amount')`${label} (${roundOre(amount)} kr)` : label
       },
     },
   },
@@ -637,7 +640,7 @@ export const salaryRunsLinesDelete = defineOperation({
     keywords: ['ta bort lönerad', 'radera lönebeskedsrad', 'ta bort bonus', 'ta bort avdrag', 'fel lönerad'],
     stage: {
       pendingType: 'delete_payslip_line',
-      title: () => 'Ta bort lönebeskedsrad',
+      title: () => stagedTitle('delete_payslip_line')`Ta bort lönebeskedsrad`,
     },
   },
   run: async (ctx, { salary_run_id, salary_line_item_id }, { dryRun }) => {
@@ -820,7 +823,7 @@ export const salaryRunsCorrect = defineOperation({
     ],
     stage: {
       pendingType: 'correct_salary_run',
-      title: () => 'Rätta bokförd lönekörning (storno och ny korrigeringskörning)',
+      title: () => stagedTitle('correct_salary_run')`Rätta bokförd lönekörning (storno och ny korrigeringskörning)`,
     },
   },
   run: async (ctx, { salary_run_id }, { dryRun }) => {
@@ -930,7 +933,7 @@ export const salaryRunsMarkPaid = defineOperation({
     keywords: ['markera utbetald', 'lön utbetald', 'lönen betald', 'betald lönekörning', 'utbetalning genomförd'],
     stage: {
       pendingType: 'mark_salary_run_paid',
-      title: () => 'Markera lönekörningen som utbetald',
+      title: () => stagedTitle('mark_salary_run_paid')`Markera lönekörningen som utbetald`,
     },
   },
   run: async (ctx, { salary_run_id, confirm_payment_date_ahead }, { dryRun }) => {

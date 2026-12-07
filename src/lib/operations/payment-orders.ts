@@ -18,7 +18,7 @@ import { DEFAULT_LIMIT, MAX_LIMIT, decodeDefaultCursor, nextCursorFromPage } fro
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { getCanonicalAppOrigin } from '@/lib/domains/trusted-app-origin'
 import { isoDateSchema } from '@/lib/invariants/zod'
-import { formatPeriodLabel } from '@/lib/reports/period-dates'
+import { periodTitle } from '@/lib/pending-operations/period-title'
 import {
   getCompanyPaymentVerification,
   getPaymentsAvailability,
@@ -34,9 +34,9 @@ import { BANK_ACCOUNTS_INCLUDED_PER_MONTH, BANK_PAYMENTS_INCLUDED_PER_MONTH, get
 import { isBankConfirming, PAYMENT_ORDER_STATUSES } from '@/lib/payments/orders/status'
 import type { PaymentOrderRow } from '@/lib/payments/orders/types'
 import { formatPayeeLabel } from '@/lib/payments/supplier-payee'
-import { maskPayeeAccount } from '@/lib/payments/bank-account'
-import { maskIban } from './supplier-payment-batches'
+import { maskIban, maskPayeeAccount } from '@/lib/payments/account-mask'
 import { defineOperation, type OperationContext } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const ORDER_ID = z
   .string()
@@ -84,11 +84,12 @@ const Payee = z.object({
 })
 
 const Reference = z.object({
-  type: z.enum(['ocr', 'message']).describe('ocr: a valid OCR number; message: the invoice number sent as a message to the payee.'),
+  type: z.enum(['ocr', 'message']).describe('ocr: a valid OCR number; message: the reference the invoice states when it is no valid OCR, else the invoice number, sent as a message to the payee.'),
   value: z.string(),
 })
 
-const OrderOut = z.object({
+/** A payment order as every door answers it (also the salary run's bank payment, ./salary-run-bank-payment.ts). */
+export const OrderOut = z.object({
   payment_order_id: z.string().uuid(),
   supplier_invoice_id: z.string().uuid().nullable(),
   payment_order_batch_id: z
@@ -321,7 +322,7 @@ export const paymentOrdersList = defineOperation({
     description:
       'Returns the company\'s bank payment orders, newest first, cursor-paginated: status, amount, execution date, the payee as ' +
       'the order carries it (with its check), the reference, the bank\'s own status, and the supplier invoice each order pays. ' +
-      'Filter by one status, by open (everything not yet closed) or by supplier_invoice_id. Pass next_cursor from the answer ' +
+      'Filter by status (one status, open for everything not yet closed, or all) or by supplier_invoice_id. Pass next_cursor from the answer ' +
       'as cursor to get the next page; it is null on the last page.',
     useWhen: 'Following up bank payments: what is waiting for approval or signing, what the bank holds, what is paid.',
     doNotUseFor: 'Payment files (betalfiler): GET /supplier-payment-batches. Preparing a payment: POST /payment-orders.',
@@ -357,7 +358,8 @@ export const paymentOrdersList = defineOperation({
     title: 'List Payment Orders',
     description:
       'List bank payments (betalningar via banken), newest first: status, amount, payee, reference, the bank\'s status and the ' +
-      'supplier invoice paid. Filter by status, open, or supplier_invoice_id. Paginate with cursor = next_cursor.',
+      'supplier invoice paid. Filter by status (one status, "open" for orders not yet closed, or "all") or by ' +
+      'supplier_invoice_id. Paginate with cursor = next_cursor.',
     keywords: [
       'bankbetalningar',
       'betalningar via banken',
@@ -489,7 +491,7 @@ const PrepareWarning = z.object({
   code: z
     .enum(['unattested', 'ocr_invalid', 'payee_changed', 'payee_new', 'date_moved'])
     .describe(
-      'unattested: the invoice is not attested; ocr_invalid: the OCR fails its check digit, so the invoice number goes as a message; ' +
+      'unattested: the invoice is not attested; ocr_invalid: the OCR fails its check digit, so it goes as written as a message; ' +
         'payee_changed: the account differs from the supplier card; payee_new: never confirmed for this supplier. The payee warnings ' +
         'need a person\'s confirmation at approval. date_moved: the day asked for was no banking day; from and to say which.',
     ),
@@ -648,7 +650,7 @@ export const paymentOrdersPrepare = defineOperation({
       'Creates one draft payment order per payable supplier invoice, from one of the company\'s own bank accounts: the remaining ' +
       'amount, the due date (the banking day before it when it falls on a weekend or holiday, or today when that has passed) unless ' +
       'execution_date is given, the supplier\'s bankgiro, plusgiro or bank ' +
-      'account, and the OCR or invoice number as reference. Nothing reaches the bank: a draft is approved by a person ' +
+      'account, and as reference the OCR, else the invoice\'s payment reference as written, else the invoice number. Nothing reaches the bank: a draft is approved by a person ' +
       '(POST /payment-orders/approve) and then signed with BankID on the Betalningar page in Accounted. The database decides each ' +
       'order\'s payee check (known, new, changed) from the supplier card, the invoice and payments a person already approved; new and ' +
       'changed accounts need that person\'s confirmation at approval. Invoices that cannot be paid are skipped with a reason; the ' +
@@ -781,18 +783,20 @@ export const paymentOrdersPrepare = defineOperation({
           | undefined
         if (skattekonto) {
           if (skattekonto.source === 'due_date') {
-            return `Förbered bankbetalning till Skatteverket: allt som förfaller ${skattekonto.due_date}`
+            return stagedTitle('prepare_skattekonto_payment_due')`Förbered bankbetalning till Skatteverket: allt som förfaller ${skattekonto.due_date}`
           }
           if (skattekonto.source === 'vat_declaration') {
-            return `Förbered bankbetalning till Skatteverket: moms ${formatPeriodLabel(skattekonto.period_type as 'monthly' | 'quarterly' | 'yearly', Number(skattekonto.year), Number(skattekonto.period))}`
+            return stagedTitle('prepare_skattekonto_payment_vat')`Förbered bankbetalning till Skatteverket: moms ${periodTitle(skattekonto.period_type as 'monthly' | 'quarterly' | 'yearly', Number(skattekonto.year), Number(skattekonto.period))}`
           }
           if (skattekonto.source === 'agi') {
-            return `Förbered bankbetalning till Skatteverket: arbetsgivardeklaration ${skattekonto.year}-${String(skattekonto.month).padStart(2, '0')}`
+            return stagedTitle('prepare_skattekonto_payment_agi')`Förbered bankbetalning till Skatteverket: arbetsgivardeklaration ${skattekonto.year}-${String(skattekonto.month).padStart(2, '0')}`
           }
-          return 'Förbered bankbetalning till Skatteverket'
+          return stagedTitle('prepare_skattekonto_payment')`Förbered bankbetalning till Skatteverket`
         }
         const count = Array.isArray(input.supplier_invoice_ids) ? input.supplier_invoice_ids.length : 0
-        return `Förbered bankbetalning: ${count} ${count === 1 ? 'leverantörsfaktura' : 'leverantörsfakturor'}`
+        return count === 1
+          ? stagedTitle('prepare_payment_orders_one')`Förbered bankbetalning: ${count} leverantörsfaktura`
+          : stagedTitle('prepare_payment_orders')`Förbered bankbetalning: ${count} leverantörsfakturor`
       },
     },
   },
@@ -1018,7 +1022,7 @@ export const paymentOrdersCancel = defineOperation({
       'Stage cancelling a bank payment. Before the bank has it the draft is cancelled in Accounted; after that the bank is asked and ' +
       'the order is cancelled only when the bank confirms. An executed payment cannot be cancelled.',
     keywords: ['makulera betalning', 'avbryt bankbetalning', 'stoppa betalning', 'ta bort betalningsuppdrag', 'återkalla betalning'],
-    stage: { pendingType: 'cancel_payment_order', title: () => 'Makulera bankbetalning' },
+    stage: { pendingType: 'cancel_payment_order', title: () => stagedTitle('cancel_payment_order')`Makulera bankbetalning` },
   },
   run: async (ctx, { payment_order_id }, { dryRun }) => {
     const outcome = await cancelPaymentOrder(ctx, { orderId: payment_order_id, dryRun })

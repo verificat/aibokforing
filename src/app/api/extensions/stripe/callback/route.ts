@@ -37,8 +37,9 @@ export function GET(request: Request) {
       // Seed the balance-transaction cursor with the connection moment. The
       // first sync adds only what was still on the Stripe balance then (money
       // Stripe already paid out is booked from the bank side, #2631), or
-      // starts at the connection day when 1686 already carries the balance
-      // (crm#1344, planFetch in transaction-sync). Reaching further back is an
+      // starts at the connection day when the balance's account (1686, or
+      // the company's own) already carries the balance (crm#1344, planFetch
+      // in transaction-sync). Reaching further back is an
       // explicit choice: POST /api/extensions/ext/stripe/backfill with a date.
       const connectedAt = new Date().toISOString()
       return {
@@ -54,7 +55,13 @@ export function GET(request: Request) {
       }
     },
     activatedColumns: 'id, company_id, user_id, stripe_account_id, livemode',
-    conflictMessage: 'Stripe-kontot är redan anslutet till ett företag.',
+    // The Stripe account is active on another company (one account, one
+    // company: stripe_connections_account_active_uniq). Not this company:
+    // /connect refuses a company that already has an active connection and
+    // a second pending attempt. The way out is named, as the panel's toast
+    // (settings_payments.error_account_already_connected) names it.
+    conflictMessage:
+      'Stripe-kontot är redan anslutet till ett annat företag i Accounted. Ett Stripe-konto kan bara vara anslutet till ett företag åt gången, så koppla från det i det andra företaget först och anslut det sedan här.',
     connectedEvent: (row) => ({
       type: 'stripe.connected',
       payload: {

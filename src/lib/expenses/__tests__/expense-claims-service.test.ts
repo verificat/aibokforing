@@ -40,7 +40,17 @@ vi.mock('@/lib/salary/expense-claim-lines', () => ({
   findPayslipLineForClaim: (...args: unknown[]) => findPayslipLineForClaimMock(...args),
 }))
 
+// The receipts series reads its setting and the underlag itself
+// (lib/bookkeeping/receipt-voucher-series, tested there); blank by default.
+const resolveReceiptSeriesMock = vi.fn()
+vi.mock('@/lib/bookkeeping/receipt-voucher-series', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/receipt-voucher-series')>()),
+  resolveReceiptVoucherSeries: (...args: unknown[]) => resolveReceiptSeriesMock(...args),
+}))
+
 import { registerExpenseClaim, createPayoutBatch, deleteExpenseClaim } from '../expense-claims-service'
+import { claimExpenseAccount, receiptCostSplit } from '../receipt-rows'
+import { readingRowsPerRate } from '@/lib/supplier-invoices/reading-rate-rows'
 import { invalidateRunCalculation } from '@/lib/salary/invalidate-calculation'
 
 // The step every input write takes has its own suite (invalidate-calculation.test.ts).
@@ -63,6 +73,48 @@ describe('registerExpenseClaim', () => {
     reset()
     findFiscalPeriodMock.mockResolvedValue('period-1')
     createJournalEntryMock.mockResolvedValue({ id: 'je-1' })
+    resolveReceiptSeriesMock.mockResolvedValue(undefined)
+  })
+
+  it('books a claim whose receipt is typed as one in the receipts series when the company has one', async () => {
+    resolveReceiptSeriesMock.mockResolvedValue('K')
+    enqueue({ data: { entity_type: 'aktiebolag' } }) // companies entity_type
+    enqueue({ data: { id: 'claim-1' } }) // insert
+    enqueue({ data: null }) // journal_entry_id update
+    enqueue({ data: { journal_entry_id: null, user_id: 'user-1', storage_path: 'p', file_name: 'kvitto.pdf', file_size_bytes: 1, mime_type: 'application/pdf', sha256_hash: 'x', uploaded_by: 'user-1', upload_source: 'file_upload' } }) // document lookup
+
+    const result = await registerExpenseClaim(sb, COMPANY, USER, {
+      description: 'Kvitto',
+      expense_date: '2026-09-01',
+      amount: 100,
+      vat_amount: 0,
+      currency: 'SEK',
+      expense_account: '5410',
+      claimant_name: 'Joakim',
+      document_id: 'doc-1',
+    })
+
+    expect(result.ok).toBe(true)
+    expect(resolveReceiptSeriesMock).toHaveBeenCalledWith(sb, COMPANY, { documentIds: ['doc-1'], inboxItemIds: [undefined] })
+    expect(createJournalEntryMock.mock.calls[0][3]).toEqual(expect.objectContaining({ source_type: 'expense_claim', voucher_series: 'K' }))
+  })
+
+  it('names no series when the receipts series does not apply, so the type decides as before', async () => {
+    enqueue({ data: { entity_type: 'aktiebolag' } })
+    enqueue({ data: { id: 'claim-1' } })
+    enqueue({ data: null })
+
+    await registerExpenseClaim(sb, COMPANY, USER, {
+      description: 'USB-hubb',
+      expense_date: '2026-09-01',
+      amount: 500,
+      vat_amount: 100,
+      currency: 'SEK',
+      expense_account: '5410',
+      claimant_name: 'Joakim Hansson',
+    })
+
+    expect('voucher_series' in createJournalEntryMock.mock.calls[0][3]).toBe(false)
   })
 
   it('books an enskild firma owner claim on 2018 (egen insättning)', async () => {
@@ -593,6 +645,71 @@ describe('registerExpenseClaim', () => {
       ],
     })
     expect(result).toMatchObject({ ok: false, code: 'INVALID_LINES' })
+  })
+
+  it('posts a receipt split per VAT rate as the expenses page sends it, the öresavrundning included', async () => {
+    // A receipt read with goods at 25 % (80,00) and 6 % (18,70): moms 21,12,
+    // 119,82 paid as 120,00. The page asks for the rows per sats, puts the
+    // 6 % goods on 5460 and sends the cost rows, 2641 and the liability.
+    const reading = {
+      lineItems: [
+        { description: 'Batterier', quantity: 1, unitPrice: 80, lineTotal: 80, vatRate: 25, accountSuggestion: null },
+        { description: 'Frukt', quantity: 1, unitPrice: 18.7, lineTotal: 18.7, vatRate: 6, accountSuggestion: null },
+      ],
+      totals: { subtotal: null, vatAmount: 21.12, total: 120 },
+      vatBreakdown: [],
+      invoice: { currency: 'SEK' },
+    }
+    const claim = { amount: 120, vat: 21.12 }
+    const rates = readingRowsPerRate(reading, { ...claim, currency: 'SEK' }, { vatRegistered: true })
+    expect(rates).not.toBeNull()
+    const { rows } = receiptCostSplit(rates!, (rate) => (rate === 0.06 ? '5460' : '5410'), claim)
+    const lines = [
+      ...rows.map((row) => ({
+        account_number: row.account,
+        debit_amount: row.amount > 0 ? row.amount : 0,
+        credit_amount: row.amount < 0 ? -row.amount : 0,
+      })),
+      { account_number: '2641', debit_amount: claim.vat, credit_amount: 0 },
+      { account_number: '2893', debit_amount: 0, credit_amount: claim.amount },
+    ]
+
+    enqueue({ data: { entity_type: 'aktiebolag' } }) // companies entity_type
+    enqueue({ data: { id: 'claim-1' } }) // insert
+    enqueue({ data: null }) // update
+    const result = await registerExpenseClaim(sb, COMPANY, USER, {
+      description: 'Batterier, Butiken',
+      expense_date: '2026-12-03',
+      amount: claim.amount,
+      vat_amount: claim.vat,
+      currency: 'SEK',
+      expense_account: claimExpenseAccount(
+        lines.map((l) => ({ account: l.account_number, debit: l.debit_amount, credit: l.credit_amount })),
+        '5410',
+      ),
+      claimant_name: 'Ägare',
+      lines,
+    })
+
+    expect(result.ok).toBe(true)
+    const posted = createJournalEntryMock.mock.calls[0][3].lines.map(
+      (l: { account_number: string; debit_amount: number; credit_amount: number }) => [
+        l.account_number,
+        l.debit_amount,
+        l.credit_amount,
+      ],
+    )
+    expect(posted).toEqual([
+      ['5410', 80.18, 0],
+      ['5460', 18.7, 0],
+      ['2641', 21.12, 0],
+      ['2893', 0, 120],
+    ])
+    expect(findCall('expense_claims', 'insert')?.[0]).toMatchObject({
+      expense_account: '5410',
+      amount_sek: 120,
+      vat_sek: 21.12,
+    })
   })
 
   it('removes the claim row again when the booking throws', async () => {

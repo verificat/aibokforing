@@ -7,6 +7,7 @@ import type { SkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-ac
 import { accountHue, templateGroupHue, type TemplateHue } from './template-group-colors'
 import { getDefaultAccountForCategory, getDefaultVatTreatmentForCategory } from './category-mapping'
 import { groupForAccount } from './template-groups'
+import { formatCurrency } from '@/lib/utils'
 import {
   DEFAULT_REVERSE_CHARGE_KIND,
   isBasisOffsetAccount,
@@ -42,18 +43,53 @@ import type {
  * bank, with seen_count the earlier bookings that agree. It is no rule, and
  * never books without a review.
  *
+ * 'memory' is the account a fact the company saved for its agents names for
+ * the row's counterparty (lib/transactions/memory-account.ts), with
+ * memory_fact_ids the facts. It books through the one catalog template on
+ * that account, else as the account with the underlag's moms (vat_unknown),
+ * and never books without a review.
+ *
  * Client-safe: pure data and pure functions over the static catalog.
  */
-export type ProposalSource = 'rule' | 'recent' | 'catalog' | 'counterparty' | 'assistant' | 'manual' | 'clearing' | 'precedent'
+export type ProposalSource = 'rule' | 'recent' | 'catalog' | 'counterparty' | 'assistant' | 'manual' | 'clearing' | 'precedent' | 'memory'
 
 /**
  * What a clearing proposal (source 'clearing') rests on: another block's own
  * record that this money was already booked onto a clearing account, so the
  * bank row clears that account instead of being booked as revenue again
- * (lib/transactions/clearing-proposals.ts). Today the till: card and Swish
- * on the day voucher (lib/pos-sales/payout-match.ts).
+ * (lib/transactions/clearing-proposals.ts). The till: card and Swish on the
+ * day voucher (lib/pos-sales/payout-match.ts); a webshop's payment provider:
+ * one payout of the orders it collected (WebshopPayoutEvidence).
  */
-export interface ClearingEvidence {
+export type ClearingEvidence = PosClearingEvidence | WebshopPayoutEvidence
+
+/**
+ * A payment provider's payout (Kustom, Shopify Payments): the orders booked
+ * the sales on the clearing account, and the payout settles them net of the
+ * provider's fees (lib/webshop-orders/payout-proposals.ts).
+ */
+export interface WebshopPayoutEvidence {
+  channel: 'webshop'
+  kind: 'payout'
+  fit: 'payout'
+  /** The provider as people know it: Kustom, Shopify Payments. */
+  provider: string
+  /** The payout reference the provider prints, when it gives one. */
+  reference: string | null
+  /** The clearing account the verifikat credits. */
+  account: string
+  /** The payout day. */
+  business_dates: string[]
+  /** The net payout: the bank row's amount. */
+  expected_amount: number
+  /** The provider's fees and the VAT on them, as the verifikat books them. */
+  fees: number
+  fee_vat: number
+  /** The clearing account's credit: net + fees + fee VAT. */
+  clearing_amount: number
+}
+
+export interface PosClearingEvidence {
   /** The block whose record it is. */
   channel: 'pos'
   /** How the money was paid. */
@@ -89,6 +125,12 @@ export type ProposalBooking =
       vat_treatment: VatTreatment
       category: TransactionCategory
       reverse_charge_kind?: ReverseChargeKind
+      /**
+       * A clearing proposal whose record states the whole verifikat (a
+       * payout: the bank net, the provider's fees, `account` gross): the
+       * booking sends it back and the proposer books those lines.
+       */
+      clearing_ref?: { proposer: string; ref: string }
     }
 
 export interface BookingProposal {
@@ -172,11 +214,14 @@ export interface BookingProposal {
    * rate of the net, such as a mixed invoice's (hasUnknownVat in
    * counterparty-templates.ts). It books no moms of its own, so the
    * underlag's moms is stated in a review: it is never booked without one,
-   * and never offered as momsfri.
+   * and never offered as momsfri. Also set on a 'memory' proposal no single
+   * catalog template books: the saved fact names the account, not the moms.
    */
   vat_unknown?: boolean
   /** Source 'clearing': the record behind it. Never booked without a review. */
   clearing?: ClearingEvidence
+  /** Source 'memory': the saved facts (agent_memory ids) that name the account. */
+  memory_fact_ids?: string[]
   /**
    * Set on the assistant's proposal for a row that one of the company's
    * auto-learned mapping rows would have proposed for, where those rows are
@@ -566,6 +611,7 @@ export function categorizeBodyFor(
   dimensions?: Record<string, string>
   inbox_item_id?: string
   proposal_id?: string
+  clearing_ref?: { proposer: string; ref: string }
 } {
   const dims = extras.dimensions && Object.keys(extras.dimensions).length > 0 ? { dimensions: extras.dimensions } : {}
   const vatAmount = extras.vatAmount != null ? { vat_amount: extras.vatAmount } : {}
@@ -579,6 +625,10 @@ export function categorizeBodyFor(
     case 'counterparty':
       return { is_business: true, counterparty_template_id: p.booking.counterparty_template_id, ...dims, ...inbox, ...from }
     case 'account':
+      // A clearing record books its own lines: no override, no VAT treatment.
+      if (p.booking.clearing_ref) {
+        return { is_business: true, category: p.booking.category, clearing_ref: p.booking.clearing_ref, ...dims, ...inbox, ...from }
+      }
       return {
         is_business: true,
         category: p.booking.category,
@@ -613,6 +663,8 @@ export function whyKeyFor(p: BookingProposal): { key: string; values?: Record<st
       return { key: 'rec_why_recent' }
     case 'precedent':
       return { key: 'rec_why_precedent', values: { count: p.seen_count ?? 1 } }
+    case 'memory':
+      return { key: 'rec_why_memory' }
     case 'assistant':
       return { key: p.has_underlag ? 'rec_why_assistant_doc' : 'rec_why_assistant_row' }
     default:
@@ -663,6 +715,8 @@ export function agentBookingFor(
 ): { category: TransactionCategory; account_override: string; vat_treatment: VatTreatment } | null {
   if (p.vat_unknown) return null
   if (p.booking.kind === 'account') {
+    // A payout's verifikat is more than one account: booked from the app.
+    if (p.booking.clearing_ref) return null
     return { category: p.booking.category, account_override: p.booking.account, vat_treatment: p.booking.vat_treatment }
   }
   if (p.booking.kind === 'template') {
@@ -714,6 +768,13 @@ export function categorizeArgsFor(
 function clearingWhyKey(p: BookingProposal): { key: string; values?: Record<string, string | number> } {
   const e = p.clearing
   if (!e) return { key: 'rec_why_manual' }
+  if (e.channel === 'webshop') {
+    const values = { provider: e.provider, date: e.business_dates[0] ?? '', fees: formatCurrency(e.fees), account: e.account }
+    // A fee without VAT (Shopify Payments' payment processing) names none.
+    return e.fee_vat > 0
+      ? { key: 'rec_why_clearing_payout', values: { ...values, vat: formatCurrency(e.fee_vat) } }
+      : { key: 'rec_why_clearing_payout_no_vat', values }
+  }
   const dates = e.business_dates
   const last = dates[dates.length - 1] ?? ''
   if (e.fit === 'receipt') {
@@ -731,6 +792,15 @@ function clearingWhyKey(p: BookingProposal): { key: string; values?: Record<stri
  * MCP tool's why and the assistant's candidate reason.
  */
 export function clearingReasonSv(e: ClearingEvidence): string {
+  if (e.channel === 'webshop') {
+    const reference = e.reference ? ` ${e.reference}` : ''
+    const vat = e.fee_vat > 0 ? ` och ${formatCurrency(e.fee_vat)} moms på avgifterna, som dras av mot ${e.provider}s faktura för dem` : ''
+    return (
+      `Utbetalning från ${e.provider}${reference} ${e.business_dates[0] ?? ''}, som stämmer på öret. ` +
+      `Försäljningen bokförs från ordrarna mot ${e.account}, så utbetalningen bokförs mot ${e.account} med ${formatCurrency(e.clearing_amount)}: ` +
+      `bankens ${formatCurrency(e.expected_amount)} plus ${formatCurrency(e.fees)} i avgifter${vat}.`
+    )
+  }
   const dates = e.business_dates
   const first = dates[0] ?? ''
   const last = dates[dates.length - 1] ?? ''
@@ -746,9 +816,11 @@ export function clearingReasonSv(e: ClearingEvidence): string {
 /** The why in Swedish, for surfaces without the UI's message catalog (the MCP tool). */
 export function whyTextSv(p: BookingProposal): string {
   // Unknown moms is said first; a box the read disputes is said after it.
-  const why = p.vat_unknown
-    ? `${sourceWhySv(p)}, men momsen på motpartens bokningar är inte 25, 12 eller 6 % av beloppet och går inte att föreslå: bokför momsen som underlaget anger (vat_amount), inte som momsfri`
-    : sourceWhySv(p)
+  const why = !p.vat_unknown
+    ? sourceWhySv(p)
+    : p.source === 'memory'
+      ? `${sourceWhySv(p)}, men minnet säger inte vilken moms: bokför momsen som underlaget anger (vat_amount), eller ingen om underlaget saknar moms`
+      : `${sourceWhySv(p)}, men momsen på motpartens bokningar är inte 25, 12 eller 6 % av beloppet och går inte att föreslå: bokför momsen som underlaget anger (vat_amount), inte som momsfri`
   const box = reverseChargeBoxDispute(p)
   if (!box) {
     return p.reverse_charge_box_unconfirmed
@@ -783,6 +855,8 @@ function sourceWhySv(p: BookingProposal): string {
       const count = p.seen_count ?? 1
       return `Som förra gången: motparten är bokförd så ${count} ${count === 1 ? 'gång' : 'gånger'} tidigare. Ingen regel finns för motparten, så bokningen granskas`
     }
+    case 'memory':
+      return `Bolagets sparade minne säger konto ${businessAccount(p)} för motparten (memory_fact_ids). Det är ingen regel, så bokningen granskas`
     case 'assistant':
       return p.has_underlag ? 'Assistentens läsning av underlaget' : 'Assistentens läsning av raden'
     default:

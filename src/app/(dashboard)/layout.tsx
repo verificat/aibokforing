@@ -602,6 +602,7 @@ export default async function DashboardLayout({
     hasMileage,
     hasExpenseClaims: navFlags.hasExpenseClaims,
     hasPosSales: navFlags.hasPosSales,
+    hasSpend: navFlags.hasSpend,
     ...navRollouts(companyId, { bolagetRegisters: (companyRow as { bolaget_registers_enabled?: boolean }).bolaget_registers_enabled === true }),
   }
 
@@ -733,6 +734,7 @@ export default async function DashboardLayout({
         fiscalPeriods={seedFiscalPeriodsError ? undefined : (seedFiscalPeriods ?? [])}
         cashAccounts={seedCashAccountsError ? undefined : (seedCashAccounts ?? [])}
         settings={settingsError ? undefined : settings}
+        uiState={userPrefs ? uiState : undefined}
       >
       <SessionTimeoutController />
       <BrowserSessionGuard />

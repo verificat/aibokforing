@@ -139,7 +139,9 @@ export function VoucherLinesTable({
                 wraps instead of pushing Debet and Kredit out of a narrow
                 review panel behind a hidden sideways scroll (crm#1232). Where
                 there is room the column still sizes to the name on one line. */}
-            <th className={VTH_CLASS}>{head('account')}</th>
+            {/* Half the table, not the widest name: the names come from the
+                chart after the rows do, and the columns beside them moved. */}
+            <th className={cn(VTH_CLASS, 'w-1/2')}>{head('account')}</th>
             {showTextColumn && <th className={VTH_CLASS}>{head('description')}</th>}
             <th
               className={cn(VTH_CLASS, 'text-right')}
@@ -169,12 +171,13 @@ export function VoucherLinesTable({
                   )}
                 </>
               ) : null
+            // translate="no": a translated page would keep a figure's old value once React updates it.
             return (
               <tr key={line.key ?? i} className={line.struck ? 'text-muted-foreground' : undefined}>
                 <td className={cn(VTD_CLASS, strike)}>
                   {accountNames ? (
                     <>
-                      <span className="font-mono text-sm">{line.account_number}</span>
+                      <span translate="no" className="font-mono text-sm">{line.account_number}</span>
                       {givenName && <span className="ml-1">{givenName}</span>}
                     </>
                   ) : (
@@ -187,8 +190,8 @@ export function VoucherLinesTable({
                     {line.extra && <span className={cn(showText && 'ml-2')}>{line.extra}</span>}
                   </td>
                 )}
-                <td className={cn(VTD_CLASS, 'text-right tabular-nums whitespace-nowrap')}>{amountCell(debit)}</td>
-                <td className={cn(VTD_CLASS, 'pr-0 text-right tabular-nums whitespace-nowrap')}>{amountCell(credit)}</td>
+                <td translate="no" className={cn(VTD_CLASS, 'text-right tabular-nums whitespace-nowrap')}>{amountCell(debit)}</td>
+                <td translate="no" className={cn(VTD_CLASS, 'pr-0 text-right tabular-nums whitespace-nowrap')}>{amountCell(credit)}</td>
               </tr>
             )
           })}
@@ -202,8 +205,8 @@ export function VoucherLinesTable({
           {showTotals && (
             <tr>
               <td colSpan={showTextColumn ? 2 : 1} className={TOTAL_TD_CLASS}>{totalLabel ?? head('total')}</td>
-              <td className={cn(TOTAL_TD_CLASS, 'text-right whitespace-nowrap')}>{money(totals.debit)}</td>
-              <td className={cn(TOTAL_TD_CLASS, 'pr-0 text-right whitespace-nowrap')}>{money(totals.credit)}</td>
+              <td translate="no" className={cn(TOTAL_TD_CLASS, 'text-right whitespace-nowrap')}>{money(totals.debit)}</td>
+              <td translate="no" className={cn(TOTAL_TD_CLASS, 'pr-0 text-right whitespace-nowrap')}>{money(totals.credit)}</td>
             </tr>
           )}
         </tbody>

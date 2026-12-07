@@ -35,6 +35,7 @@ import {
 import type { PeppolAccessSummary } from '@/lib/invoices/peppol-access'
 import { createServiceClient } from '@/lib/supabase/server'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -108,7 +109,7 @@ function toDelivery(d: PeppolDeliverySummary): z.infer<typeof Delivery> {
 }
 
 const SCOPE_PITFALL =
-  'Peppol here is BIS Billing 3: senders whose org number is not a personnummer (every legal form except enskild firma), standard invoices only (no credit notes, quotes, proformas or self-billing), Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 %, no ROT/RUT deductions. Anything else is listed as a blocker.'
+  'Peppol here is BIS Billing 3: senders whose org number is not a personnummer, or a sole trader (enskild firma) with its own GLN in peppol_gln, which it then sends as (scheme 0088); standard invoices only (no credit notes, quotes, proformas or self-billing), Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 %, no ROT/RUT deductions. Anything else is listed as a blocker.'
 
 // ---------------------------------------------------------------------------
 // invoices.peppol-readiness
@@ -130,7 +131,7 @@ export const invoicesPeppolReadiness = defineOperation({
   docs: {
     summary: 'Check whether a customer invoice can be sent over Peppol, to which participant, and what is missing.',
     description:
-      'Runs every gate the Peppol send applies, as reads, and lists each failing one: the access point is configured, the company is not the demo company, the company has Peppol access and sends remain, the invoice is a plain invoice in draft/sent/overdue, a draft can be issued (payee account), and the BIS Billing 3 document builds (EN 16931 + Sweden CIUS preflight). Answers the sender and recipient participant ids (0007 + org number). The recipient\'s registration in the Peppol network is not looked up here: the send does that on commit.',
+      'Runs every gate the Peppol send applies, as reads, and lists each failing one: the access point is configured, the company is not the demo company, the company has Peppol access and sends remain, the invoice is a plain invoice in draft/sent/overdue, a draft can be issued (payee account), and the BIS Billing 3 document builds (EN 16931 + Sweden CIUS preflight). Answers the sender and recipient participant ids (0007 + org number; the recipient is the peppol_id on the customer card when it has one). The recipient\'s registration in the Peppol network is not looked up here: the send does that on commit.',
     useWhen:
       'Before POST /invoices/{id}/send-peppol, to fix what is missing (a buyer reference, a Bankgiro, the org number) instead of learning it from a refused send.',
     doNotUseFor:
@@ -315,7 +316,7 @@ export const invoicesSendPeppol = defineOperation({
     keywords: ['peppol', 'skicka e-faktura', 'e-faktura', 'efaktura', 'skicka via peppol', 'offentlig sektor', 'bis billing'],
     stage: {
       pendingType: 'send_invoice_peppol',
-      title: () => 'Skicka kundfaktura via Peppol',
+      title: () => stagedTitle('send_invoice_peppol')`Skicka kundfaktura via Peppol`,
     },
   },
   run: async (ctx, { invoice_id }, { dryRun }) => {
@@ -490,11 +491,11 @@ export const peppolGetRegistration = defineOperation({
   docs: {
     summary: 'Read the company\'s Peppol receiving status: access grant, eligibility and registration.',
     description:
-      'Whether this environment has an access point and whether it supports receiving, the company\'s Peppol access (sending cap, whether receiving is chosen), whether it needs a paid plan first (plan_required), whether the company can be registered at all (a 10-digit organisation number that is not a personnummer, a company name), and the registration of its participant id (0007 + org number) with its status and last error.',
+      'Whether this environment has an access point and whether it supports receiving, the company\'s Peppol access (sending cap, whether receiving is chosen), whether it needs a paid plan first (plan_required), whether the company can use Peppol at all (participant: a 10-digit organisation number that is not a personnummer, or for a sole trader its own GLN, and a company name), whether it can also register to receive (receiving_participant: a legal person only), and the registration of its participant id (0007 + org number) with its status and last error.',
     useWhen: 'Before POST /peppol/registration, or to explain why the company does not receive e-invoices.',
     doNotUseFor: 'Sending (GET /invoices/{id}/peppol checks an invoice) or reading received e-invoices (they arrive in the invoice inbox).',
     pitfalls: [
-      'participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means a sole trader identified by personnummer: it cannot be published in the Peppol directory.',
+      'participant.ok=false with PEPPOL_SENDER_GLN_REQUIRED means a sole trader (its org number is the owner\'s personnummer) without its own GLN: it sends e-invoices with the GLN as Peppol id, which Accounted support adds (peppol_gln, read-only in GET /settings) once it has checked that the GLN is the firm\'s. receiving_participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means it cannot register to receive: that would publish the personnummer in the Peppol directory.',
       'registration.can_retry says whether registering again can help; a permanent verdict (e.g. CONNECTOR_PEPPOL_PARTICIPANT_TAKEN) needs support.',
       'plan_required=true: the company has no Peppol yet and no paid plan. Peppol is switched on by itself within minutes of the company choosing a plan (or adding a card to its trial).',
     ],
@@ -506,6 +507,7 @@ export const peppolGetRegistration = defineOperation({
           access: { status: 'enabled', send_enabled: true, receive_enabled: true, max_sends: 10, sent_count: 3, remaining_sends: 7 },
           plan_required: false,
           participant: { ok: true, code: null },
+          receiving_participant: { ok: true, code: null },
           registration: EXAMPLE_REGISTRATION,
         },
         meta: META,
@@ -518,7 +520,10 @@ export const peppolGetRegistration = defineOperation({
     receiving_supported: z.boolean(),
     access: Access,
     plan_required: z.boolean().describe('True when the company has no Peppol yet and no paid plan; it is switched on by itself once it pays.'),
-    participant: z.object({ ok: z.boolean(), code: z.string().nullable() }),
+    participant: z.object({ ok: z.boolean(), code: z.string().nullable() })
+      .describe('Whether the company can use Peppol at all: send e-invoices, which is what access opens.'),
+    receiving_participant: z.object({ ok: z.boolean(), code: z.string().nullable() })
+      .describe('Whether it can also register to receive: a legal person only, since a registration publishes the org and VAT number in the Peppol directory.'),
     registration: Registration.nullable(),
   }),
   http: { method: 'GET', path: REGISTRATION_PATH },
@@ -532,7 +537,7 @@ export const peppolGetRegistration = defineOperation({
   run: async (ctx) => {
     const outcome = await getPeppolRegistrationStatus(ctx)
     if (!outcome.ok || outcome.dryRun) return outcome
-    const { transport, receiving_supported, access, plan_required, participant, registration } = outcome.data
+    const { transport, receiving_supported, access, plan_required, participant, receiving_participant, registration } = outcome.data
     return {
       ok: true,
       data: {
@@ -545,6 +550,7 @@ export const peppolGetRegistration = defineOperation({
         access: toAccess(access),
         plan_required,
         participant: { ok: participant.ok, code: participant.code },
+        receiving_participant: { ok: receiving_participant.ok, code: receiving_participant.code },
         registration: toRegistration(registration),
       },
     }
@@ -600,11 +606,15 @@ export const peppolRegister = defineOperation({
     keywords: ['peppol', 'ta emot e-faktura', 'registrera peppol', 'peppol-id', 'mottagning e-faktura'],
     stage: {
       pendingType: 'register_peppol_participant',
-      title: () => 'Registrera bolaget för Peppol-mottagning',
+      title: () => stagedTitle('register_peppol_participant')`Registrera bolaget för Peppol-mottagning`,
     },
   },
   run: async (ctx, _input, { dryRun }) => {
-    const outcome = await registerPeppolParticipant(ctx, { dryRun, requireAdmin: true })
+    // Approved under Att göra, this runs as the person, whose JWT may read
+    // peppol_access but not write it or peppol_registrations: the choice and
+    // the registration go through a service-role client on every door, as
+    // the send does (crm#1641).
+    const outcome = await registerPeppolParticipant(ctx, { dryRun, requireAdmin: true, service: createServiceClient() })
     if (!outcome.ok || outcome.dryRun) return outcome
     const registration = toRegistration(outcome.data.registration)
     if (!registration) return { ok: false, code: 'INTERNAL_ERROR' }
@@ -634,7 +644,8 @@ export const peppolRequestAccess = defineOperation({
       'A company that already has access answers 409 PEPPOL_ACCESS_ALREADY_ENABLED; receiving is switched on with POST /peppol/registration, a higher cap through support.',
       'A company whose Peppol the operators switched off answers 403 PEPPOL_ACCESS_DISABLED: getting it back goes through support.',
       'wants_receiving=true is for owners and admins (it publishes the company in the Peppol directory): a member key gets 403 FORBIDDEN.',
-      'A company that cannot be a Peppol participant answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_REGISTRATION_PERSONAL_NUMBER for a sole trader identified by personnummer); nothing is recorded.',
+      'A company that cannot send answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_SENDER_GLN_REQUIRED for a sole trader without its own GLN: the user sends it to support, which adds it once it has checked that it is the firm\'s); nothing is recorded.',
+      'wants_receiving=true for a company that cannot register to receive (a sole trader) answers 422 PEPPOL_REGISTRATION_PERSONAL_NUMBER; ask without it to switch on sending.',
       'plan_required=true means nothing was switched on: tell the user Peppol needs a paid plan (Inställningar > Abonnemang); it switches on by itself once they pay.',
     ],
     example: {
@@ -660,6 +671,7 @@ export const peppolRequestAccess = defineOperation({
     'PEPPOL_SANDBOX_NOT_ALLOWED',
     'PEPPOL_ACCESS_ALREADY_ENABLED',
     'PEPPOL_ACCESS_DISABLED',
+    'PEPPOL_SENDER_GLN_REQUIRED',
     'PEPPOL_REGISTRATION_PERSONAL_NUMBER',
     'PEPPOL_REGISTRATION_ORG_NUMBER_REQUIRED',
     'PEPPOL_REGISTRATION_COMPANY_NAME_REQUIRED',
@@ -673,11 +685,18 @@ export const peppolRequestAccess = defineOperation({
     keywords: ['peppol', 'aktivera peppol', 'e-faktura', 'begär åtkomst', 'slå på peppol'],
     stage: {
       pendingType: 'request_peppol_access',
-      title: () => 'Slå på Peppol',
+      title: () => stagedTitle('request_peppol_access')`Slå på Peppol`,
     },
   },
   run: async (ctx, input, { dryRun }) => {
-    const outcome = await requestPeppolAccessForCompany(ctx, input, { dryRun, requireAdminForReceiving: true })
+    // Approved under Att göra, this runs as the person, whose JWT may read
+    // peppol_access but not write it: the request goes through a
+    // service-role client on every door, as the send does (crm#1641).
+    const outcome = await requestPeppolAccessForCompany(ctx, input, {
+      dryRun,
+      requireAdminForReceiving: true,
+      service: createServiceClient(),
+    })
     if (!outcome.ok || outcome.dryRun) return outcome
     return { ...outcome, data: { access: toAccess(outcome.data.access), created: outcome.data.created, plan_required: outcome.data.plan_required } }
   },

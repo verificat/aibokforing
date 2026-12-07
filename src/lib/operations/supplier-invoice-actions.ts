@@ -29,6 +29,7 @@ import { changeSupplierInvoiceSupplier } from '@/lib/supplier-invoices/change-su
 import { updateSupplierInvoiceHeader } from '@/lib/supplier-invoices/update-header'
 import { UpdateSupplierInvoiceSchema } from '@/lib/api/schemas'
 import { defineOperation } from './types'
+import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -62,6 +63,14 @@ function toState(row: SupplierInvoice): z.infer<typeof SupplierInvoiceState> {
   }
 }
 
+/** What a staged title names a supplier invoice by: its own number, else its arrival number. */
+function supplierInvoiceTitleNumber(preview: Record<string, unknown> | undefined) {
+  return (
+    preview?.supplier_invoice_number ??
+    (preview?.arrival_number != null ? stagedTitle('supplier_invoice_arrival')`ankomst ${String(preview.arrival_number)}` : '')
+  )
+}
+
 // ---------------------------------------------------------------------------
 // supplier-invoices.delete
 // ---------------------------------------------------------------------------
@@ -75,13 +84,13 @@ export const supplierInvoicesDelete = defineOperation({
   docs: {
     summary: 'Delete an unbooked, unpaid supplier invoice (no verifikat, no payment).',
     description:
-      'Removes a supplier invoice that never reached the books: status registered, approved or overdue, no registration verifikat, no payment, no accrual schedule and no payment-batch row. Its lines go with it. A booked invoice is never deleted: withdraw it with a credit note (POST /supplier-invoices/{id}/credit), which keeps both verifikat in the audit trail (BFL 5 kap 5 §). Idempotent. Dry-runnable.',
+      'Removes a supplier invoice that never reached the books: status registered, approved or overdue, no registration verifikat, no payment, no accrual schedule, no year-end carry or set-off and no payment-batch row. Its lines go with it. A booked invoice is never deleted: withdraw it with a credit note (POST /supplier-invoices/{id}/credit), which keeps both verifikat in the audit trail (BFL 5 kap 5 §). Idempotent. Dry-runnable.',
     useWhen:
       'A supplier invoice was registered by mistake (a duplicate, the wrong company, a quote) under defer_invoice_booking or kontantmetoden, so no verifikat exists yet.',
     doNotUseFor:
       'Booked invoices (credit them), credit notes (undo the credit on the original: POST /supplier-invoices/{id}/uncredit) or discarding an inbox item (DELETE /inbox-items/{id}).',
     pitfalls: [
-      'An invoice with a registration verifikat, a payment or an accrual schedule answers 400 SI_DELETE_HAS_BOOKING with details.reason (registration_journal_entry, payments, accrual_schedule).',
+      'An invoice with a registration verifikat, a payment, an accrual schedule, a kontantmetod year-end carry or a set-off (also after their storno) answers 400 SI_DELETE_HAS_BOOKING with details.reason (registration_journal_entry, payments, accrual_schedule, kontantmetod_carry, setoff).',
       'A credit note answers 400 SI_DELETE_CREDIT_NOTE; paid, partially paid or credited invoices answer 400 SI_DELETE_INVALID_STATUS.',
       'An invoice in a payment batch (even a cancelled one) answers 409 SI_DELETE_IN_PAYMENT_BATCH: the batch rows document the payment instruction.',
       'An invoice that bank matching ever suggested or linked a bank transaction for answers 409 SI_DELETE_HAS_MATCH_HISTORY: the payment match log is append-only and keeps its reference.',
@@ -112,7 +121,7 @@ export const supplierInvoicesDelete = defineOperation({
     description:
       'Stage deleting an unbooked, unpaid supplier invoice (no verifikat, payment, accrual or payment batch). Refused for credit notes and anything booked: credit a booked invoice instead.',
     keywords: ['ta bort leverantörsfaktura', 'radera leverantörsfaktura', 'felregistrerad leverantörsfaktura', 'dubblett leverantörsfaktura'],
-    stage: { pendingType: 'delete_supplier_invoice', title: () => 'Ta bort leverantörsfaktura' },
+    stage: { pendingType: 'delete_supplier_invoice', title: () => stagedTitle('delete_supplier_invoice')`Ta bort leverantörsfaktura` },
   },
   run: (ctx, { supplier_invoice_id }, { dryRun }) => deleteSupplierInvoice(ctx, supplier_invoice_id, { dryRun }),
 })
@@ -182,7 +191,7 @@ export const supplierInvoicesUncredit = defineOperation({
     description:
       'Stage undoing a supplier invoice credit: a storno cancels the credit note\'s verifikat, the credit note is kept as reversed and the original is restored from its payments. Pass the original invoice id; a credit note\'s id is refused. No-op when the original is not credited.',
     keywords: ['ångra kreditering', 'ångra kreditfaktura', 'återställ leverantörsfaktura', 'felaktig kreditering'],
-    stage: { pendingType: 'uncredit_supplier_invoice', title: () => 'Ångra kreditering av leverantörsfaktura' },
+    stage: { pendingType: 'uncredit_supplier_invoice', title: () => stagedTitle('uncredit_supplier_invoice')`Ångra kreditering av leverantörsfaktura` },
   },
   run: async (ctx, { supplier_invoice_id }, { dryRun }) => {
     const outcome = await uncreditSupplierInvoice(ctx, supplier_invoice_id, { dryRun })
@@ -207,12 +216,13 @@ const HEADER = UpdateSupplierInvoiceSchema.shape
 
 /** What the header change reads and answers: the header, and the columns its rules need. */
 const HEADER_COLUMNS =
-  'id, arrival_number, supplier_invoice_number, invoice_date, due_date, delivery_date, payment_reference, notes, status, currency, total, remaining_amount, registration_journal_entry_id, is_credit_note, is_self_billed, approved_at'
+  'id, arrival_number, supplier_invoice_number, invoice_date, due_date, delivery_date, payment_reference, notes, status, currency, total, remaining_amount, registration_journal_entry_id, document_id, is_credit_note, is_self_billed, approved_at'
 
 const SupplierInvoiceHeaderState = SupplierInvoiceState.extend({
   delivery_date: z.string().nullable(),
   payment_reference: z.string().nullable(),
   notes: z.string().nullable(),
+  document_id: z.string().uuid().nullable(),
 })
 
 /** The stored row under the qualified id, without the columns only the rules read. */
@@ -230,11 +240,11 @@ export const supplierInvoicesUpdate = defineOperation({
   risk: 'medium',
   reversible: true,
   docs: {
-    summary: 'Change the header of an unpaid supplier invoice: number, dates, payment reference, notes.',
+    summary: 'Change the header of an unpaid supplier invoice: number, dates, payment reference, notes, or attach its missing underlag.',
     description:
-      'Changes the header of a supplier invoice that is still unsettled (registered, approved or overdue): due_date, delivery_date, payment_reference, notes, and, while no registration verifikat exists, invoice_date and supplier_invoice_number. Never an amount, an account or a line, and never a journal entry: once the registration verifikat is posted, invoice_date and supplier_invoice_number are on it and are refused here. The overdue label follows the new due date at once. Dry-runnable: the preview answers the resulting header with `changes` (each changed field, from and to).',
+      'Changes the header of a supplier invoice that is still unsettled (registered, approved or overdue): due_date, delivery_date, payment_reference, notes, and, while no registration verifikat exists, invoice_date and supplier_invoice_number. document_id attaches the underlag of an invoice that has none (registered or moved in without its file): the document_id of an open inbox item; the inbox item leaves the inbox, and the document goes on the invoice\'s verifikat at once when one is posted in an open period, else when the payment or the booking posts it. Never an amount, an account or a line, and never a journal entry: once the registration verifikat is posted, invoice_date and supplier_invoice_number are on it and are refused here. The overdue label follows the new due date at once. Dry-runnable: the preview answers the resulting header with `changes` (each changed field, from and to).',
     useWhen:
-      'The due date, the OCR or payment reference, the delivery date or the notes of an unpaid supplier invoice are wrong or missing, e.g. a reading that found no due date and fell back on invoice date + 30 days.',
+      'The due date, the OCR or payment reference, the delivery date or the notes of an unpaid supplier invoice are wrong or missing, e.g. a reading that found no due date and fell back on invoice date + 30 days; or the invoice has no underlag (document_id null) and its PDF sits in the inbox, e.g. under kontantmetoden, where no verifikat exists before the payment.',
     doNotUseFor:
       'Amounts, VAT or lines (credit the invoice and register a new one), the account of a line (gnubok_update_supplier_invoice_item_account), paid, credited or reversed invoices, or the date and number of a booked invoice (correct the verifikat: gnubok_correct_entry).',
     pitfalls: [
@@ -244,6 +254,7 @@ export const supplierInvoicesUpdate = defineOperation({
       'At least one field beside supplier_invoice_id is required: otherwise 400 VALIDATION_ERROR.',
       'A payment, attest or booking that lands between staging and approval answers 409 SI_EDIT_CONFLICT (or SI_EDIT_VERIFIKAT_LOCKED): read the invoice again and stage anew.',
       'A new due_date does not move an open bank payment of the invoice (Betala via banken): the order keeps its requested_execution_date. When that day is not the new due date, the dry run\'s preview.warnings and the answer\'s warnings carry SI_PAYMENT_DAY_NOT_MOVED with payment_order_id and requested_execution_date; to pay on the new date, cancel the order (POST /payment-orders/{id}/cancel) and make a new payment. SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. The due date changes either way.',
+      'document_id only while the invoice has none: another one answers 409 SI_UNDERLAG_ALREADY_ATTACHED (further pages go on the verifikat). Only the document of an open inbox item: one on a verifikat, another supplier invoice or a bank row, a superseded version, or one no open inbox item carries answers 409 SI_UNDERLAG_NOT_AVAILABLE with details.reason (inbox_item_taken when another door took the item meanwhile); an unknown id 404 SI_UNDERLAG_NOT_FOUND. A self-billing invoice keeps its own document: 409 SI_SELF_BILL_IMMUTABLE.',
     ],
     example: {
       request: { due_date: '2026-10-15' },
@@ -262,6 +273,7 @@ export const supplierInvoicesUpdate = defineOperation({
           total: 6250,
           remaining_amount: 6250,
           registration_journal_entry_id: '6d7e…',
+          document_id: '9a1f…',
         },
         meta: META,
       },
@@ -277,6 +289,9 @@ export const supplierInvoicesUpdate = defineOperation({
     supplier_invoice_number: HEADER.supplier_invoice_number.describe(
       "The supplier's own invoice number. Only while the invoice has no registration verifikat.",
     ),
+    document_id: HEADER.document_id.describe(
+      "Attach the invoice's underlag while it has none: the document_id of an open inbox item.",
+    ),
   }),
   output: SupplierInvoiceHeaderState,
   errorCodes: [
@@ -286,13 +301,18 @@ export const supplierInvoicesUpdate = defineOperation({
     'SI_SELF_BILL_IMMUTABLE',
     'SI_EDIT_VERIFIKAT_LOCKED',
     'SI_EDIT_CONFLICT',
+    'SI_UNDERLAG_ALREADY_ATTACHED',
+    'SI_UNDERLAG_NOT_FOUND',
+    'SI_UNDERLAG_NOT_AVAILABLE',
   ],
   mcp: {
     name: 'gnubok_update_supplier_invoice',
     title: 'Update Supplier Invoice',
     description:
-      'Stage a change to the header of an unpaid supplier invoice: due_date, payment_reference, notes, delivery_date. invoice_date and supplier_invoice_number only before the registration verifikat exists. Never amounts, accounts or lines; books nothing.',
+      'Stage a change to the header of an unpaid supplier invoice: due_date, payment_reference, notes, delivery_date, or document_id to attach its missing underlag. invoice_date and supplier_invoice_number only before the registration verifikat. Books nothing.',
     keywords: [
+      'bifoga underlag leverantörsfaktura',
+      'koppla pdf leverantörsfaktura',
       'ändra förfallodatum',
       'förfallodag leverantörsfaktura',
       'ändra leverantörsfaktura',
@@ -305,8 +325,10 @@ export const supplierInvoicesUpdate = defineOperation({
     stage: {
       pendingType: 'update_supplier_invoice',
       title: (_input, preview) => {
-        const number = preview?.supplier_invoice_number ?? (preview?.arrival_number != null ? `ankomst ${String(preview.arrival_number)}` : '')
-        return `Ändra leverantörsfaktura ${String(number)}`.trim()
+        return mapTitleText(
+          stagedTitle('update_supplier_invoice')`Ändra leverantörsfaktura ${supplierInvoiceTitleNumber(preview)}`,
+          (text) => text.trim(),
+        )
       },
       // The approver reads what the agent reads: an open bank payment that
       // keeps its own day, or a check of it that could not run
@@ -393,7 +415,7 @@ export const supplierInvoicesUpdateItemAccount = defineOperation({
     keywords: ['byt konto leverantörsfaktura', 'fel konto', 'flytta rad', 'rätta konto', 'omkontering'],
     stage: {
       pendingType: 'update_supplier_invoice_item_account',
-      title: (input) => `Flytta leverantörsfakturarad till konto ${String(input.account_number)}`,
+      title: (input) => stagedTitle('update_supplier_invoice_item_account')`Flytta leverantörsfakturarad till konto ${String(input.account_number)}`,
     },
   },
   run: (ctx, { supplier_invoice_id, supplier_invoice_item_id, account_number }, { dryRun }) =>
@@ -487,8 +509,13 @@ export const supplierInvoicesChangeSupplier = defineOperation({
       pendingType: 'change_supplier_invoice_supplier',
       title: (_input, preview) => {
         const to = (preview?.to as { name?: string } | undefined)?.name
-        const number = preview?.supplier_invoice_number ?? (preview?.arrival_number != null ? `ankomst ${String(preview.arrival_number)}` : '')
-        return `Byt leverantör på leverantörsfaktura ${String(number)}${to ? ` till ${to}` : ''}`.replace(/\s+/g, ' ').trim()
+        const number = supplierInvoiceTitleNumber(preview)
+        return mapTitleText(
+          to
+            ? stagedTitle('change_supplier_invoice_supplier_to')`Byt leverantör på leverantörsfaktura ${number} till ${to}`
+            : stagedTitle('change_supplier_invoice_supplier')`Byt leverantör på leverantörsfaktura ${number}`,
+          (text) => text.replace(/\s+/g, ' ').trim(),
+        )
       },
     },
   },

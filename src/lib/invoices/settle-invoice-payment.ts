@@ -30,6 +30,7 @@ import { paidAtFromDate } from '@/lib/invoices/paid-at'
 import { emitInvoicePaidIfSettled } from '@/lib/invoices/paid-events'
 import { linkBasisColumnsFor, type LinkBasisInput } from '@/lib/links/stamp'
 import { postingPort } from '@/lib/posting/port'
+import { linkOpenBankRowsToVoucher } from '@/lib/reconciliation/voucher-bank-link'
 import type {
   CreateJournalEntryInput,
   CreateJournalEntryLineInput,
@@ -145,6 +146,12 @@ export interface SettleInvoicePaymentParams {
    * Ignored once the invoice is booked: its payment clears 1510 as always.
    */
   recognizeSaleAtPayment?: boolean
+  /**
+   * The series the generated cash verifikat is numbered in (a kontantfaktura
+   * made from a webshop order whose store names one for its payment method,
+   * paidAtIssueOrderSeries). Unset: the company's series for the source type.
+   */
+  voucherSeries?: string
 }
 
 export type SettleInvoicePaymentResult =
@@ -505,7 +512,7 @@ export async function settleInvoicePayment(
           posting,
           // Bokslutsmetoden's two steps for a ROT/RUT invoice; a kontantfaktura
           // under faktureringsmetoden reports the whole moms now.
-          { deferDeductionShare: accountingMethod === 'cash' },
+          { deferDeductionShare: accountingMethod === 'cash', voucherSeries: params.voucherSeries },
         )
         journalEntryId = journalEntry?.id ?? null
       } else {
@@ -541,6 +548,17 @@ export async function settleInvoicePayment(
     // refuse to mark the invoice paid: flipping status with no journal entry
     // orphans the receivable and diverges the GL from the sub-ledger.
     if (!journalEntryId) {
+      // The generated entries answer null when no open period covers the
+      // payment date (a kontantfaktura dated before the company's first
+      // fiscal year). Say so, as the edited rows' check above does, instead
+      // of a BOOK_FAILED (500) that names no cause.
+      if (!customLines && !(await findFiscalPeriod(supabase, companyId, paymentDate))) {
+        return {
+          ok: false,
+          code: 'INVOICE_PAID_NO_FISCAL_PERIOD',
+          details: withSale({ paymentDate }),
+        }
+      }
       return {
         ok: false,
         code: 'INVOICE_PAID_BOOK_FAILED',
@@ -597,6 +615,12 @@ export async function settleInvoicePayment(
     .eq('id', invoice.id)
     .eq('company_id', companyId)
     .in('status', [...MATCHABLE_INVOICE_STATUSES])
+  // The plan took its remainder from the remaining_amount read above: a
+  // partial credit (or another payment) that moved it in between loses this
+  // write rather than being overwritten with a stale remainder.
+  if (typeof invoice.remaining_amount === 'number') {
+    casUpdate = casUpdate.eq('remaining_amount', invoice.remaining_amount)
+  }
   if (isRealInvoice && useCashEntry && proRataEnabled) {
     // Every kontantmetoden entry here is computed from the paid_amount read
     // above: an installment takes its share from it, and the whole-payment
@@ -712,6 +736,24 @@ export async function settleInvoicePayment(
     entryDate: paymentDate,
     trigger: 'payment',
   })
+
+  // The payment verifikat meets the open bank row it books
+  // (lib/reconciliation/voucher-bank-link.ts). No door that comes here names
+  // a bank row, so a row the bank feed brought in already would stay under
+  // Att bokföra beside the verifikat that books it, and invite booking the
+  // same money twice. Only an account with an enabled cash account is asked.
+  // After an overridden duplicate guard too: the override answers a warning
+  // about booking the money twice, and this books nothing. Last, and never
+  // throws: the payment stands.
+  if (journalEntryId) {
+    await linkOpenBankRowsToVoucher(
+      supabase,
+      companyId,
+      userId,
+      { journalEntryId, entryDate: paymentDate, lines: customLines ?? [{ account_number: settlementAccountNumber }] },
+      log,
+    )
+  }
 
   return {
     ok: true,

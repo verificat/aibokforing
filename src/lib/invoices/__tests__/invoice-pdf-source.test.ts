@@ -11,6 +11,7 @@ import {
   resolveInvoicePdfSource,
   type InvoicePdfDelivery,
 } from '@/lib/invoices/invoice-pdf-source'
+import { isCopyAfterManualIssue, type DeliveredFileRow } from '@/lib/core/documents/delivered-invoice-document'
 
 const INVOICE_ID = '3f2b9a6e-1c4d-4a51-9d0f-8b7c6e5d4a31'
 const DOCUMENT_ID = 'a1b2c3d4-e5f6-4708-89ab-cdef01234567'
@@ -367,6 +368,69 @@ describe('latestSentDeliveryDocumentId', () => {
 
     expect(latestSentDeliveryDocumentId(deliveries)).toBe(DOCUMENT_ID)
     expect(findArchivedInvoiceDelivery(deliveries)).toBeNull()
+  })
+
+  // "Mejla fakturan" emails an invoice marked sent by hand as a fresh
+  // render: that copy is recorded after the mark and is never the issued file.
+  it('never takes a copy emailed after the invoice was marked sent by hand', () => {
+    const mark: DeliveredFileRow = {
+      status: 'marked_sent',
+      document_attachment_id: null,
+      sent_at: '2026-11-01T09:00:00.000Z',
+      created_at: '2026-11-26T09:00:00.000Z',
+    }
+    const copy: DeliveredFileRow = {
+      status: 'sent',
+      document_attachment_id: 'fresh-render',
+      sent_at: '2026-11-27T10:00:00.000Z',
+      created_at: '2026-11-27T09:59:58.000Z',
+    }
+
+    expect(latestSentDeliveryDocumentId([copy, mark])).toBeNull()
+    expect(isCopyAfterManualIssue(copy, [copy, mark])).toBe(true)
+    // An email recorded before the mark is still the emailed file, even when
+    // the mark names an earlier day.
+    const emailed: DeliveredFileRow = {
+      status: 'sent',
+      document_attachment_id: DOCUMENT_ID,
+      sent_at: '2026-11-25T08:00:02.000Z',
+      created_at: '2026-11-25T08:00:00.000Z',
+    }
+    expect(latestSentDeliveryDocumentId([copy, mark, emailed])).toBe(DOCUMENT_ID)
+    expect(isCopyAfterManualIssue(emailed, [copy, mark, emailed])).toBe(false)
+  })
+
+  // A migrated invoice issued here by hand (bulk Bokför och markera som
+  // skickade) before the document import ran: the import records the previous
+  // system's PDF as a delivery after the mark. That PDF is the issued
+  // original, never a copy made afterwards.
+  it('takes the original imported from the previous system although the import ran after a manual mark', () => {
+    const mark: DeliveredFileRow = {
+      channel: 'manual',
+      status: 'marked_sent',
+      document_attachment_id: null,
+      sent_at: '2026-11-21T09:00:00.000Z',
+      created_at: '2026-11-21T09:00:00.000Z',
+    }
+    const imported: DeliveredFileRow = {
+      channel: 'import',
+      status: 'sent',
+      document_attachment_id: 'imported-original',
+      sent_at: '2026-11-22T14:00:00.000Z',
+      created_at: '2026-11-22T14:00:00.000Z',
+    }
+
+    expect(isCopyAfterManualIssue(imported, [imported, mark])).toBe(false)
+    expect(latestSentDeliveryDocumentId([imported, mark])).toBe('imported-original')
+    // A copy emailed after the mark is still never taken over the original.
+    const copy: DeliveredFileRow = {
+      channel: 'email',
+      status: 'sent',
+      document_attachment_id: 'fresh-render',
+      sent_at: '2026-11-27T10:00:00.000Z',
+      created_at: '2026-11-27T09:59:58.000Z',
+    }
+    expect(latestSentDeliveryDocumentId([copy, imported, mark])).toBe('imported-original')
   })
 
   it('is null when no delivery completed as sent with a file', () => {

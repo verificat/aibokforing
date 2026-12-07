@@ -23,6 +23,7 @@ vi.mock('@/lib/dates/iso', async (importOriginal) => ({
 }))
 
 const { loadShareRegisterData } = await import('@/lib/bolaget/share-register')
+const { fetchEntryLines } = await import('@/lib/bookkeeping/entry-lines')
 const { loadRegisterParties, loadFullPersonnummer } = await import('@/lib/bolaget/people')
 const { requireCompanyAdmin } = await import('@/lib/operations/access')
 const { loadKu31Status, generateKu31File, saveKu31Settings, splitName } = await import('../ku31')
@@ -118,6 +119,7 @@ function setup(distributions: Array<{ dividend_id: string; party_id: string; amo
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(requireCompanyAdmin).mockResolvedValue(null)
+  vi.mocked(fetchEntryLines).mockResolvedValue([] as never)
   vi.mocked(loadShareRegisterData).mockResolvedValue({
     summary: { holders: [{ party_id: ANNA, votes: 600 }, { party_id: BO, votes: 400 }] },
   } as never)
@@ -200,6 +202,126 @@ describe('loadKu31Status', () => {
     const status = await loadKu31Status(ctx, 2025)
     expect(status.file_supported).toBe(false)
     expect(status.blockers.map((b) => b.code)).toContain('KU31_SCHEMA_YEAR')
+  })
+
+  describe('a dividend paid before it was in the register (D 2898 in the ledger)', () => {
+    const payoutLine = (id: string, amount: number, date: string) => ({
+      journal_entry_id: id,
+      account_number: '2898',
+      debit_amount: String(amount),
+      journal_entries: { id, voucher_series: 'A', voucher_number: 12, entry_date: date, description: 'Utdelning' },
+    })
+
+    it('lists the payout and blocks the file until who received it is recorded, in place of "no dividend"', async () => {
+      setup([], [])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-pay', 50_000, '2026-04-30')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-pay', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([{ journal_entry_id: 'je-pay', voucher: 'A12', entry_date: '2026-04-30', description: 'Utdelning', amount: 50_000 }])
+      const codes = status.blockers.map((b) => b.code)
+      expect(codes).toContain('KU31_LEDGER_PAYOUT')
+      expect(codes).not.toContain('KU31_NO_RECIPIENTS')
+      expect(status.blockers.find((b) => b.code === 'KU31_LEDGER_PAYOUT')?.message_sv).toBe(
+        'En utbetalning på 2898 under 2026 saknar mottagare. Ange vem som fick den under Bolaget, Kapital, innan filen skapas.',
+      )
+      expect(status.ready).toBe(false)
+    })
+
+    it('blocks a file that has register recipients too: it would leave the earlier payout out', async () => {
+      setup([{ dividend_id: 'd1', party_id: ANNA, amount: 100_000 }])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-early', 20_000, '2026-02-10'), payoutLine('je-late', 30_000, '2026-11-10')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-early', account_number: '1930' }, { journal_entry_id: 'je-late', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-early', 'je-late'])
+      expect(status.blockers).toEqual([expect.objectContaining({ code: 'KU31_LEDGER_PAYOUT', message_sv: expect.stringContaining('2 utbetalningar på 2898 under 2026') })])
+    })
+
+    it('a decision undone by hand (2898 against eget kapital only) is no payout', async () => {
+      setup([], [])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-undo', 50_000, '2026-04-30')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-undo', account_number: '2098' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([])
+      expect(status.blockers.map((b) => b.code)).toContain('KU31_NO_RECIPIENTS')
+    })
+
+    it('leaves the payout of a booked dividend not yet paid to its pay step: it is reported from the register', async () => {
+      setup([{ dividend_id: 'd1', party_id: ANNA, amount: 100_000 }], [dividendRow('d1', { status: 'booked', paid_on: null })])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-bank', 100_000, '2026-05-20')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-bank', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([])
+      expect(status.recipients.map((r) => [r.party_id, r.amount])).toEqual([[ANNA, 100_000]])
+      expect(status.ready).toBe(true)
+    })
+
+    describe('a register dividend paid with a transfer to each holder (the bank feed books one verifikat per transfer)', () => {
+      const holders = [
+        { dividend_id: 'd1', party_id: ANNA, amount: 60_000 },
+        { dividend_id: 'd1', party_id: BO, amount: 40_000 },
+      ]
+      /** The entry-line reads in the order they come; none left over for the next test. */
+      function ledgerReads(...answers: unknown[][]) {
+        const queue = [...answers]
+        vi.mocked(fetchEntryLines).mockImplementation((async () => queue.shift() ?? []) as never)
+      }
+
+      it('booked, not yet marked paid: the transfers are its payout, reported once from the register', async () => {
+        setup(holders, [dividendRow('d1', { status: 'booked', paid_on: null })])
+        ledgerReads(
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-bo', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-anna', account_number: '1930' }, { journal_entry_id: 'je-bo', account_number: '1930' }],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts).toEqual([])
+        expect(status.recipients.map((r) => [r.party_id, r.amount])).toEqual([[ANNA, 60_000], [BO, 40_000]])
+        expect(status.ready).toBe(true)
+      })
+
+      it('marked paid against one transfer (one verifikat per dividend): the other transfer is its payout too', async () => {
+        setup(holders, [dividendRow('d1', { status: 'paid', payout_entry_id: 'je-anna' })])
+        ledgerReads(
+          // The year's 2898 lines; the dividend names je-anna, so je-bo is the one left.
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-bo', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-bo', account_number: '1930' }],
+          // The verifikat the dividend is marked paid with.
+          [payoutLine('je-anna', 60_000, '2026-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts).toEqual([])
+        expect(status.blockers.map((b) => b.code)).not.toContain('KU31_LEDGER_PAYOUT')
+        expect(status.ready).toBe(true)
+      })
+
+      it('the transfer that paid the rest of last year\'s dividend is not matched again against this year\'s payout of the same amount', async () => {
+        // Paid in 2025 with a transfer each; the same 40 000 kr goes out in 2026 before a 2026 dividend is in the register.
+        setup(holders, [dividendRow('d1', { decided_on: '2025-05-01', record_date: '2025-05-01', payment_date: '2025-05-20', status: 'paid', paid_on: '2025-05-20', payout_entry_id: 'je-anna-25' })])
+        ledgerReads(
+          [payoutLine('je-anna-25', 60_000, '2025-05-20'), payoutLine('je-bo-25', 40_000, '2025-05-20'), payoutLine('je-bo-26', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-bo-25', account_number: '1930' }, { journal_entry_id: 'je-bo-26', account_number: '1930' }],
+          [payoutLine('je-anna-25', 60_000, '2025-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-bo-26'])
+        expect(status.blockers.map((b) => b.code)).toContain('KU31_LEDGER_PAYOUT')
+      })
+
+      it('a transfer beyond what the dividend leaves unpaid is still a payout without recipients', async () => {
+        setup(holders, [dividendRow('d1', { status: 'paid', payout_entry_id: 'je-anna' })])
+        ledgerReads(
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-other', 25_000, '2026-06-01')],
+          [{ journal_entry_id: 'je-other', account_number: '1930' }],
+          [payoutLine('je-anna', 60_000, '2026-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-other'])
+        expect(status.blockers.map((b) => b.code)).toContain('KU31_LEDGER_PAYOUT')
+      })
+    })
   })
 })
 

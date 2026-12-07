@@ -9,7 +9,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { isEntityType, usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
 import { isLegalPersonOrgNumber, orgNumberKey } from '@/lib/invariants/org-number'
-import { getErrorEntry, hasErrorEntry } from '@/lib/errors/structured-errors'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { peppolRefusalCode } from './peppol-refusal-code'
+import { peppolSenderParticipant, type PeppolSenderResult } from './peppol-identifiers'
 import {
   PEPPOL_BIS_BILLING_INVOICE_DOCUMENT_TYPE_ID,
   PEPPOL_BIS_BILLING_PROFILE_ID,
@@ -74,16 +76,17 @@ export type PeppolParticipantPreparation =
 type ParticipantSettings = Pick<
   CompanySettings,
   'org_number' | 'company_name' | 'vat_number' | 'city' | 'country'
-> & Partial<Pick<CompanySettings, 'entity_type'>>
+> & Partial<Pick<CompanySettings, 'entity_type' | 'peppol_gln'>>
 
 /**
- * Derive the participant (scheme 0007 + organisation number) and the Peppol
- * Directory business card from the company settings. Personnummer-based
- * identifiers are refused: publishing one would put personal identity data in
- * a public directory; they need a separately configured 0088 GLN. A form
- * whose org number is the owner's personnummer is refused whatever the stored
- * number looks like, the same rule the BIS Billing sender gate applies; an
- * unknown or missing form falls through to the number-shape check.
+ * Derive the receiving participant (scheme 0007 + organisation number) and
+ * the Peppol Directory business card from the company settings. Only a legal
+ * person registers to receive: the registration publishes the participant id
+ * and a card with the org and VAT number in a public directory, and a sole
+ * trader's are the owner's personnummer. Such a company sends as its own GLN
+ * (peppolSenderParticipant) and does not receive. A form whose org number is
+ * the owner's personnummer is refused whatever the stored number looks like;
+ * an unknown or missing form falls through to the number-shape check.
  */
 export function preparePeppolParticipant(settings: ParticipantSettings): PeppolParticipantPreparation {
   if (isEntityType(settings.entity_type) && usesPersonnummerAsOrgNumber(settings.entity_type)) {
@@ -111,15 +114,31 @@ export function preparePeppolParticipant(settings: ParticipantSettings): PeppolP
 
 export type PeppolParticipantEligibility =
   | { ok: true; code: null }
-  | { ok: false; code: Extract<PeppolParticipantPreparation, { ok: false }>['code'] }
+  | {
+      ok: false
+      code: Extract<PeppolParticipantPreparation, { ok: false }>['code'] | Extract<PeppolSenderResult, { ok: false }>['code']
+    }
 
 /**
- * Read-side view of preparePeppolParticipant: can this company be a Peppol
- * participant at all, and if not, why. Sending and receiving both identify
- * the company by this participant id, so the access request refuses a company
- * that is not eligible and the settings page says why before offering it.
+ * Can this company use Peppol at all, and if not, why. Access opens sending,
+ * so this is the sender's rule (peppolSenderParticipant: an organisationsnummer,
+ * or a sole trader's own GLN) plus the name every e-invoice carries. The
+ * access request refuses a company that is not eligible and the settings page
+ * says why before offering it. Receiving has its own, stricter rule
+ * (describePeppolReceivingEligibility).
  */
 export function describePeppolParticipantEligibility(settings: ParticipantSettings): PeppolParticipantEligibility {
+  const sender = peppolSenderParticipant(settings)
+  if (!sender.ok) return { ok: false, code: sender.code }
+  if (!settings.company_name?.trim()) return { ok: false, code: 'PEPPOL_REGISTRATION_COMPANY_NAME_REQUIRED' }
+  return { ok: true, code: null }
+}
+
+/**
+ * Read-side view of preparePeppolParticipant: can this company register to
+ * receive, and if not, why. The settings page offers receiving only then.
+ */
+export function describePeppolReceivingEligibility(settings: ParticipantSettings): PeppolParticipantEligibility {
   const prepared = preparePeppolParticipant(settings)
   return prepared.ok ? { ok: true, code: null } : { ok: false, code: prepared.code }
 }
@@ -153,6 +172,7 @@ const PERMANENT_TRANSPORT_CODES = new Set([
   'CONNECTOR_PEPPOL_PARTICIPANT_TAKEN',
   'CONNECTOR_PEPPOL_PARTICIPANT_PUBLISHED_ELSEWHERE',
   'CONNECTOR_QUOTA_EXCEEDED',
+  'CONNECTOR_COMPANY_LIMIT',
   'PEPPOL_REGISTRATION_CAP_REACHED',
   'PEPPOL_RECEIVING_UNSUPPORTED',
 ])
@@ -181,20 +201,6 @@ const TRANSIENT_TRANSPORT_CODES: ReadonlySet<string> = new Set([
 
 /** The one transport answer meaning the hosted side does not hold the identifier for this key. */
 const NOT_HELD_TRANSPORT_CODE = 'CONNECTOR_NOT_OWNED'
-
-/**
- * What goes into last_error_code. The transport code is kept only when the
- * registry has text for it AND the code is a verdict of its own:
- * CONNECTOR_UPSTREAM_ERROR and HTTP_<n> are wrappers around whatever the
- * access point said (a permanent Qvalia refusal arrives as UPSTREAM_ERROR),
- * so storing them would show retry advice for a refusal. Everything else
- * stores the verdict itself.
- */
-function persistedErrorCode(transportCode: string | null, verdict: string): string {
-  if (!transportCode) return verdict
-  if (transportCode === 'CONNECTOR_UPSTREAM_ERROR' || /^HTTP_\d+$/.test(transportCode)) return verdict
-  return hasErrorEntry(transportCode) ? transportCode : verdict
-}
 
 /**
  * Whether "try again" can change anything: a failed attempt (failed, or
@@ -431,7 +437,7 @@ export async function registerCompanyForPeppolReceiving(args: {
     const reason = failure.transportCode ?? code
     await service
       .from('peppol_registrations')
-      .update({ status: 'failed', last_error: failure.raw, last_error_code: persistedErrorCode(failure.transportCode, code) })
+      .update({ status: 'failed', last_error: failure.raw, last_error_code: peppolRefusalCode(failure.transportCode, code) })
       .eq('id', rowId)
     if (isPassthroughCode(code)) return { ok: false, code }
     return { ok: false, code, detail: failure.detail, reason }
@@ -498,7 +504,7 @@ export async function deregisterCompanyFromPeppolReceiving(args: {
     const reason = failure.transportCode ?? code
     await service
       .from('peppol_registrations')
-      .update({ last_error: failure.raw, last_error_code: persistedErrorCode(failure.transportCode, code) })
+      .update({ last_error: failure.raw, last_error_code: peppolRefusalCode(failure.transportCode, code) })
       .eq('id', existing.id)
     if (code === 'PEPPOL_RECEIVING_UNSUPPORTED') return { ok: false, code }
     return { ok: false, code, detail: failure.detail, reason }

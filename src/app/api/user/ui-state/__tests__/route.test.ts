@@ -282,6 +282,38 @@ describe('POST /api/user/ui-state', () => {
     })
   })
 
+  it('merges agent_questions_not_now per company, and leaves the rest of the bag as it was', async () => {
+    enqueue({
+      data: {
+        ui_state: {
+          agent_questions_not_now: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' },
+          first_thing_closed: { '11111111-1111-4111-8111-111111111111': '2026-11-20T10:00:00.000Z' },
+        },
+      },
+    })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{
+      data: { ui_state: { agent_questions_not_now: Record<string, string>; first_thing_closed: Record<string, string> } }
+    }>(
+      await POST(
+        request({ agent_questions_not_now: { '22222222-2222-4222-8222-222222222222': '2026-12-04T09:00:00.000Z' } }),
+      ),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.agent_questions_not_now).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-04T09:00:00.000Z',
+    })
+    expect(body.data.ui_state.first_thing_closed).toEqual({ '11111111-1111-4111-8111-111111111111': '2026-11-20T10:00:00.000Z' })
+  })
+
+  it('returns 400 when agent_questions_not_now has a key that is not a company UUID, or a value that is not a timestamp', async () => {
+    expect((await POST(request({ agent_questions_not_now: { 'not-a-uuid': '2026-12-04T09:00:00.000Z' } }))).status).toBe(400)
+    expect((await POST(request({ agent_questions_not_now: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
+  })
+
   it('returns 400 when hem_questions_passed has a key that is not a company UUID', async () => {
     const res = await POST(request({ hem_questions_passed: { 'not-a-uuid': '2026-11-25T09:00:00.000Z' } }))
     expect(res.status).toBe(400)
@@ -318,6 +350,52 @@ describe('POST /api/user/ui-state', () => {
 
   it('returns 400 when a start_page key is not a company UUID', async () => {
     const res = await POST(request({ start_page: { 'not-a-uuid': 'bookkeeping' } }))
+    expect(res.status).toBe(400)
+  })
+
+  it('merges books_move per company, and a null clears that company only', async () => {
+    enqueue({
+      data: {
+        ui_state: {
+          books_move: {
+            '11111111-1111-4111-8111-111111111111': { step: 'provider', provider: 'fortnox' },
+            '22222222-2222-4222-8222-222222222222': { step: 'sie', provider: null },
+          },
+        },
+      },
+    })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{
+      data: { ui_state: { books_move: Record<string, unknown> } }
+    }>(
+      await POST(
+        request({
+          books_move: {
+            '11111111-1111-4111-8111-111111111111': null,
+            '33333333-3333-4333-8333-333333333333': { step: 'sie', provider: 'visma', bank_first: true },
+          },
+        }),
+      ),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.books_move).toEqual({
+      '22222222-2222-4222-8222-222222222222': { step: 'sie', provider: null },
+      '33333333-3333-4333-8333-333333333333': { step: 'sie', provider: 'visma', bank_first: true },
+    })
+  })
+
+  it('returns 400 when books_move names a step or an old system the act does not have', async () => {
+    const company = '11111111-1111-4111-8111-111111111111'
+    for (const stop of [{ step: 'bank', provider: null }, { step: 'provider', provider: 'excel' }, { step: 'sie' }, { step: 'sie', provider: null, extra: 1 }, { step: 'sie', provider: null, bank_first: false }]) {
+      const res = await POST(request({ books_move: { [company]: stop } }))
+      expect(res.status).toBe(400)
+    }
+  })
+
+  it('returns 400 when a books_move key is not a company UUID', async () => {
+    const res = await POST(request({ books_move: { 'not-a-uuid': { step: 'sie', provider: null } } }))
     expect(res.status).toBe(400)
   })
 
@@ -439,6 +517,28 @@ describe('POST /api/user/ui-state', () => {
 
   it('returns 400 on an unknown journal_density value', async () => {
     const res = await POST(request({ journal_density: 'tiny' }))
+    expect(res.status).toBe(400)
+  })
+
+  it('stores the client list order beside the existing keys, and changes it', async () => {
+    enqueue({ data: { ui_state: { journal_density: 'compact' } } })
+    enqueue({ data: null })
+    const byNumber = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ client_sort: 'client_number' })),
+    )
+    expect(byNumber.status).toBe(200)
+    expect(byNumber.body.data.ui_state).toEqual({ journal_density: 'compact', client_sort: 'client_number' })
+
+    enqueue({ data: { ui_state: { journal_density: 'compact', client_sort: 'client_number' } } })
+    enqueue({ data: null })
+    const urgent = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ client_sort: 'urgent' })),
+    )
+    expect(urgent.body.data.ui_state).toEqual({ journal_density: 'compact', client_sort: 'urgent' })
+  })
+
+  it('returns 400 on an unknown client_sort value', async () => {
+    const res = await POST(request({ client_sort: 'deadline' }))
     expect(res.status).toBe(400)
   })
 

@@ -85,6 +85,8 @@ type ExistingRow = Pick<
   | 'customer_email'
   | 'customer_orgnr'
   | 'customer_country'
+  | 'customer_country_taxed'
+  | 'customer_address_country'
   | 'customer_address_line1'
   | 'customer_address_line2'
   | 'customer_postal_code'
@@ -119,15 +121,23 @@ function isFrozen(
  * values are identical (that bug falsely flagged every booked row as
  * remote-changed on the first re-poll). Array ORDER is preserved by jsonb,
  * so element-by-element field comparison is exact.
+ *
+ * `ignoreNet`: a booked Shopify row compares the rate and tax per bucket
+ * only. Shopify reports no net, the sync works it out from the total and the
+ * tax, so with the total, the total tax and every rate's tax unchanged a
+ * moved net is our reading of the same order changing (the one-rate net
+ * became total less tax), not the store. Platforms that report their own
+ * nets keep comparing them.
  */
 function sameVatBreakdown(
   a: ExistingRow['vat_breakdown'],
   b: WebshopOrderUpsert['vat_breakdown'],
+  { ignoreNet = false }: { ignoreNet?: boolean } = {},
 ): boolean {
   if (a.length !== b.length) return false
   return a.every(
     (bucket, i) =>
-      bucket.rate === b[i].rate && bucket.net === b[i].net && bucket.tax === b[i].tax,
+      bucket.rate === b[i].rate && (ignoreNet || bucket.net === b[i].net) && bucket.tax === b[i].tax,
   )
 }
 
@@ -161,7 +171,8 @@ function isUtcDayOfSameInstant(stored: string | null, incoming: string | null): 
 /**
  * `frozen`: a booked row compares its dates with isUtcDayOfSameInstant, so a
  * row booked on the UTC day is not flagged as changed in the store after
- * booking. Its verifikat keeps the date it was booked with.
+ * booking. Its verifikat keeps the date it was booked with. A Shopify row's
+ * VAT buckets are compared without their nets (sameVatBreakdown).
  */
 function financialsDiffer(
   existing: ExistingRow,
@@ -181,7 +192,9 @@ function financialsDiffer(
     }
     return true
   }
-  return !sameVatBreakdown(existing.vat_breakdown, incoming.vat_breakdown)
+  return !sameVatBreakdown(existing.vat_breakdown, incoming.vat_breakdown, {
+    ignoreNet: frozen && incoming.platform === 'shopify',
+  })
 }
 
 /** Non-financial fields that keep syncing on every row, frozen or not. */
@@ -284,7 +297,7 @@ export async function upsertWebshopOrders(
     const { data: existingData, error: existingError } = await supabase
       .from('webshop_orders')
       .select(
-        'id, external_id, parent_order_id, journal_entry_id, invoice_id, manually_booked_at, legacy_transaction_id, remote_changed_after_freeze, total, total_tax, total_sek, exchange_rate, currency, order_date, paid_date, is_paid, payment_method, payment_method_title, gateway_reference, order_number, status, refunded_total, store_label, connection_id, customer_name, customer_company, customer_email, customer_orgnr, customer_country, customer_address_line1, customer_address_line2, customer_postal_code, customer_city, ships_nothing, vat_breakdown, line_items',
+        'id, external_id, parent_order_id, journal_entry_id, invoice_id, manually_booked_at, legacy_transaction_id, remote_changed_after_freeze, total, total_tax, total_sek, exchange_rate, currency, order_date, paid_date, is_paid, payment_method, payment_method_title, gateway_reference, order_number, status, refunded_total, store_label, connection_id, customer_name, customer_company, customer_email, customer_orgnr, customer_country, customer_country_taxed, customer_address_country, customer_address_line1, customer_address_line2, customer_postal_code, customer_city, ships_nothing, vat_breakdown, line_items',
       )
       .eq('company_id', companyId)
       .in('external_id', lookupIds)
@@ -352,6 +365,8 @@ export async function upsertWebshopOrders(
           customer_email: incoming.customer_email,
           customer_orgnr: incoming.customer_orgnr,
           customer_country: incoming.customer_country,
+          customer_country_taxed: incoming.customer_country_taxed === true,
+          customer_address_country: incoming.customer_address_country ?? null,
           customer_address_line1: incoming.customer_address_line1 ?? null,
           customer_address_line2: incoming.customer_address_line2 ?? null,
           customer_postal_code: incoming.customer_postal_code ?? null,
@@ -377,11 +392,16 @@ export async function upsertWebshopOrders(
         // cleared: rows booked before the sync read a country (Shopify,
         // crm#1032) get it on Hämta äldre ordrar, a known country stays the
         // one the order was booked with, and a store that later withholds
-        // addresses cannot erase it. Not a financial field, so the freeze
-        // trigger allows the write.
+        // addresses cannot erase it. The reading the country was stored with
+        // (customer_country_taxed) moves with it: a WooCommerce row booked on
+        // its billing country keeps that country and says so. Not financial
+        // fields, so the freeze trigger allows the write.
         const countryFilled =
           existing.customer_country === null && incoming.customer_country !== null
-        if (countryFilled) update.customer_country = incoming.customer_country
+        if (countryFilled) {
+          update.customer_country = incoming.customer_country
+          update.customer_country_taxed = incoming.customer_country_taxed === true
+        }
         const changedSafe =
           existing.status !== incoming.status ||
           existing.refunded_total !== incoming.refunded_total ||
@@ -434,6 +454,8 @@ export async function upsertWebshopOrders(
         customer_email: incoming.customer_email,
         customer_orgnr: incoming.customer_orgnr,
         customer_country: incoming.customer_country,
+        customer_country_taxed: incoming.customer_country_taxed === true,
+        customer_address_country: incoming.customer_address_country ?? null,
         customer_address_line1: incoming.customer_address_line1 ?? null,
         customer_address_line2: incoming.customer_address_line2 ?? null,
         customer_postal_code: incoming.customer_postal_code ?? null,
@@ -477,6 +499,8 @@ export async function upsertWebshopOrders(
         (existing.customer_email ?? null) === (incoming.customer_email ?? null) &&
         (existing.customer_orgnr ?? null) === (incoming.customer_orgnr ?? null) &&
         (existing.customer_country ?? null) === (incoming.customer_country ?? null) &&
+        (existing.customer_country_taxed ?? false) === (incoming.customer_country_taxed === true) &&
+        (existing.customer_address_country ?? null) === (incoming.customer_address_country ?? null) &&
         (existing.customer_address_line1 ?? null) === (incoming.customer_address_line1 ?? null) &&
         (existing.customer_address_line2 ?? null) === (incoming.customer_address_line2 ?? null) &&
         (existing.customer_postal_code ?? null) === (incoming.customer_postal_code ?? null) &&

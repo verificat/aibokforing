@@ -162,6 +162,12 @@ interface Props {
   /** Bank account the entry is booked from; its voucher_series override
    *  (Inställningar → Bokföring) seeds the picker. */
   cashAccountId?: string | null
+  /** Documents the host holds as the entry's underlag until the booking links
+   *  them (the bank row's uploads and inkorg picks). With the company's
+   *  receipts series set, a receipt underlag moves the picker's default to it
+   *  until the person picks a series. The standalone form reads its own
+   *  uploads instead. */
+  underlagDocumentIds?: readonly string[]
   /** Fired after the duplicate guard's match action links the transaction to
    *  the existing voucher (no new entry was created). */
   onDuplicateMatched?: (journalEntryId: string) => void
@@ -231,6 +237,7 @@ export default function JournalEntryForm({
   duplicateMatchTransaction,
   seriesPicker,
   cashAccountId,
+  underlagDocumentIds,
   onDuplicateMatched,
   onHasContentChange,
   onUploadedFilesChange,
@@ -286,6 +293,9 @@ export default function JournalEntryForm({
   // then the submit omits voucher_series so the route resolves it itself: an
   // unresolved 'A' must never override the bank account's own series.
   const [seriesResolved, setSeriesResolved] = useState(!embedded)
+  // Whether the person chose the series in the picker: the receipts series
+  // below never moves their pick.
+  const [seriesPicked, setSeriesPicked] = useState(false)
   // The source_type the entry will be committed with. Seeded from the prop
   // (undefined -> 'manual' for the standalone form). Applying a booking template
   // whose category maps to a dedicated source type (e.g. VAT -> vat_settlement)
@@ -297,6 +307,9 @@ export default function JournalEntryForm({
   // default series without re-fetching /api/settings. Populated by the settings
   // effect below.
   const seriesMapRef = useRef<Record<string, string> | null>(null)
+  // Whether the standalone form's series is the receipts series it set (and
+  // so goes back to the type's default when the receipt is gone).
+  const receiptSeriesAppliedRef = useRef(false)
   const defaultSeriesRef = useRef<string>('A')
   // Mirror of effectiveSourceType for the settings-fetch callback: if a template
   // routed the source type before /api/settings resolved, the late callback must
@@ -344,6 +357,24 @@ export default function JournalEntryForm({
     NEEDS_DOC.has(effectiveSourceType) &&
     !uploadedFiles.some((f) => f.status === 'uploaded')
   const sendNoDocRequired = offerNoDocChoice && noDocRequired
+  // The receipts series (Inställningar > Bokföring, Kvitton;
+  // lib/bookkeeping/receipt-voucher-series.ts): until the person picks a
+  // series, an underlag that is a receipt moves the default to it. What the
+  // underlag is, the server says (the next-number route reads its type), so
+  // the series shown is the series posted. Null while it cannot apply: no
+  // receipts series set (nothing is asked, as before it existed), a draft
+  // being edited, no picker, or a series the person picked.
+  const receiptSeriesSet = /^[A-Z]$/.test(companySettings?.receipt_voucher_series ?? '')
+  const heldUnderlagIds = embedded
+    ? [...(underlagDocumentIds ?? [])]
+    : uploadedFiles.flatMap((f) => (f.status === 'uploaded' && f.id ? [f.id] : []))
+  const receiptUnderlagKey =
+    receiptSeriesSet && showSeries && !editEntryId && !seriesPicked
+      ? heldUnderlagIds.sort().slice(0, 20).join(',')
+      : null
+  // The bank row being booked: its pinned document and matched inbox items
+  // are underlag the server reads itself.
+  const receiptRowId = embedded && sourceType === 'bank_transaction' ? (sourceId ?? null) : null
   const { accounts, isLoading: accountsLoading, error: accountsError } = useAccounts()
   // Chart row per account number: what a line's momskod may be follows the
   // account's own momskod (crm#1096). Until the chart is known no line takes
@@ -436,7 +467,9 @@ export default function JournalEntryForm({
   // Company settings seed the default voucher series for the standalone form:
   // prefer the per-source-type mapping when present; fall back to the legacy
   // default_voucher_series, then to 'A'. In edit mode the draft's own series
-  // is pre-filled: never override it from the company defaults. (dimensions_
+  // is pre-filled, and a caller's initialVoucherSeries is the form's default
+  // (the order dialog's store series): never override either from the company
+  // defaults. (dimensions_
   // enabled, which gates the tagging affordances in all modes incl. the
   // TransactionBookingDialog embed, is derived directly above.)
   useEffect(() => {
@@ -444,10 +477,10 @@ export default function JournalEntryForm({
     seriesMapRef.current =
       (companySettings.default_voucher_series_per_source_type as Record<string, string> | null) ?? null
     defaultSeriesRef.current = companySettings.default_voucher_series || 'A'
-    if (!embedded && !editEntryId) {
+    if (!embedded && !editEntryId && !initialVoucherSeries && !receiptSeriesAppliedRef.current) {
       applySeriesForSourceType(effectiveSourceTypeRef.current)
     }
-  }, [companySettings, embedded, sourceType, editEntryId, applySeriesForSourceType])
+  }, [companySettings, embedded, sourceType, editEntryId, initialVoucherSeries, applySeriesForSourceType])
 
   // Auto-select the period matching the entry date (on load and whenever the
   // date changes). With no match, fall back to the newest period only when
@@ -504,6 +537,12 @@ export default function JournalEntryForm({
     } else {
       if (sourceType) qs.set('source_type', sourceType)
       if (cashAccountId) qs.set('cash_account_id', cashAccountId)
+      // The underlag, only while the receipts series can apply: the answer
+      // is then the series the receipt takes, behind the bank account's own.
+      if (receiptUnderlagKey !== null) {
+        if (receiptRowId) qs.set('transaction_id', receiptRowId)
+        if (receiptUnderlagKey) qs.set('document_ids', receiptUnderlagKey)
+      }
     }
     fetch(`/api/bookkeeping/voucher-sequences/next?${qs}`)
       .then((r) => (r.ok ? r.json() : null))
@@ -525,7 +564,77 @@ export default function JournalEntryForm({
     return () => {
       cancelled = true
     }
-  }, [showSeries, seriesResolved, entryDate, voucherSeries, sourceType, cashAccountId])
+  }, [showSeries, seriesResolved, entryDate, voucherSeries, sourceType, cashAccountId, receiptUnderlagKey, receiptRowId])
+
+  // Embedded (the bank row's booking): the underlag changed before the person
+  // picked a series, so the server is asked again, as when the form opened.
+  // The picker keeps its series, and the submit keeps sending it, until the
+  // answer arrives (and when none does): the series shown is the series posted.
+  const askedUnderlagRef = useRef<string | null | undefined>(undefined)
+  useEffect(() => {
+    if (!embedded) return
+    const asked = askedUnderlagRef.current
+    askedUnderlagRef.current = receiptUnderlagKey
+    if (asked === undefined || receiptUnderlagKey === null || asked === receiptUnderlagKey) return
+    // Not resolved yet: the first ask, keyed on the underlag, is still to come.
+    if (!seriesResolved) return
+    let cancelled = false
+    const qs = new URLSearchParams()
+    if (sourceType) qs.set('source_type', sourceType)
+    if (cashAccountId) qs.set('cash_account_id', cashAccountId)
+    if (receiptRowId) qs.set('transaction_id', receiptRowId)
+    if (receiptUnderlagKey) qs.set('document_ids', receiptUnderlagKey)
+    fetch(`/api/bookkeeping/voucher-sequences/next?${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (cancelled) return
+        const series = body?.data?.series
+        if (typeof series === 'string' && /^[A-Z]$/.test(series)) setVoucherSeries(series)
+      })
+      .catch(() => {
+        // The series stays as shown, and is what the submit sends.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [embedded, receiptUnderlagKey, seriesResolved, sourceType, cashAccountId, receiptRowId])
+
+  // Standalone: the form's own uploads. The picker's default is the receipts
+  // series while every upload is a receipt, and goes back to the type's
+  // default (or the caller's initialVoucherSeries) when that stops being true.
+  useEffect(() => {
+    if (embedded || receiptUnderlagKey === null) return
+    const backToType = () => {
+      if (!receiptSeriesAppliedRef.current) return
+      receiptSeriesAppliedRef.current = false
+      if (initialVoucherSeries) setVoucherSeries(initialVoucherSeries)
+      else applySeriesForSourceType(effectiveSourceTypeRef.current)
+    }
+    if (receiptUnderlagKey === '') {
+      backToType()
+      return
+    }
+    let cancelled = false
+    const qs = new URLSearchParams({ source_type: effectiveSourceType, document_ids: receiptUnderlagKey })
+    fetch(`/api/bookkeeping/voucher-sequences/next?${qs}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (cancelled || !body) return
+        const series = body?.data?.series
+        if (body?.data?.receipt === true && typeof series === 'string' && /^[A-Z]$/.test(series)) {
+          receiptSeriesAppliedRef.current = true
+          setVoucherSeries(series)
+        } else {
+          backToType()
+        }
+      })
+      .catch(() => {
+        // The default stays as it is: the type's series.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [embedded, receiptUnderlagKey, effectiveSourceType, initialVoucherSeries, applySeriesForSourceType])
 
   // Fetch exchange rate from Riksbanken when currency changes
   const fetchRate = useCallback(async (currency: Currency) => {
@@ -1031,6 +1140,8 @@ export default function JournalEntryForm({
   // tracking. Posted entries are immutable, so that mistag is storno-only.
   const handleClearAll = () => {
     setOpenedWith(BLANK_FORM_CONTENT)
+    // A new entry: its underlag moves the series default again.
+    setSeriesPicked(false)
     setDescription('')
     setNotes('')
     setUploadedFiles([])
@@ -1402,6 +1513,8 @@ export default function JournalEntryForm({
       setLastPostedMonth(entryDate.slice(0, 7))
       setShowReview(false)
       setOpenedWith(BLANK_FORM_CONTENT)
+      // A new entry: its underlag moves the series default again.
+      setSeriesPicked(false)
       setDescription('')
       setNotes('')
       setLines([{ ...BLANK_LINE }, { ...BLANK_LINE }])
@@ -1524,6 +1637,8 @@ export default function JournalEntryForm({
         })
       }
       setOpenedWith(BLANK_FORM_CONTENT)
+      // A new entry: its underlag moves the series default again.
+      setSeriesPicked(false)
       setDescription('')
       setNotes('')
       setLines([{ ...BLANK_LINE }, { ...BLANK_LINE }])
@@ -1750,6 +1865,7 @@ export default function JournalEntryForm({
                 onValueChange={(v) => {
                   setVoucherSeries(v)
                   setSeriesResolved(true)
+                  setSeriesPicked(true)
                 }}
               >
                 <SelectTrigger className="mt-1 h-8">
@@ -1995,12 +2111,13 @@ export default function JournalEntryForm({
               return <Skeleton className="ml-auto h-4 w-20" />
             }
             // No "kr" in rows, and no wrap: a long saldo never makes its row
-            // taller than two short lines.
+            // taller than two short lines. translate="no": a translated page
+            // would keep a figure's old value once React updates it.
             const delta = draftDeltas[accountNumber]
-            if (!delta) return <span className="whitespace-nowrap">{formatAmount(bal)}</span>
+            if (!delta) return <span translate="no" className="whitespace-nowrap">{formatAmount(bal)}</span>
             const after = roundOre(bal + delta)
             return (
-              <span className="inline-flex flex-col items-end whitespace-nowrap leading-tight">
+              <span translate="no" className="inline-flex flex-col items-end whitespace-nowrap leading-tight">
                 <span className="text-xs">{formatAmount(bal)}</span>
                 <span className="text-foreground">→ {formatAmount(after)}</span>
               </span>
@@ -2013,12 +2130,14 @@ export default function JournalEntryForm({
           return (
             <>
               {/* The momskod menu shows on some rows only: first, so the
-                  dimension button and the bin stay in line on every row. */}
+                  dimension button and the bin stay in line on every row.
+                  It says "Moms" unless the dimension button needs the room. */}
               {vatGroup && vatGroup.rule.mode !== 'none' && (
                 <LineVatCodeMenu
                   rule={vatGroup.rule}
                   code={vatGroup.code}
                   onChange={(code) => updateLineVatCode(index, code)}
+                  compact={dimensionsEnabled}
                 />
               )}
               {dimensionsEnabled && (

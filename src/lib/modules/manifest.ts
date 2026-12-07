@@ -54,6 +54,7 @@ export const MODULE_IDS = [
   'inbox',
   'collections',
   'pos',
+  'spend',
   'webshop',
   'skatteverket',
   'deadlines',
@@ -323,8 +324,8 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // a company without webshop stores pays it to 19xx or 1686.
     uses: ['payments', 'transactions', 'vat', 'webshop'],
     libFolders: ['invoices', 'customers', 'articles', 'sales-orders', 'customer-loss'],
-    operationPrefixes: ['invoices', 'peppol', 'customers'],
-    v1Segments: ['invoices', 'customers', 'articles', 'peppol', 'setoffs'],
+    operationPrefixes: ['invoices', 'peppol', 'customers', 'articles', 'recurring-invoice-schedules'],
+    v1Segments: ['invoices', 'customers', 'articles', 'peppol', 'setoffs', 'recurring-invoice-schedules'],
     jurisdictions: SE,
   },
   {
@@ -394,8 +395,8 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     layer: 'process',
     uses: ['transactions', 'vat'],
     libFolders: ['expenses', 'mileage'],
-    operationPrefixes: ['expense-claims'],
-    v1Segments: ['expense-claims'],
+    operationPrefixes: ['expense-claims', 'mileage-trips'],
+    v1Segments: ['expense-claims', 'mileage-trips'],
     jurisdictions: SE,
   },
   {
@@ -443,7 +444,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // schedule dates and its Viktiga datum sync with the Arkiv pipeline.
     // corporate: the årsredovisning checks the aktiekapital note's share count
     // against the aktiebok, when the company keeps one (bolaget/reconcile.ts).
-    uses: ['import', 'inbox', 'parties', 'payroll', 'transactions', 'corporate'],
+    // deadlines: the årsredovisning warns against the årsstämma limit the
+    // deadline calendar counts (tax/annual-report-deadlines.ts).
+    uses: ['import', 'inbox', 'parties', 'payroll', 'transactions', 'corporate', 'deadlines'],
     // commitments: agreements, ställda säkerheter and eventualförpliktelser,
     // the group structure (Bolaget, behind BOLAGET_COMPANY_IDS).
     libFolders: ['bokslut', 'commitments'],
@@ -542,6 +545,22 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     libFolders: ['pos-sales'],
     operationPrefixes: ['pos-sales'],
     v1Segments: ['pos-sales'],
+    jurisdictions: SE,
+  },
+  {
+    id: 'spend',
+    kind: 'block',
+    name: 'Card spend',
+    nameSv: 'Kortköp',
+    summary: 'Expenses from a connected company card or spend platform, received with their receipts and coding and booked one verifikat each.',
+    dependsOn: [],
+    layer: 'process',
+    // An utlägg is owed on the liability an employee's expense claim books
+    // to (resolveExpenseLiabilityAccount, lib/expenses/payer.ts).
+    uses: ['expenses'],
+    libFolders: ['spend'],
+    operationPrefixes: ['spend'],
+    v1Segments: ['spend'],
     jurisdictions: SE,
   },
   {
@@ -696,8 +715,11 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     dependsOn: [],
     layer: 'surface',
     // supplier-invoices: the client list's Väntar på kund and Redo att betala read its attest queues (crm#1569).
-    uses: ['bank-feed', 'deadlines', 'supplier-invoices'],
-    libFolders: ['byra', 'clients', 'portfolio'],
+    // invoicing: the client list sorts by the byrå's customer number with the customer register's
+    // Kundnr collation (lib/customers/sort.ts). Code only: a pure compare, no invoicing data.
+    uses: ['bank-feed', 'deadlines', 'invoicing', 'supplier-invoices'],
+    // byra-billing: the firm chooses which clients keep full access and who pays.
+    libFolders: ['byra', 'byra-billing', 'clients', 'portfolio'],
     // The firm's recurring tasks for agents (#4166): the writes per client, the week across them.
     operationPrefixes: ['byra-tasks'],
     v1Segments: ['portfolio', 'byra', 'byra-tasks'],

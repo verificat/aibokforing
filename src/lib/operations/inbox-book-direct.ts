@@ -38,10 +38,13 @@ import {
 import { bookDirectDocumentCurrency, bookDirectFxRefusal } from '@/lib/bookkeeping/book-direct-prefill'
 import { refuseImportVatWithoutBase } from '@/lib/bookkeeping/import-vat-base'
 import { recordVoucherWarningsAcknowledged, runVoucherWarningsGuard } from '@/lib/bookkeeping/voucher-warnings-guard'
+import { foreignSellerVoucherWarnings } from '@/lib/vat/voucher-foreign-seller-warning'
 import { reverseOrphanedJournalEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
+import { resolveCashAccountVoucherSeries } from '@/lib/bookkeeping/cash-account-voucher-series'
+import { firstVoucherSeries, resolveReceiptVoucherSeries } from '@/lib/bookkeeping/receipt-voucher-series'
 import { linkToJournalEntry } from '@/lib/core/documents/document-service'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { renderChannelContextNotes } from '@/lib/documents/channel-context-notes'
@@ -90,7 +93,8 @@ export async function bookInboxItemDirectly(
     .eq('company_id', ctx.companyId)
     .maybeSingle()
 
-  if (fetchError) {
+  // 22P02: an id that is not a UUID names no item, answered 404 below.
+  if (fetchError && fetchError.code !== '22P02') {
     // Surface the real DB error instead of masking as 404. Common cause:
     // the migration adding `created_journal_entry_id` hasn't been
     // applied to this database (e.g. local dev DB lagging staging).
@@ -203,9 +207,15 @@ export async function bookInboxItemDirectly(
 
   // The person's own lines: the booking-time VAT, revenue and duplicate
   // warnings apply, confirmed through acknowledged_warnings
-  // (lib/bookkeeping/voucher-warnings-guard.ts).
+  // (lib/bookkeeping/voucher-warnings-guard.ts), and so does the item's
+  // seller abroad against the lines (no reverse charge, or the wrong box).
+  const reading = (item as { extracted_data?: unknown }).extracted_data ?? null
+  const foreignSeller = reading
+    ? await foreignSellerVoucherWarnings(ctx.supabase, ctx.companyId, body.lines, [reading], ctx.log)
+    : []
   const voucherGuard = await runVoucherWarningsGuard(ctx.supabase, ctx.companyId, body, ctx.log, {
     acknowledged: body.acknowledged_warnings,
+    ...(foreignSeller.length > 0 ? { extra: foreignSeller } : {}),
   })
   if (!voucherGuard.ok) {
     return refused(errorResponseFromCode(voucherGuard.code, ctx.log, { requestId: ctx.requestId, details: voucherGuard.details }))
@@ -252,6 +262,24 @@ export async function bookInboxItemDirectly(
   // The bank row's own ledger account: the booking context names it, and the
   // row holds the verifikat's line on it once claimed below.
   let settlementAccount: string | null = null
+  // A receipt takes the receipts series when the company has one, behind the
+  // bank account's own series when booked against a bank row
+  // (receipt-voucher-series.ts). Anything else posts on its type's series as
+  // it always has: this door names no series unless the receipt rule applies.
+  const receiptSeries = await resolveReceiptVoucherSeries(ctx.supabase, ctx.companyId, {
+    inboxItemIds: [item.id],
+    transactionId: transaction?.id ?? null,
+  })
+  const voucherSeries = receiptSeries
+    ? (
+        await firstVoucherSeries({
+          bankAccount: transaction
+            ? () => resolveCashAccountVoucherSeries(ctx.supabase, ctx.companyId, transaction!.cash_account_id)
+            : undefined,
+          receipt: async () => receiptSeries,
+        })
+      )?.series
+    : undefined
   try {
     if (transaction) {
       settlementAccount = await resolveSettlementAccount(ctx.supabase, ctx.companyId, transaction.cash_account_id,
@@ -282,6 +310,7 @@ export async function bookInboxItemDirectly(
           : {}),
         notes: effectiveNotes,
         lines: body.lines,
+        ...(voucherSeries ? { voucher_series: voucherSeries } : {}),
       },
     })
   } catch (err) {

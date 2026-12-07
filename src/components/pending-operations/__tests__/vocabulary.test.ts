@@ -359,6 +359,17 @@ describe('complianceWarningOf', () => {
     ).toEqual({ kind: 'missing_underlag' })
   })
 
+  it("reads a salary payment's Swedish note on a paid or booked run as the warning the UI words in the viewer's language", () => {
+    // The staged note is this Swedish text (pinned in lib/operations/__tests__/salary-run-bank-payment.test.ts).
+    const note = sv.pending.warning_salary_unpaid
+    expect(
+      complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { compliance_warning: note } }),
+    ).toEqual({ kind: 'salary_unpaid' })
+    // An approved run stages no note, and the review says nothing.
+    expect(complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { total: 100 } })).toBeNull()
+    expect(looksSwedish(en.pending.warning_salary_unpaid)).toBe(false)
+  })
+
   it('reads invoice VAT explanations from the Swedish vat_warnings, never the English compliance_warning', () => {
     const preview = {
       compliance_warning: 'EU_CUSTOMER_SWEDISH_VAT: Swedish VAT on an EU customer.',
@@ -511,7 +522,7 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
     }
   })
 
-  it('warns that a recurring schedule with auto_send emails every run, exactly when that raises it to high', () => {
+  it('warns that a recurring schedule with auto_send sends every run, exactly when that raises it to high', () => {
     for (const lang of ['sv', 'en'] as const) {
       const t = translator(lang)
       const expected = messages(lang).pending.warning_recurring_schedule_auto_send
@@ -520,12 +531,16 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
         expect(getRiskLevel(type, { auto_send: true })).toBe('high')
         expect(singleActionWarning(type, { auto_send: true }, t)).toBe(expected)
         expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'high', params: { auto_send: true } }, t)).toBe(expected)
-        // Without auto_send the schedule stays medium and its row shows nothing.
+        // Without auto_send the schedule stays medium: its row shows nothing,
+        // and the approval says what the schedule does, drafts only.
         expect(getRiskLevel(type, { auto_send: false })).toBe('medium')
-        expect(singleActionWarning(type, { auto_send: false }, t)).toBe('')
+        expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'medium', params: { auto_send: false } }, t)).toBe('')
+        const own = messages(lang).pending[`warning_${type}`]
+        expect(own).toBeTruthy()
+        expect(singleActionWarning(type, { auto_send: false }, t)).toBe(own)
       }
     }
-    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('mejlas till kunden')
+    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('utfärdas och skickas till kunden')
   })
 })
 

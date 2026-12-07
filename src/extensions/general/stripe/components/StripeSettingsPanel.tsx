@@ -18,6 +18,7 @@ import {
 import { MAX_BACKFILL_YEARS } from '../types'
 import type { StripeStatusResponse } from '../types'
 import { InvoicePaymentLinksRow } from './InvoicePaymentLinksRow'
+import { StripeBalanceAccountRow } from './StripeBalanceAccountRow'
 
 type ConnectionInfo = NonNullable<StripeStatusResponse['connection']>
 
@@ -56,18 +57,33 @@ export default function StripeSettingsPanel() {
               : code
       }
       // Non-SEK balance transactions get their own sentence on any counted
-      // outcome: the SEK account on 1686 can never carry them.
-      syncNote={(outcome) =>
-        'values' in outcome && outcome.values.foreignCurrency > 0
-          ? t('sync_foreign_currency', { count: outcome.values.foreignCurrency })
-          : null
-      }
+      // outcome: where they are, or that some could not come in.
+      syncNote={(outcome) => {
+        if (!('values' in outcome)) return null
+        const notes = [
+          outcome.values.foreignCurrency > 0
+            ? t('sync_foreign_currency', { count: outcome.values.foreignCurrency })
+            : null,
+          outcome.values.foreignCurrencyLeftOut > 0
+            ? t('sync_foreign_currency_left_out', { count: outcome.values.foreignCurrencyLeftOut })
+            : null,
+        ].filter((note): note is string => note !== null)
+        return notes.length > 0 ? notes.join(' ') : null
+      }}
       renderBadges={(c) =>
         !c.livemode && c.status === 'active' ? <Badge variant="warning">{t('test_mode')}</Badge> : null
       }
       // Connecting does not turn invoice links on (that is the opt-in under
       // Settings > Invoicing): show the switch where the merchant expects it.
-      renderExtras={(c) => (c.status === 'active' ? <InvoicePaymentLinksRow /> : null)}
+      // The balance's account is chosen here too, before the first sync if need be.
+      renderExtras={(c) =>
+        c.status === 'active' ? (
+          <>
+            <StripeBalanceAccountRow />
+            <InvoicePaymentLinksRow />
+          </>
+        ) : null
+      }
       renderConnect={({ failureCopy }) => {
         async function handleConnect() {
           if (connecting) return

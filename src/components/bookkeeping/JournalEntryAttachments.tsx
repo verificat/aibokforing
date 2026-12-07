@@ -42,6 +42,7 @@ import { useViewerLock } from '@/components/ui/viewer-lock'
 import { useBranding } from '@/lib/branding/brand-context'
 import { DOCUMENT_UPLOAD_ACCEPT } from '@/lib/documents/upload-types'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
+import { panelDocument } from '@/components/bookkeeping/underlag-panel'
 
 // "Fel verifikation": a dialog, mounted (and its code loaded) when an
 // underlag's link is first struck.
@@ -50,6 +51,13 @@ const StrikeUnderlagDialog = dynamic(() => import('@/components/bookkeeping/Stri
 // "Välj från inkorgen": mounted when it is first used, so the picker's code
 // loads then and not with every page that lists verifikat.
 const InboxDocumentPicker = dynamic(() => import('@/components/bookkeeping/InboxDocumentPicker'))
+
+// The viewer of the panel beside a verifikat (variant 'panel'): its code
+// (pdf.js among it) loads when the panel shows a document, not with every
+// page that lists verifikat.
+const DocumentViewerPane = dynamic(() => import('@/components/bookkeeping/DocumentViewerPane'), {
+  loading: () => <Skeleton className="h-full w-full rounded-lg" />,
+})
 
 interface DocumentRecord {
   id: string
@@ -80,15 +88,37 @@ interface StrikeRecord {
 interface JournalEntryAttachmentsProps {
   journalEntryId: string
   onCountChange?: (count: number) => void
+  /** The underlag are read (or could not be): how tall the list is, is now known. */
+  onRead?: () => void
   /**
    * 'section': embedded under a DetailSection kicker that already names the
-   * group and states the empty case (verifikat detail page). Drops the own
+   * group and states the empty case (the supplier invoice page). Drops the own
    * border, heading and empty line so nothing is said twice; the action
    * buttons and the document list stay. Default keeps the self-contained
    * foldout look used by JournalEntryList.
+   *
+   * 'panel': as 'section', in the fixed underlag panel of the verifikat
+   * page. The underlag itself is shown at once in the viewer under the list,
+   * never folded: a row picks which one. Where the panel stands beside
+   * the verifikat (a container 960px wide) the viewer fills the panel's
+   * height, and a verifikat with none keeps the viewer's place; stacked, the
+   * viewer is 60vh and a verifikat with none shows the list's state only.
    */
-  variant?: 'default' | 'section'
+  variant?: 'default' | 'section' | 'panel'
 }
+
+/**
+ * The panel's own box and its viewer's (variant 'panel'). Beside the
+ * verifikat (the page's @container at 960px) the panel is a fixed-height
+ * column: the box is a flex column and the viewer takes what the list leaves.
+ * Stacked, the viewer is 60vh, the height a folded preview opened to.
+ */
+const PANEL_BOX_CLASS = 'flex min-h-0 flex-1 flex-col'
+const PANEL_VIEWER_CLASS = 'h-[60vh] @min-[960px]:h-auto @min-[960px]:min-h-64 @min-[960px]:flex-1'
+/** A verifikat with no underlag keeps the viewer's place beside it; stacked, the list's state says it. */
+const PANEL_VIEWER_EMPTY_CLASS = 'hidden @min-[960px]:block @min-[960px]:min-h-64 @min-[960px]:flex-1'
+/** Beside the verifikat a long list scrolls in what the viewer leaves, never past the panel's height. */
+const PANEL_LIST_CLASS = '@min-[960px]:min-h-0 @min-[960px]:overflow-y-auto'
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -99,9 +129,11 @@ function formatFileSize(bytes: number): string {
 export default function JournalEntryAttachments({
   journalEntryId,
   onCountChange,
+  onRead,
   variant = 'default',
 }: JournalEntryAttachmentsProps) {
-  const embedded = variant === 'section'
+  const panel = variant === 'panel'
+  const embedded = variant === 'section' || panel
   const t = useTranslations('journal_attachments')
   const tCommon = useTranslations('common')
   const { appName } = useBranding()
@@ -114,6 +146,8 @@ export default function JournalEntryAttachments({
   // (Stil v3 states), never an empty list that reads as "no underlag".
   const [loadFailed, setLoadFailed] = useState(false)
   const [expandedDoc, setExpandedDoc] = useState<string | null>(null)
+  // The panel's pick: which listed underlag its viewer shows (panelDocument).
+  const [pickedDoc, setPickedDoc] = useState<string | null>(null)
   const [showUpload, setShowUpload] = useState(false)
   const [showInboxPicker, setShowInboxPicker] = useState(false)
   const [inboxPickerUsed, setInboxPickerUsed] = useState(false)
@@ -139,6 +173,8 @@ export default function JournalEntryAttachments({
 
   const onCountChangeRef = useRef(onCountChange)
   onCountChangeRef.current = onCountChange
+  const onReadRef = useRef(onRead)
+  onReadRef.current = onRead
   // An instance the parent replaced (a list row remounted after a sweep) may
   // still finish a read: its count is stale and must not reach the parent.
   const mountedRef = useRef(true)
@@ -225,6 +261,8 @@ export default function JournalEntryAttachments({
       if (latest()) setLoadFailed(true)
     } finally {
       setLoading(false)
+      // A read a newer one replaced says nothing about the list on screen.
+      if (latest()) onReadRef.current?.()
     }
   }, [journalEntryId])
 
@@ -357,18 +395,29 @@ export default function JournalEntryAttachments({
 
   if (loading) {
     return (
-      <LateReveal className="space-y-2 py-2" aria-label={t('loading')}>
-        <Skeleton className="h-4 w-56" />
-        <Skeleton className="h-4 w-40" />
+      // The button row and one document row: what most verifikat resolve into.
+      <LateReveal className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t pt-3 mt-3'} aria-label={t('loading')}>
+        <div className={cn('mb-2 flex items-center gap-2', embedded ? 'justify-end' : 'justify-between')}>
+          {!embedded && <Skeleton className="h-4 w-20" />}
+          <div className="flex items-center gap-2">
+            <Skeleton className="h-7 w-36 rounded-md" />
+            <Skeleton className="h-7 w-20 rounded-md" />
+          </div>
+        </div>
+        <Skeleton className="h-10 w-full" />
+        {/* The viewer's place beside the verifikat, so the panel does not change shape when the list lands. */}
+        {panel && <Skeleton className={cn('mt-3 w-full rounded-lg', PANEL_VIEWER_EMPTY_CLASS)} />}
       </LateReveal>
     )
   }
 
   // The heading counts what the verifikat holds, as onCountChange does.
   const shownUnderlag = underlagCount(documents)
+  // The underlag the panel's viewer shows; the list's other rows pick another.
+  const inViewer = panel ? panelDocument(documents, pickedDoc) : null
 
   return (
-    <div className={embedded ? undefined : 'border-t pt-3 mt-3'}>
+    <div className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t pt-3 mt-3'}>
       <input
         ref={replaceFileInputRef}
         type="file"
@@ -430,7 +479,7 @@ export default function JournalEntryAttachments({
           </p>
         )
       ) : (
-        <div className="space-y-1">
+        <div className={cn('space-y-1', panel && PANEL_LIST_CLASS)}>
           {documents.map((doc) => {
             const isReplacing = replacingDocId === doc.id
             const kind = documentPreviewKind(doc.mime_type, doc.file_name)
@@ -456,10 +505,28 @@ export default function JournalEntryAttachments({
                 }
               />
             ) : null
+            const shownInPanel = inViewer?.id === doc.id
             return (
               <div key={doc.id}>
-                <div className="flex items-center gap-2 text-sm py-1.5 px-2 rounded-sm bg-muted/50">
-                  {previewable ? (
+                <div className={cn('flex items-center gap-2 text-sm py-1.5 px-2 rounded-sm', shownInPanel ? 'bg-secondary' : 'bg-muted/50')}>
+                  {panel ? (
+                    // The panel shows the underlag at once, never folded: a
+                    // row picks which one its viewer shows, whatever the kind
+                    // (one it cannot draw says so there, with a new tab).
+                    <button
+                      type="button"
+                      onClick={() => setPickedDoc(doc.id)}
+                      aria-pressed={shownInPanel}
+                      className="flex min-w-0 flex-1 items-center gap-2 text-left hover:text-primary transition-colors"
+                    >
+                      {kind === 'image' ? (
+                        <PhotoIcon className="h-4 w-4 text-muted-foreground shrink-0" />
+                      ) : (
+                        <DocumentTextIcon className="h-4 w-4 text-muted-foreground shrink-0" />
+                      )}
+                      <span className={cn('truncate flex-1', struck && 'line-through text-muted-foreground')}>{doc.file_name}</span>
+                    </button>
+                  ) : previewable ? (
                     // The chevron, the icon and the file name are one toggle:
                     // the 16 px chevron alone was the most rage-clicked target
                     // on /bookkeeping.
@@ -584,6 +651,25 @@ export default function JournalEntryAttachments({
               </div>
             )
           })}
+        </div>
+      )}
+
+      {panel && !(loadFailed && documents.length === 0) && (
+        <div className={cn('mt-3 min-w-0', inViewer ? PANEL_VIEWER_CLASS : PANEL_VIEWER_EMPTY_CLASS)}>
+          {inViewer ? (
+            <DocumentViewerPane
+              documentId={inViewer.id}
+              mime={inViewer.mime_type}
+              fileName={inViewer.file_name}
+              className="rounded-lg bg-control shadow-raised"
+            />
+          ) : (
+            // Beside the verifikat the viewer keeps its place; the kicker
+            // line above says there is no underlag, so this box says nothing.
+            <div aria-hidden="true" className="flex h-full items-center justify-center rounded-lg bg-control shadow-raised">
+              <DocumentTextIcon className="h-6 w-6 text-muted-foreground" />
+            </div>
+          )}
         </div>
       )}
 

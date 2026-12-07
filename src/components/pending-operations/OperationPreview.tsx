@@ -23,8 +23,11 @@ import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-in
 import { AttachDocumentPreview } from '@/components/bookkeeping/AttachDocumentPreview'
 import { MatchTransactionInvoicePreview } from '@/components/bookkeeping/MatchTransactionInvoicePreview'
 import { LinkDocumentsPreview } from './LinkDocumentsPreview'
+import { BulkSendInvoicesPreview } from './BulkSendInvoicesPreview'
 import { ReconciliationMatchPreview, hasReconciliationMatchDetails } from './ReconciliationMatchPreview'
 import { PurchaseCategoryPreview } from './PurchaseCategoryPreview'
+import { SalaryPayeeList, stagedSalaryPayees } from '@/components/salary/SalaryPayeeList'
+import { SupplierPayeeList, stagedSupplierPayees } from '@/components/payments/SupplierPayeeList'
 import { ProposalDocument } from './ProposalDocument'
 import { proposalDocumentRef } from './proposal-document'
 import { DocumentViewButton } from '@/components/bookkeeping/DocumentViewButton'
@@ -573,7 +576,8 @@ export function StagedLinesTable({
 
 // showSeries: false for a toEntryPreview payload, which carries no series;
 // the engine picks it per source type at commit, so defaulting to A here
-// would state a series the verifikat may not get. The missing-underlag
+// would state a series the verifikat may not get. A payload that states the
+// series the engine will pick (mark_invoice_paid's) shows it. The missing-underlag
 // warning (BFL 5 kap 6 §) is read by complianceWarningOf and rendered by
 // OperationPreview above every preview type, not here.
 function VoucherPreview({ data, showSeries = true }: { data: Record<string, unknown>; showSeries?: boolean }) {
@@ -730,6 +734,12 @@ const GENERIC_PREVIEW_SKIPPED_KEYS = new Set(['period_status', 'compliance_warni
 // One verifikat per row (journal_entries): each a toEntryPreview payload.
 function isEntryPreviewList(value: unknown): value is Record<string, unknown>[] {
   return Array.isArray(value) && value.length > 0 && value.every(isEntryPreview)
+}
+
+// An entry payload that names its verifikationsserie: the staging tool
+// resolved it as the engine will at approval.
+function statesSeries(entry: Record<string, unknown>): boolean {
+  return typeof entry.voucher_series === 'string' && entry.voucher_series !== ''
 }
 
 // A plain value the card can state on one line: text, a number, yes/no, or a
@@ -929,7 +939,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
   return (
     <div className="space-y-3">
       {entryPreviews.map(([key, value]) => (
-        <VoucherPreview key={key} data={value as Record<string, unknown>} showSeries={false} />
+        <VoucherPreview key={key} data={value as Record<string, unknown>} showSeries={statesSeries(value as Record<string, unknown>)} />
       ))}
       {entryLists.map(([key, value]) => {
         const list = value as Record<string, unknown>[]
@@ -941,7 +951,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
             </p>
             {shown.map((entry, i) => (
               <div key={i} className={cn(i > 0 && !template && 'border-t pt-3')}>
-                <VoucherPreview data={entry} showSeries={false} />
+                <VoucherPreview data={entry} showSeries={statesSeries(entry)} />
               </div>
             ))}
             {shown.length < list.length && (
@@ -1190,7 +1200,11 @@ function LinkDocumentToVoucherPreview({
 /** The warning as the approver reads it: the UI's own words where the UI owns them. */
 export function useComplianceWarningText(): (warning: ComplianceWarning) => string {
   const t = useTranslations('pending')
-  return (warning) => (warning.kind === 'missing_underlag' ? t('warning_missing_underlag') : warning.text)
+  return (warning) => {
+    if (warning.kind === 'missing_underlag') return t('warning_missing_underlag')
+    if (warning.kind === 'salary_unpaid') return t('warning_salary_unpaid')
+    return warning.text
+  }
 }
 
 /**
@@ -1249,6 +1263,8 @@ export function OperationPreview({
         return template ? <MatchInvoiceFacts data={op.preview_data} /> : <MatchTransactionInvoicePreview data={op.preview_data} />
       case 'link_documents_to_vouchers':
         return <LinkDocumentsPreview data={op.preview_data} />
+      case 'bulk_send_invoices':
+        return <BulkSendInvoicesPreview data={op.preview_data} />
       case 'link_document_to_voucher':
         return (
           <LinkDocumentToVoucherPreview
@@ -1266,6 +1282,19 @@ export function OperationPreview({
           : <GenericPreview data={op.preview_data} detail={detail} />
       case 'set_inbox_purchase_category':
         return <PurchaseCategoryPreview data={op.preview_data} />
+      case 'prepare_salary_payment_orders': {
+        // Each payment as the run page's Betala via banken lists it: the
+        // staged preview is that dialog's dry run.
+        const salary = stagedSalaryPayees(op.preview_data)
+        return salary ? <SalaryPayeeList payees={salary.payees} total={salary.total} /> : <GenericPreview data={op.preview_data} detail={detail} />
+      }
+      case 'prepare_payment_orders': {
+        // Each supplier payment as Betala via banken lists it: the staged
+        // preview is that dialog's dry run. A payment in to the skattekonto
+        // states no lines and keeps the plain review.
+        const supplier = stagedSupplierPayees(op.preview_data)
+        return supplier ? <SupplierPayeeList payees={supplier.payees} total={supplier.total} /> : <GenericPreview data={op.preview_data} detail={detail} />
+      }
       default:
         return <GenericPreview data={op.preview_data} detail={detail} />
     }

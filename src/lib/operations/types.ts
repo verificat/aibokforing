@@ -37,6 +37,7 @@ import type { z } from 'zod'
 import type { ApiKeyScope } from '@/lib/auth/api-keys'
 import type { StructuredErrorRemediation } from '@/lib/errors/structured-errors'
 import type { Logger } from '@/lib/logger'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 import type { PendingOperationType } from '@/types'
 
 export type OperationHttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
@@ -53,6 +54,14 @@ export interface OperationContext {
    * of that pending operation, not a direct call through a door.
    */
   pendingOperationId?: string
+  /**
+   * Set only by the staged-operation commit path, from a person's single
+   * approval in the app: the refusal codes they read and confirmed when the
+   * first approval asked (the commit route's acknowledged_warnings). No other
+   * door sets it, so an operation reads a person's answer from here, never
+   * from its input.
+   */
+  acknowledgedWarnings?: readonly string[]
   /**
    * Set to 'mcp' by the MCP door of a direct write (OperationMcpBinding.direct),
    * for an operation that records who wrote a row (a forecast row's source);
@@ -108,6 +117,14 @@ export type OperationOutcome<O> =
        * these ids instead of 'rejected' (issue #842).
        */
       partialPostedIds?: Record<string, string>
+      /**
+       * The refusal is the approver's, not the proposal's: it came before any
+       * write, and only another approver can answer it (a person's
+       * confirmation in the app). The staged-operation commit path then puts
+       * the proposal back to 'pending' for that approver instead of using it
+       * up. Read by that path only.
+       */
+      returnToPending?: boolean
     }
 
 export interface OperationDocs {
@@ -182,11 +199,13 @@ export interface OperationMcpBinding {
   stage?: {
     pendingType: PendingOperationType
     /**
-     * The one-line title the approver sees, in Swedish. `preview` is the dry
-     * run's preview the operation is staged with, for a title that names what
-     * the input only points at (the invoice number behind an id).
+     * The one-line title the approver sees, written in Swedish with the
+     * stagedTitle tag so the queue can say it in the approver's language
+     * (lib/pending-operations/staged-title.ts). `preview` is the dry run's
+     * preview the operation is staged with, for a title that names what the
+     * input only points at (the invoice number behind an id).
      */
-    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => string
+    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => StagedTitle
     /**
      * For a pending type that existed before its operation did: rewrites
      * params staged in the old shape into the operation's input, so a row

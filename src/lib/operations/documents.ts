@@ -27,7 +27,7 @@ import { AttachDocumentSchema } from '@/lib/api/schemas'
 import { getDocumentMetadata, listDocumentsPage, removeDocument } from '@/lib/documents/document-actions'
 import { setDocumentTypeByPerson } from '@/lib/documents/classify/set-type'
 import { fillTypeFromClassification } from '@/lib/documents/locked-period'
-import { DOC_TYPES } from '@/lib/documents/classify/taxonomy'
+import { CORPORATE_DOC_TYPES, DOC_TYPES } from '@/lib/documents/classify/taxonomy'
 import { FOLDER_ORDER } from '@/lib/arkiv/folders'
 import { typesFor } from '@/lib/arkiv/list-records'
 import {
@@ -44,9 +44,12 @@ import {
   attachDocumentToTransaction,
   detachDocumentFromTransaction,
 } from '@/lib/transactions/document-attach'
+import { previewDocumentStrike, strikeDocumentLink, STRIKE_REASON_MAX_LENGTH } from '@/lib/documents/strike-link'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { createServiceClient } from '@/lib/supabase/server'
 import { requireCompanyWriter } from './access'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -117,7 +120,7 @@ export const documentsList = defineOperation({
     pitfalls: [
       'linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one.',
       'Dates filter the upload time in UTC, not the invoice date on the document.',
-      'doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.',
+      'doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.',
       'A type is a person\'s (PUT /documents/{id}/type, Dokument) or the reading\'s, which can be wrong: check the text (GET /documents/{id}?include=text) before acting on it.',
       'The page is in data.documents with data.next_cursor; a cursor that no longer decodes starts from the first page.',
     ],
@@ -127,7 +130,7 @@ export const documentsList = defineOperation({
     doc_type: z
       .enum(DOC_TYPE_FILTERS)
       .optional()
-      .describe('Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other), or with no type (untyped). Default: all.'),
+      .describe('Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other), or with no type (untyped). Default: all.'),
     linked: z
       .enum(['true', 'false'])
       .optional()
@@ -401,7 +404,7 @@ export const documentsDelete = defineOperation({
     description:
       'Stage deleting an uploaded document and its file. Refused while a verifikat (BFL 7 kap 2 §), supplier invoice, utlägg, booked inbox item or bank transaction holds it. Use for duplicates or wrong uploads only; cannot be undone.',
     keywords: ['ta bort underlag', 'radera dokument', 'ta bort kvitto', 'dubblett underlag', 'fel uppladdning'],
-    stage: { pendingType: 'delete_document', title: () => 'Ta bort underlag' },
+    stage: { pendingType: 'delete_document', title: () => stagedTitle('delete_document')`Ta bort underlag` },
   },
   run: async (ctx, { document_id }, { dryRun }) => {
     const outcome = await removeDocument(ctx, document_id, { dryRun })
@@ -432,7 +435,7 @@ export const documentsSetType = defineOperation({
   docs: {
     summary: 'Set what an archived document is (its type in Dokument).',
     description:
-      'A person\'s type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (minutes.board and minutes.agm to Bolagshandlingar). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.',
+      `A person's type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (${CORPORATE_DOC_TYPES.join(', ')} to Bolagshandlingar, payslip to Lön). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.`,
     useWhen: 'A document sits under Utan typ or under the wrong type, e.g. board or general meeting minutes uploaded through the API.',
     doNotUseFor:
       'Booking a document (that is the inbox and the verifikat), or linking it to a verifikat (POST /documents/{id}/link, gnubok_link_document_to_voucher).',
@@ -448,7 +451,7 @@ export const documentsSetType = defineOperation({
   },
   input: z.object({
     document_id: DOCUMENT_ID,
-    doc_type: z.enum(DOC_TYPES).describe('minutes.board = Styrelseprotokoll, minutes.agm = Stämmoprotokoll.'),
+    doc_type: z.enum(DOC_TYPES).describe('minutes.board = Styrelseprotokoll, minutes.agm = Stämmoprotokoll, share_register = Aktiebok, payslip = Lönebesked.'),
   }),
   output: z.object({
     document_id: z.string().uuid(),
@@ -465,7 +468,7 @@ export const documentsSetType = defineOperation({
     name: 'gnubok_set_document_type',
     title: 'Set Document Type',
     description:
-      'Stage setting an archived document\'s type, as "Ändra typ" in Dokument: it moves from Utan typ to its folder (minutes.board, minutes.agm: Bolagshandlingar). Nothing is booked; set again to undo. document_id from gnubok_list_records or an upload.',
+      `Stage an archived document's type, as "Ändra typ" in Dokument: it moves to its folder (${CORPORATE_DOC_TYPES.join(', ')}: Bolagshandlingar). Nothing is booked; set again to undo. document_id from gnubok_list_records or an upload.`,
     keywords: [
       'dokumenttyp',
       'ändra typ',
@@ -476,6 +479,7 @@ export const documentsSetType = defineOperation({
       'styrelseprotokoll',
       'stämmoprotokoll',
       'protokoll',
+      'lönebesked',
       'klassificera dokument',
       'document type',
       'set document type',
@@ -483,7 +487,7 @@ export const documentsSetType = defineOperation({
     ],
     stage: {
       pendingType: 'set_document_type',
-      title: (_input, preview) => `Ändra dokumenttyp: ${String(preview?.file_name ?? '')} (${String(preview?.new_type ?? '')})`,
+      title: (_input, preview) => stagedTitle('set_document_type')`Ändra dokumenttyp: ${String(preview?.file_name ?? '')} (${String(preview?.new_type ?? '')})`,
     },
   },
   run: async (ctx, { document_id, doc_type }, { dryRun }) => {
@@ -642,7 +646,7 @@ export const transactionsAttachDocument = defineOperation({
     stage: {
       pendingType: 'attach_document_to_transaction',
       title: (input, preview = {}) =>
-        `Koppla bilaga: ${preview.document_file_name} → ${preview.transaction_description || input.transaction_id}`,
+        stagedTitle('attach_document_to_transaction')`Koppla bilaga: ${preview.document_file_name} → ${preview.transaction_description || input.transaction_id}`,
       // AttachDocumentPreview's shape: both sides of the pairing, and what
       // it replaces or joins. A pinned document that is räkenskapsinformation
       // is never replaced: the new one is added beside it on the verifikat
@@ -755,7 +759,163 @@ export const transactionsDetachDocument = defineOperation({
     description:
       'Stage taking the pinned document off an unbooked bank transaction (a wrong receipt). Releases the matched inbox item too. Refused once the document is linked to a verifikat; the document stays in the archive.',
     keywords: ['ta bort underlag från transaktion', 'koppla bort kvitto', 'fel kvitto', 'lossa underlag'],
-    stage: { pendingType: 'detach_document_from_transaction', title: () => 'Koppla bort underlag från transaktion' },
+    stage: { pendingType: 'detach_document_from_transaction', title: () => stagedTitle('detach_document_from_transaction')`Koppla bort underlag från transaktion` },
   },
   run: (ctx, { transaction_id }, { dryRun }) => detachDocumentFromTransaction(ctx, transaction_id, { dryRun }),
+})
+
+/** "A36", or the id when the verifikat has no number. */
+function verifikatName(v: unknown): string {
+  const row = (v ?? {}) as { journal_entry_id?: string; voucher_series?: string | null; voucher_number?: number | null }
+  const label = formatVoucher(row)
+  return label === '-' ? (row.journal_entry_id ?? '') : label
+}
+
+/**
+ * A wrongly linked underlag on a posted verifikat (lib/documents/strike-link.ts,
+ * enforce_document_link_strike): the link is struck in place with who, when
+ * and why, and the right verifikat gets a byte-identical copy. The dashboard's
+ * POST /api/documents/:id/strike calls the same service.
+ *
+ * Over v1 and MCP it is only staged: the pending type is approvable by a
+ * person in the app alone (WEB_ONLY_APPROVAL_TYPES), so no key, whatever its
+ * scopes, strikes a link; the person who approves makes the rättelse.
+ */
+export const documentsStrikeLink = defineOperation({
+  id: 'documents.strike-link',
+  kind: 'write',
+  scope: 'documents:write',
+  risk: 'high',
+  reversible: false,
+  docs: {
+    summary: 'Strike the link of a document attached to the wrong posted verifikat, and give the right verifikat a copy.',
+    description:
+      'For an underlag linked to the wrong verifikat. The document stays on that verifikat, struck, with when, who and why (a rättelse of the verifikation, BFL 5 kap 9 §; BFNAR 2013:2 punkt 5.15); it no longer counts as its underlag. The verifikat named by journal_entry_id gets a byte-identical copy. Nothing is deleted or moved, and a strike can never be undone. Only for posted verifikat in an open, unlocked period after the lock date. Dry-runnable. Staged only: a person approves it in Accounted, never a key or an agent.',
+    useWhen: 'A document was linked to the wrong posted verifikat and the verifikat it belongs to is known.',
+    doNotUseFor:
+      'A document on an unbooked bank transaction (POST /transactions/{id}/detach-document), the same file on two verifikat (link a copy with POST /documents/{id}/link and copy: true), or a verifikat whose amounts or accounts are wrong (a rättelse of the entry).',
+    pitfalls: [
+      'Send it with ?stage=true: without it the write answers 400 STAGE_REQUIRED and does nothing. The staged strike is approved by a person in Accounted; the approve endpoint and gnubok_approve_pending_operation refuse it.',
+      'The strike is permanent: DOC_STRIKE_ALREADY_STRUCK on a second try.',
+      'The verifikat holding the document must be posted (DOC_STRIKE_NOT_POSTED) and its period open (DOC_STRIKE_PERIOD_LOCKED); past a lock only a storno of the verifikat remains.',
+      'The underlag a bank transaction or a supplier invoice holds as its own cannot be struck: DOC_STRIKE_PINNED_TRANSACTION or DOC_STRIKE_PINNED_SUPPLIER_INVOICE.',
+      'journal_entry_id is the verifikat the document belongs to, never the one it is on now: DOC_STRIKE_SAME_VERIFIKAT.',
+      'A staged strike holds to the verifikat its preview named: approved after a correction carried the document on, it answers DOC_STRIKE_HOLDER_CHANGED and strikes nothing.',
+      'A verifikat left with no other underlag is listed as missing underlag again.',
+    ],
+    example: {
+      request: { journal_entry_id: '7a3d…', reason: 'Kvittot hör till A37, inte A36.' },
+      response: {
+        data: {
+          document: {
+            id: '4f1c…',
+            file_name: 'kvitto.pdf',
+            journal_entry_id: '2b9e…',
+            link_struck_at: '2026-11-30T10:15:00Z',
+            link_struck_by: '9c0d…',
+            link_struck_reason: 'Kvittot hör till A37, inte A36.',
+            link_struck_copy_id: '5e2a…',
+          },
+          copy: { id: '5e2a…', journal_entry_id: '7a3d…', reused: false },
+        },
+        meta: META,
+      },
+    },
+  },
+  input: z.object({
+    document_id: DOCUMENT_ID.describe('The document on the wrong verifikat.'),
+    journal_entry_id: z.string().uuid().describe('The posted verifikat the document belongs to: it gets a byte-identical copy.'),
+    reason: z
+      .string()
+      .trim()
+      .min(1)
+      .max(STRIKE_REASON_MAX_LENGTH)
+      .describe('Why the link is struck, in the user\'s words. Shown on the verifikat for good.'),
+    holder_journal_entry_id: z
+      .string()
+      .uuid()
+      .optional()
+      .describe('The verifikat the document is on now, as read before. Optional: when given, the strike is refused if the document has moved since.'),
+  }),
+  output: z.object({
+    document: z.object({
+      id: z.string().uuid(),
+      file_name: z.string(),
+      journal_entry_id: z.string().uuid().describe('The verifikat the document stays on, struck.'),
+      link_struck_at: z.string(),
+      link_struck_by: z.string().uuid(),
+      link_struck_reason: z.string(),
+      link_struck_copy_id: z.string().uuid().nullable(),
+    }),
+    copy: z.object({
+      id: z.string().uuid(),
+      journal_entry_id: z.string().uuid(),
+      reused: z.boolean().describe('True when the verifikat already held these exact bytes.'),
+    }),
+  }),
+  errorCodes: [
+    'DOC_NOT_FOUND',
+    'DOC_LINK_ENTRY_NOT_FOUND',
+    'DOC_STRIKE_NOT_LINKED',
+    'DOC_STRIKE_HOLDER_CHANGED',
+    'DOC_STRIKE_ALREADY_STRUCK',
+    'DOC_STRIKE_NOT_CURRENT',
+    'DOC_STRIKE_NOT_POSTED',
+    'DOC_STRIKE_PERIOD_LOCKED',
+    'DOC_STRIKE_PINNED_TRANSACTION',
+    'DOC_STRIKE_PINNED_SUPPLIER_INVOICE',
+    'DOC_STRIKE_SAME_VERIFIKAT',
+    'DOC_STRIKE_TARGET_NOT_POSTED',
+    'DOC_STRIKE_TARGET_PERIOD_LOCKED',
+    'DOC_STRIKE_REASON_REQUIRED',
+    'DOC_STRIKE_ACTOR_REQUIRED',
+    'DOC_STRIKE_COPY_INVALID',
+  ],
+  http: {
+    method: 'POST',
+    path: '/api/v1/companies/:companyId/documents/:id/strike',
+    pathParams: { id: 'document_id' },
+  },
+  mcp: {
+    name: 'gnubok_strike_document_link',
+    title: 'Strike Wrong Document Link',
+    description:
+      'Stage striking the link of an underlag on the wrong posted verifikat: it stays there struck with who, when and why, and the right verifikat gets a byte-identical copy. Nothing is deleted. Permanent; open periods only. Only a person approves it, in Accounted.',
+    keywords: ['fel underlag', 'felkopplat underlag', 'fel verifikation', 'stryk underlag', 'koppla bort underlag', 'fel kvitto på verifikation'],
+    stage: {
+      pendingType: 'strike_document_link',
+      title: (_input, preview) =>
+        preview
+          ? stagedTitle('strike_document_link')`Stryk underlag på ${verifikatName(preview.struck_on)}, kopia till ${verifikatName(preview.copy_to)}`
+          : stagedTitle('strike_document_link_unknown')`Stryk felkopplat underlag`,
+      // The approval strikes the link on the verifikat the card named, or
+      // nothing: a correction approved meanwhile carries the document on to
+      // the correction (relink_documents_to_correction).
+      pinParams: (input, preview) => ({
+        ...input,
+        holder_journal_entry_id: (preview.struck_on as { journal_entry_id: string }).journal_entry_id,
+      }),
+      // The card names the two verifikat by number, not the dry run's ids.
+      preview: (_input, preview) => ({
+        document_file_name: preview.file_name,
+        struck_on: verifikatName(preview.struck_on),
+        copy_to: verifikatName(preview.copy_to),
+        reason: preview.reason,
+      }),
+    },
+  },
+  run: async (ctx, input, { dryRun }) => {
+    const { supabase: db, companyId, userId } = ctx
+    const outcome = dryRun
+      ? await previewDocumentStrike(db, companyId, input)
+      : await strikeDocumentLink(db, companyId, userId, input)
+    if (!outcome.ok) {
+      if (outcome.code === 'NOT_FOUND') {
+        return { ok: false, code: outcome.resource === 'document' ? 'DOC_NOT_FOUND' : 'DOC_LINK_ENTRY_NOT_FOUND' }
+      }
+      return { ok: false, code: outcome.code }
+    }
+    if ('preview' in outcome) return { ok: true, dryRun: true, preview: { ...outcome.preview } }
+    return { ok: true, data: { document: outcome.document, copy: outcome.copy } }
+  },
 })

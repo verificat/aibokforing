@@ -55,7 +55,8 @@ import { ok } from '@/lib/api/v1/response'
 import { dryRunPreview } from '@/lib/api/v1/dry-run'
 import { registerEndpoint, dataEnvelope } from '@/lib/api/v1/registry'
 import { withApiV1 } from '@/lib/api/v1/with-api-v1'
-import { v1ErrorResponse, v1ErrorResponseFromCode, v1ValidationError } from '@/lib/api/v1/errors'
+import { v1ErrorResponse, v1ErrorResponseFromCode, v1InvoicerRouteRefusal, v1ValidationError } from '@/lib/api/v1/errors'
+import { roleAllowsApiInput } from '@/lib/auth/invoicer-role'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
 import { invoicePartiesVerdict, simplifiedInvoiceWarning } from '@/lib/invoices/invoice-parties'
@@ -168,7 +169,7 @@ registerEndpoint({
     'A faktura states the seller\'s and the buyer\'s name and address (ML 17 kap 24 §): 400 INVOICE_SEND_SELLER_ADDRESS_MISSING or INVOICE_SEND_BUYER_ADDRESS_MISSING before a number is allocated, on the same rule as :mark-sent. A förenklad faktura (at most 4 000 kr including VAT, or any amount from a seller outside the VAT register; never where the buyer in another EU country pays the VAT) may leave them out and is sent with warning SELLER_ADDRESS_MISSING or BUYER_ADDRESS_MISSING, but it must still identify the seller (name, organisationsnummer or VAT number), or it is refused with INVOICE_SEND_SELLER_ADDRESS_MISSING. An invoice to a private person needs neither unless it is construction work (a ROT or grön teknik line), and neither does a domestic sale without VAT from a VAT-registered company (an exempt supply, ML 17 kap 12 §).',
     'An invoice without a customer (customer_id null, e.g. its customer was deleted) is refused with 409 INVOICE_CUSTOMER_MISSING before anything changes. Set customer_id on the draft or delete it.',
     'A cancelled invoice is rejected (400 INVOICE_SEND_CANCELLED): its F-series number is preserved for compliance but the document is not a valid faktura.',
-    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. Fix the tag or the period and send again.',
+    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. No fiscal year covering the invoice date is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods) or change the invoice date. Fix the cause and send again with a new Idempotency-Key (a 4xx is cached under the old one).',
     'Email failure with nothing booked (kontantmetoden, deferred booking, proforma) returns 502 INVOICE_SEND_PROVIDER_FAILED with the invoice back in `draft`; the F-series number stays consumed (same orphan window as :mark-sent). Email failure after the journal entry posted returns 502 INVOICE_SEND_ISSUED_NOT_DELIVERED: the invoice stays issued (`sent`, booked, PDF archived) and must be delivered another way; do not call :send again.',
     'After the email succeeds, archive-link/event failures become warnings on the response.',
     'additional_cc and additional_bcc require the API key user to be an owner or admin of the company.',
@@ -222,6 +223,19 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
           details: { field: 'body', message: 'Body is not valid JSON.' },
         })
       }
+    }
+
+    // Archived documents mailed with the invoice: what the dashboard does at
+    // POST /api/invoices/[id]/attachments, a route the invoicing role does
+    // not reach (lib/auth/invoicer-role.ts INVOICER_API_INPUT_ROUTES).
+    // Refused before anything is read, dry run included.
+    if (
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      !Array.isArray(rawBody) &&
+      !roleAllowsApiInput(ctx.companyRole, 'invoices.send', rawBody as Record<string, unknown>)
+    ) {
+      return v1InvoicerRouteRefusal(ctx.log, ctx.requestId)
     }
 
     const idParse = z.string().uuid().safeParse(id)
@@ -459,6 +473,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     if (isFreshAllocation) {
       try {
         await renderInvoicePdfBuffer({
+          supabase: ctx.supabase,
+          companyId: ctx.companyId!,
           invoice: { ...(typed as Invoice), invoice_number: 'F-PREVIEW' },
           customer,
           items,
@@ -612,6 +628,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     try {
       pdfBuffer = (
         await renderInvoicePdfBuffer({
+          supabase: ctx.supabase,
+          companyId: ctx.companyId!,
           invoice: renderableInvoice,
           customer,
           items,
@@ -656,9 +674,12 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       if (isBookkeepingError(issued.bookingError)) {
         return v1ErrorResponse(issued.bookingError, ctx.log, { requestId: ctx.requestId })
       }
+      // An invoice date without an open fiscal year: INVOICE_BOOK_NO_FISCAL_PERIOD
+      // (details.invoiceDate) or, in a closed year, PERIOD_LOCKED.
       return v1ErrorResponseFromCode(issued.errorCode, ctx.log, {
         requestId: ctx.requestId,
-        ...(issued.reason ? { details: { reason: issued.reason } } : {}),
+        ...(issued.details ? { details: issued.details } : issued.reason ? { details: { reason: issued.reason } } : {}),
+        ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
       })
     }
     const journalEntryId = issued.journalEntryId

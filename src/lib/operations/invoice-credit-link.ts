@@ -16,6 +16,7 @@ import { z } from 'zod'
 import { dbError } from '@/lib/errors/db-error'
 import { linkCreditNoteToInvoice } from '@/lib/invoices/link-credit-note'
 import { defineOperation } from './types'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -42,9 +43,9 @@ const numberOf = (row: Record<string, unknown>): string | null =>
   typeof row.invoice_number === 'string' && row.invoice_number.trim() ? row.invoice_number.trim() : null
 
 /** What the approver sees: "Koppla kreditfaktura 208 till faktura 207". Parts the preview lacks are left out. */
-export function linkCreditNoteTitle(preview?: Record<string, unknown>): string {
+export function linkCreditNoteTitle(preview?: Record<string, unknown>): StagedTitle {
   const part = (value: unknown) => (typeof value === 'string' && value.trim() ? ` ${value.trim()}` : '')
-  return `Koppla kreditfaktura${part(preview?.credit_note_number)} till faktura${part(preview?.invoice_number)}`
+  return stagedTitle('link_credit_note_to_invoice')`Koppla kreditfaktura${part(preview?.credit_note_number)} till faktura${part(preview?.invoice_number)}`
 }
 
 export const invoicesLinkCreditNote = defineOperation({
@@ -59,7 +60,7 @@ export const invoicesLinkCreditNote = defineOperation({
   docs: {
     summary: 'Link an existing credit note to the existing invoice it credits.',
     description:
-      'For a credit note (kreditfaktura) that exists without a link to its original, typically one imported at a system change whose reference was only free text: sets the credit note\'s credited_invoice_id, leaves it at status sent (where an issued credit note rests) and moves the invoice to status credited, exactly what POST /invoices/{id}/credit leaves behind in the kundreskontra. The two then net there and the invoice is no longer open or overdue. It never books a verifikat and creates no document. Allowed only where an ordinary credit would not have booked either: kontantmetoden, the invoice issued and unpaid with no verifikat, the credit note with no verifikat, the same customer, the same currency (and rate), and the credit note crediting the whole open amount. One case already in the books is allowed too: under kontantmetoden, an invoice paid in full whose credit was refunded by an existing verifikat that booked the credit as well (Dr 30xx/26xx, Cr 19xx, typically imported at a system change). Name that verifikat as journal_entry_id: the credit note (status sent, or a numbered draft) then also carries it as its own verifikat and as its refund, dated as the verifikat, and nothing new is booked. Everything else is refused with a code that names the reason. Idempotency: a second call answers 409 INVOICE_CREDIT_LINK_ALREADY_LINKED. Dry-runnable. Emits credit_note.created.',
+      'For a credit note (kreditfaktura) that exists without a link to its original, typically one imported at a system change whose reference was only free text: sets the credit note\'s credited_invoice_id, leaves it at status sent (where an issued credit note rests) and moves the invoice to status credited, exactly what POST /invoices/{id}/credit leaves behind in the kundreskontra. The two then net there and the invoice is no longer open or overdue. It never books a verifikat and creates no document. Allowed only where an ordinary credit would not have booked either: kontantmetoden, the invoice issued and unpaid with no verifikat, the credit note with no verifikat, the same customer, the same currency (and rate), and the credit note crediting the whole open amount. One case already in the books is allowed too: under kontantmetoden, an invoice paid in full whose credit was refunded by an existing verifikat that booked the credit as well (Dr 30xx/26xx, Cr 19xx, or Cr 1686/1580 when the card acquirer refunded the card; typically imported at a system change). Name that verifikat as journal_entry_id: the credit note (status sent, or a numbered draft) then also carries it as its own verifikat and as its refund, dated as the verifikat, and nothing new is booked. Everything else is refused with a code that names the reason. Idempotency: a second call answers 409 INVOICE_CREDIT_LINK_ALREADY_LINKED. Dry-runnable. Emits credit_note.created.',
     useWhen:
       'A fully credited invoice still shows as open or overdue in the kundreskontra because its credit note already exists as a separate document with no link to it (credited_invoice_id is null), and neither document has a verifikat. With journal_entry_id: a kontantmetod invoice that is paid, whose imported credit note sits unlinked (often as a draft) while the refund verifikat that took the sale back is already posted.',
     doNotUseFor:
@@ -67,7 +68,7 @@ export const invoicesLinkCreditNote = defineOperation({
     pitfalls: [
       'Never use POST /invoices/{id}/credit for this: it creates a second credit note next to the existing one.',
       '409 INVOICE_CREDIT_LINK_BOOKING_REQUIRED (details.reason) means an ordinary credit would have booked a verifikat that does not exist: accrual_method (faktureringsmetoden), original_paid_or_booked, credit_note_booked, rot_rut or customer_loss_decision. Nothing is booked for you. For original_paid_or_booked under kontantmetoden: when a posted verifikat already refunded the credit and took the sale back, resend with that verifikat as journal_entry_id. Never credit the invoice again to get the link: that books a second reversal.',
-      '409 INVOICE_CREDIT_LINK_VOUCHER_UNSUITABLE (details.reason): journal_entry_id cannot be this credit\'s verifikat. not_found, not_posted (cancelled, reversed, a storno or an ingående balans), future_date, other_fiscal_year (the credit note is dated in another räkenskapsår: a credit owed back over a year end is booked at the year end), accrual_method (only kontantmetoden), original_not_paid (link without journal_entry_id instead), foreign_currency, in_use (another document\'s payment or verifikat), not_a_refund (what left 19xx is not the whole credit, or it touches 151x) or no_sale_reversal (it does more than take back the sale: every other debit must be on revenue, utgående moms or the invoice\'s own line accounts, and the only other credit the öresavrundning).',
+      '409 INVOICE_CREDIT_LINK_VOUCHER_UNSUITABLE (details.reason): journal_entry_id cannot be this credit\'s verifikat. not_found, not_posted (cancelled, reversed, a storno or an ingående balans), future_date, other_fiscal_year (the credit note is dated in another räkenskapsår: a credit owed back over a year end is booked at the year end), accrual_method (only kontantmetoden), original_not_paid (link without journal_entry_id instead), foreign_currency, in_use (another document\'s payment or verifikat), not_a_refund (what left 19xx, 1686 or 1580 is not the whole credit, or it touches 151x) or no_sale_reversal (it does more than take back the sale: every other debit must be on revenue, utgående moms or the invoice\'s own line accounts, the only other credit the öresavrundning, and a card claim (1686/1580) is not paid back from 19xx or 2013 in the same verifikat).',
       'No call undoes the link. With journal_entry_id, read the verifikat first (its description and date): it must be the refund of this credit note, not of another one with the same amount.',
       '400 INVOICE_CREDIT_LINK_AMOUNT_MISMATCH: details.reason exceeds_open_amount (the credit is larger than what the invoice still asks for) or partial_credit (it is smaller; a partial credit cannot be linked yet). details carries credit_amount and open_amount; with journal_entry_id the credit must equal the invoice total, which open_amount then reports.',
       '409 INVOICE_CREDIT_LINK_ORIGINAL_NOT_OPEN: the invoice is a draft, cancelled, already credited (details.status), itself a credit note, or already has a credit note (details.reason).',
@@ -100,7 +101,7 @@ export const invoicesLinkCreditNote = defineOperation({
       .uuid()
       .optional()
       .describe(
-        'Only under kontantmetoden for an invoice paid in full: the posted verifikat that refunded the credit and took the sale back (Dr 30xx/26xx, Cr 19xx). Omit it when nothing has been paid on the invoice.',
+        'Only under kontantmetoden for an invoice paid in full: the posted verifikat that refunded the credit and took the sale back (Dr 30xx/26xx, Cr 19xx, or Cr 1686/1580 for a card refund). Omit it when nothing has been paid on the invoice.',
       ),
   }),
   output: LinkedCreditNote,

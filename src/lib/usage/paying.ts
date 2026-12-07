@@ -30,6 +30,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { coveredByAgreement, type CoverageGrantRow } from '@/lib/entitlements/grant-coverage'
 import { PAID_CAPABILITIES } from '@/lib/entitlements/keys'
 import { getTeamAgreement } from '@/lib/entitlements/team-agreement'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
 
 export interface SubscriptionFacts {
   isSandbox: boolean
@@ -112,13 +113,27 @@ async function readAgreementCover(db: SupabaseClient, companyId: string): Promis
 export async function readAgreementCovered(service: SupabaseClient, companyIds: string[]): Promise<Set<string>> {
   const rows: Array<CoverageGrantRow & { company_id: string }> = []
   for (let i = 0; i < companyIds.length; i += 100) {
-    const { data, error } = await service
-      .from('capability_grants')
-      .select(COVERAGE_COLUMNS)
-      .in('company_id', companyIds.slice(i, i + 100))
-      .in('capability_key', [...PAID_CAPABILITIES])
-    if (error) throw new Error(`capability_grants read failed: ${error.message}`)
-    rows.push(...((data ?? []) as typeof rows))
+    const ids = companyIds.slice(i, i + 100)
+    // Paged: every company holds a dozen or so paid grants (the trial's seed
+    // alone is one per paid capability), so a hundred companies pass the 1000
+    // rows PostgREST answers one read with, silently. The grants past the cap
+    // were never seen, and a company whose agreement grant was among them
+    // read as not covered. Ordered on the primary key for stable pages.
+    try {
+      rows.push(
+        ...(await fetchAllRows<CoverageGrantRow & { company_id: string }>(({ from, to }) =>
+          service
+            .from('capability_grants')
+            .select(COVERAGE_COLUMNS)
+            .in('company_id', ids)
+            .in('capability_key', [...PAID_CAPABILITIES])
+            .order('id', { ascending: true })
+            .range(from, to),
+        )),
+      )
+    } catch (error) {
+      throw new Error(`capability_grants read failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
   }
   const byCompany = new Map<string, CoverageGrantRow[]>()
   for (const row of rows) byCompany.set(row.company_id, [...(byCompany.get(row.company_id) ?? []), row])
@@ -134,6 +149,8 @@ export async function readCompanyPays(db: SupabaseClient, companyId: string): Pr
 /**
  * The companies among `companyIds` covered by a byrå team's agreement, with
  * the byrå's name: the monthly statements' batch read of getTeamAgreement.
+ * A company its byrå pays for on the byrå's own subscription (a live
+ * source='byra' grant on the company) is covered by its byrå the same way.
  * Throws on a failed read (the close then stops rather than bill a byrå
  * client to nobody).
  */
@@ -167,9 +184,25 @@ export async function readByraAgreements(service: SupabaseClient, companyIds: st
       if (grant.expires_at === null || new Date(grant.expires_at).getTime() > now) covered.add(grant.team_id)
     }
   }
+  // Companies the byrå pays for, one by one.
+  const paidByByra = new Set<string>()
+  const clientIds = companies.filter((c) => c.team_id && byraTeams.has(c.team_id)).map((c) => c.id)
+  for (let i = 0; i < clientIds.length; i += 50) {
+    const { data, error } = await service
+      .from('capability_grants')
+      .select('company_id, expires_at')
+      .in('company_id', clientIds.slice(i, i + 50))
+      .eq('source', 'byra')
+      .neq('capability_key', 'multi_user')
+    if (error) throw new Error(`capability_grants read failed: ${error.message}`)
+    for (const grant of (data ?? []) as Array<{ company_id: string; expires_at: string | null }>) {
+      if (grant.expires_at === null || new Date(grant.expires_at).getTime() > now) paidByByra.add(grant.company_id)
+    }
+  }
+
   for (const company of companies) {
     const teamId = company.team_id
-    if (!teamId || !covered.has(teamId)) continue
+    if (!teamId || (!covered.has(teamId) && !paidByByra.has(company.id))) continue
     const teamName = byraTeams.get(teamId)
     if (teamName !== undefined) out.set(company.id, { teamId, teamName })
   }

@@ -19,6 +19,7 @@ import { sendPayslips } from '@/lib/salary/payslips/send'
 import { revertSalaryRunToDraft, unapproveSalaryRun } from '@/lib/salary/run-status-recall'
 import { attachOpenExpenseClaims } from '@/lib/salary/expense-claim-lines'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const SALARY_RUN_ID = z.string().uuid().describe('The salary run id (from GET /salary-runs).')
 const EMPLOYEE_ID = z.string().uuid().describe('The employee id (employees.id), not the salary_run_employees row id.')
@@ -127,7 +128,7 @@ export const salaryRunsSendPayslips = defineOperation({
     stage: {
       pendingType: 'send_payslips',
       title: (input) =>
-        input.channel === 'kivra' ? 'Skicka lönebesked till Kivra' : input.channel === 'billo' ? 'Skicka lönebesked till Billo' : 'Skicka lönebesked',
+        input.channel === 'kivra' ? stagedTitle('send_payslips_kivra')`Skicka lönebesked till Kivra` : input.channel === 'billo' ? stagedTitle('send_payslips_billo')`Skicka lönebesked till Billo` : stagedTitle('send_payslips')`Skicka lönebesked`,
     },
   },
   run: async (ctx, { salary_run_id, employee_ids, channel }, { dryRun }) => {
@@ -156,7 +157,7 @@ export const salaryRunsRevert = defineOperation({
   docs: {
     summary: 'Send a salary run in review back to draft so it can be edited.',
     description:
-      'Moves the run from `review` to `draft`. Nothing is deleted or booked: the calculated figures stay on the run until it is recalculated, and payslip lines, employees and salaries become editable again. Run POST /salary-runs/{id}/calculate afterwards to get back to review. Idempotent. Dry-runnable.',
+      'Moves the run from `review` to `draft`. Nothing is booked: the calculated figures stay on the run until it is recalculated, and payslip lines, employees and salaries become editable again. An AGI generated from the run in review that is only generated is deleted, since the recalculation (or a new payment date, which moves the redovisningsperiod) replaces its figures; one Skatteverket has, is signing or holds the underlag of, one exported as a file, and one the tax was paid from are left as they are. Run POST /salary-runs/{id}/calculate afterwards to get back to review. Idempotent. Dry-runnable.',
     useWhen:
       'A calculated run needs a change before approval: a missing line, an employee added or removed, a corrected salary or absence in the deviation period.',
     doNotUseFor:
@@ -183,7 +184,7 @@ export const salaryRunsRevert = defineOperation({
     description:
       'Stage sending a salary run in review back to draft so its lines, employees and salaries can be edited; recalculate afterwards. Only for review; an approved run needs gnubok_unapprove_salary_run first.',
     keywords: ['återställ lönekörning', 'tillbaka till utkast', 'lås upp lönekörning', 'ändra lönekörning'],
-    stage: { pendingType: 'revert_salary_run', title: () => 'Återställ lönekörning till utkast' },
+    stage: { pendingType: 'revert_salary_run', title: () => stagedTitle('revert_salary_run')`Återställ lönekörning till utkast` },
   },
   run: async (ctx, { salary_run_id }, { dryRun }) => {
     const outcome = await revertSalaryRunToDraft(ctx, salary_run_id, { dryRun })
@@ -215,14 +216,14 @@ export const salaryRunsUnapprove = defineOperation({
   docs: {
     summary: 'Recall the approval of a salary run (approved back to review).',
     description:
-      'Moves an approved run back to `review` and clears the approver, the AGI generation stamp and the payment-file tracking. A generated or exported AGI declaration that never reached Skatteverket is deleted, because its amounts may change. Refused once the AGI is being signed or has been filed: the period is then changed with a corrected AGI. A paid or booked run is never unapproved; it is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.',
+      'Moves an approved run back to `review` and clears the approver, the AGI generation stamp and the payment-file tracking. A generated AGI declaration that never reached Skatteverket is deleted, because its amounts may change; one whose underlag Skatteverket holds, or that the tax was paid from, is kept. Refused once the AGI is being signed, has been filed or was exported as a file (which may have been filed by hand): the period is then changed with a corrected AGI. A paid or booked run is never unapproved; it is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.',
     useWhen:
       'An approved run turns out wrong before it was paid and before the AGI was filed, and must be recalculated.',
     doNotUseFor:
       'A paid or booked run (POST /salary-runs/{id}/correct) or a period whose AGI was filed (file a corrected AGI).',
     pitfalls: [
       'Only an `approved` run: anything else returns 400 SALARY_RUN_UNAPPROVE_NOT_APPROVED.',
-      'An AGI in pending_signature, submitted or accepted (or agi_submitted_at set) returns 409 SALARY_RUN_UNAPPROVE_AGI_FILED.',
+      'An AGI in pending_signature, exported, submitted or accepted (or agi_submitted_at set) returns 409 SALARY_RUN_UNAPPROVE_AGI_FILED.',
       'A payment file generated for the run may already be with the bank: the API cannot know. Check before recalling, or salaries may be paid on the old amounts.',
       'To edit the run afterwards, also revert it to draft (POST /salary-runs/{id}/revert).',
     ],
@@ -252,7 +253,7 @@ export const salaryRunsUnapprove = defineOperation({
     description:
       'Stage recalling an approved salary run to review: clears approval and payment-file tracking and deletes an unfiled AGI draft. Refused once the AGI is filed or the run is paid or booked (use the correction flow).',
     keywords: ['återkalla godkännande', 'lås upp godkänd lönekörning', 'ångra godkännande lön'],
-    stage: { pendingType: 'unapprove_salary_run', title: () => 'Återkalla godkännandet av lönekörningen' },
+    stage: { pendingType: 'unapprove_salary_run', title: () => stagedTitle('unapprove_salary_run')`Återkalla godkännandet av lönekörningen` },
   },
   run: async (ctx, { salary_run_id }, { dryRun }) => {
     const outcome = await unapproveSalaryRun(ctx, salary_run_id, { dryRun })
@@ -351,7 +352,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
     description:
       'Stage putting an employee\'s open registered expense claims (utlägg) on their payslip in a draft salary run as tax-free reimbursement lines; amounts come from the claims. Recalculate the run afterwards.',
     keywords: ['utlägg på lön', 'betala ut utlägg via lön', 'utlägg lönebesked', 'kostnadsersättning utlägg'],
-    stage: { pendingType: 'attach_salary_expense_claims', title: () => 'Lägg utlägg på lönebeskedet' },
+    stage: { pendingType: 'attach_salary_expense_claims', title: () => stagedTitle('attach_salary_expense_claims')`Lägg utlägg på lönebeskedet` },
   },
   run: async (ctx, { salary_run_id, employee_id }, { dryRun }) => {
     const outcome = await attachOpenExpenseClaims(ctx, { salaryRunId: salary_run_id, employeeId: employee_id }, { dryRun })

@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { removeWebshopOrders, upsertWebshopOrders } from '@/lib/webshop-orders/ingest'
 import type { WebshopOrderUpsert } from '@/lib/webshop-orders/types'
+import { taxedCountryOf } from '@/lib/webshop-orders/country-routing'
 import { createLogger, type Logger } from '@/lib/logger'
 import { roundOre as round } from '@/lib/money'
 import { resolveWindowStartMs } from '@/lib/feed-sync/cursor-window'
@@ -408,6 +409,50 @@ function billingText(value: unknown): string | null {
   return typeof value === 'string' ? value.trim() || null : null
 }
 
+/** An address's country code, upper-cased; blank, or not text at all, is null. */
+function addressCountry(value: unknown): string | null {
+  return billingText(value)?.toUpperCase() ?? null
+}
+
+/**
+ * The country stored as webshop_orders.customer_country: the country the
+ * sale is taxed in (taxedCountryOf). The shipping address is where the goods
+ * go. An order placed without a shipping line asked for no delivery: nothing
+ * on it ships, or the store sends it to the billing address (a store with
+ * shipping turned off collects no other), so it takes the billing country.
+ * An order with a shipping line but no shipping address (a local pickup)
+ * stays null rather than guessed. So does an order whose every shipping line
+ * is WooCommerce's own pickup method: the classic checkout copies the billing
+ * address into the shipping fields, so that address is not where the goods
+ * go. Refund rows take their order's.
+ *
+ * WooCommerce does not say per line whether it ships, so ships_nothing is
+ * not stored and a rule's goods account books these orders.
+ */
+export function orderCountryOf(
+  order: Pick<WooOrder, 'billing' | 'shipping' | 'shipping_lines'>,
+): string | null {
+  const lines = order.shipping_lines ?? []
+  const pickup = lines.length > 0 && lines.every((line) => isPickupMethod(line.method_id))
+  return taxedCountryOf({
+    destination: pickup ? null : addressCountry(order.shipping?.country),
+    billing: addressCountry(order.billing?.country),
+    withoutShipping: lines.length === 0,
+  })
+}
+
+/**
+ * WooCommerce's pickup methods: the two core itself treats as local pickup
+ * and taxes at the shop's base address (filter woocommerce_local_pickup_methods:
+ * legacy_local_pickup, the method from before shipping zones that a store
+ * which enabled it still offers, and local_pickup), and the checkout block's.
+ */
+const PICKUP_METHOD_IDS: readonly string[] = ['legacy_local_pickup', 'local_pickup', 'pickup_location']
+
+function isPickupMethod(methodId: unknown): boolean {
+  return typeof methodId === 'string' && PICKUP_METHOD_IDS.includes(methodId.trim().toLowerCase())
+}
+
 /** Sum of refund totals (positive) reported inline on the order. */
 function refundedTotal(order: WooOrder): number {
   let sum = 0
@@ -467,9 +512,11 @@ export function mapOrderToWebshopRow(
       customer_company: order.billing?.company || null,
       customer_email: order.billing?.email || null,
       customer_orgnr: extractOrgnr(order),
-      customer_country: order.billing?.country?.toUpperCase() || null,
+      customer_country: orderCountryOf(order),
+      customer_country_taxed: true,
       // For the customer Skapa faktura creates from the order. Refund rows
       // never become an invoice and carry none.
+      customer_address_country: addressCountry(order.billing?.country),
       customer_address_line1: billingText(order.billing?.address_1),
       customer_address_line2: billingText(order.billing?.address_2),
       customer_postal_code: billingText(order.billing?.postcode),
@@ -523,7 +570,8 @@ export function mapRefundToWebshopRow(
       customer_company: order.billing?.company || null,
       customer_email: order.billing?.email || null,
       customer_orgnr: extractOrgnr(order),
-      customer_country: order.billing?.country?.toUpperCase() || null,
+      customer_country: orderCountryOf(order),
+      customer_country_taxed: true,
       payment_method: order.payment_method || null,
       payment_method_title: order.payment_method_title || null,
       gateway_reference: null,

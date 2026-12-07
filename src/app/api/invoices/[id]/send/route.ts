@@ -35,6 +35,8 @@ import {
 } from '@/lib/invoices/invoice-deliveries'
 import { loadInvoiceEmailAttachments } from '@/lib/invoices/invoice-attachments'
 import { withRouteContext } from '@/lib/api/with-route-context'
+import { getActor } from '@/lib/bookkeeping/actor-context'
+import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { SendInvoiceSchema } from '@/lib/api/schemas'
 import { parseCustomIssuanceLines } from '@/lib/invoices/issuance-custom-lines'
 import {
@@ -300,6 +302,8 @@ export const POST = withRouteContext(
     if (isFreshAllocation) {
       try {
         await renderInvoicePdfBuffer({
+          supabase,
+          companyId,
           invoice: { ...(invoice as Invoice), invoice_number: 'F-PREVIEW' },
           customer,
           items,
@@ -374,6 +378,8 @@ export const POST = withRouteContext(
     // the customer receives a PDF stamped "UTKAST".
     const renderableInvoice = { ...(invoice as Invoice), status: 'sent' as const }
     const { buffer: pdfBuffer } = await renderInvoicePdfBuffer({
+      supabase,
+      companyId,
       invoice: renderableInvoice,
       customer,
       items,
@@ -485,15 +491,23 @@ export const POST = withRouteContext(
     // compare-and-set inside is the single-winner lock: a concurrent send
     // stops here too instead of emailing the customer a second time.
     if (!isCreditNote) {
-      const issued = await markInvoiceSentAndBook({
-        supabase,
-        companyId: companyId!,
-        userId: user.id,
-        invoice: invoice as IssuableInvoice,
-        settings: company as CompanySettings,
-        log: opLog,
-        customLines,
-      })
+      const issue = () =>
+        markInvoiceSentAndBook({
+          supabase,
+          companyId: companyId!,
+          userId: user.id,
+          invoice: invoice as IssuableInvoice,
+          settings: company as CompanySettings,
+          log: opLog,
+          customLines,
+        })
+      // Sent from the list without the booking's review (review_shown:
+      // false): a booking review rule's match is refused, not stamped.
+      const actor = getActor()
+      const issued =
+        bodyResult.data.review_shown === false && actor
+          ? await runWithActor({ ...actor, withoutReview: true }, issue)
+          : await issue()
       if (!issued.ok) {
         if (issued.errorCode === 'INVOICE_MARK_SENT_RACE') {
           return errorResponseFromCode('INVOICE_ALREADY_SENT', opLog, {
@@ -506,9 +520,12 @@ export const POST = withRouteContext(
           // dimension it requires, or the archived value).
           return errorResponse(issued.bookingError, opLog, { requestId })
         }
+        // An invoice date without an open fiscal year names the date and
+        // what to do (invoiceDatePeriodRefusal).
         return errorResponseFromCode(issued.errorCode, opLog, {
           requestId,
-          ...(issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.details ? { details: issued.details } : issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
         })
       }
       issuedJournalEntryId = issued.journalEntryId

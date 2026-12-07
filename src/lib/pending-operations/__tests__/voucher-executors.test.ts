@@ -80,6 +80,14 @@ vi.mock('@/lib/operations/inbox-companion', () => ({
   followPairedReceipt: (...args: unknown[]) => followPairedReceipt(...args),
 }))
 
+// The receipts series reads its setting and the underlag itself
+// (lib/bookkeeping/receipt-voucher-series, tested there); blank by default.
+const mockResolveReceiptSeries = vi.fn()
+vi.mock('@/lib/bookkeeping/receipt-voucher-series', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/receipt-voucher-series')>()),
+  resolveReceiptVoucherSeries: (...args: unknown[]) => mockResolveReceiptSeries(...args),
+}))
+
 import { commitPendingOperation } from '../commit'
 import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 import { createJournalEntry, findFiscalPeriod, reverseEntry } from '@/lib/bookkeeping/engine'
@@ -110,6 +118,8 @@ function makePendingOp(overrides: Partial<PendingOperation>): PendingOperation {
 }
 
 beforeEach(() => {
+  mockResolveReceiptSeries.mockReset()
+  mockResolveReceiptSeries.mockResolvedValue(undefined)
   mockVoucherGuard.mockReset()
   mockVoucherGuard.mockResolvedValue({ ok: true, acknowledged: [] })
   mockCorrectionLanding.mockReset()
@@ -769,6 +779,69 @@ describe('commitPendingOperation: create_voucher', () => {
     expect(followPairedReceipt).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-1', userId: 'user-1' }), 'inbox-1')
   })
 
+  it('inbox-direct: a receipt takes the receipts series when the agent named none', async () => {
+    mockResolveReceiptSeries.mockResolvedValue('K')
+    vi.mocked(createJournalEntry).mockResolvedValueOnce(makeJournalEntry({ id: 'je-inbox', voucher_number: 3, voucher_series: 'K' }))
+    vi.mocked(linkToJournalEntry).mockResolvedValueOnce({ id: 'doc-1', journal_entry_id: 'je-inbox' } as never)
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: UNBOOKED_ITEM, error: null }) // inbox item read before posting
+    enqueue({ data: [{ id: 'inbox-1' }], error: null }) // inbox claim
+    enqueue({ data: null, error: null }) // dispatcher's commit update
+
+    const op = makePendingOp({
+      params: {
+        entry_date: '2026-05-12',
+        description: 'Kvitto',
+        fiscal_period_id: 'fp-1',
+        inbox_item_id: 'inbox-1',
+        document_id: 'doc-1',
+        lines: [
+          { account_number: '5410', debit_amount: 250, credit_amount: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 250 },
+        ],
+      },
+    })
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result.status).toBe('committed')
+    expect(mockResolveReceiptSeries).toHaveBeenCalledWith(expect.anything(), 'company-1', { inboxItemIds: ['inbox-1'] })
+    expect(vi.mocked(createJournalEntry).mock.calls[0][3]).toEqual(
+      expect.objectContaining({ source_type: 'manual', voucher_series: 'K' }),
+    )
+  })
+
+  it("inbox-direct: the agent's own voucher_series wins over the receipts series", async () => {
+    mockResolveReceiptSeries.mockResolvedValue('K')
+    vi.mocked(createJournalEntry).mockResolvedValueOnce(makeJournalEntry({ id: 'je-inbox', voucher_number: 3, voucher_series: 'D' }))
+    vi.mocked(linkToJournalEntry).mockResolvedValueOnce({ id: 'doc-1', journal_entry_id: 'je-inbox' } as never)
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null })
+    enqueue({ data: UNBOOKED_ITEM, error: null })
+    enqueue({ data: [{ id: 'inbox-1' }], error: null })
+    enqueue({ data: null, error: null })
+
+    const op = makePendingOp({
+      params: {
+        entry_date: '2026-05-12',
+        description: 'Kvitto',
+        fiscal_period_id: 'fp-1',
+        voucher_series: 'D',
+        inbox_item_id: 'inbox-1',
+        document_id: 'doc-1',
+        lines: [
+          { account_number: '5410', debit_amount: 250, credit_amount: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 250 },
+        ],
+      },
+    })
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result.status).toBe('committed')
+    expect(mockResolveReceiptSeries).not.toHaveBeenCalled()
+    expect(vi.mocked(createJournalEntry).mock.calls[0][3]).toEqual(expect.objectContaining({ voucher_series: 'D' }))
+  })
+
   it('inbox-direct: refuses an item whose other half is booked already, naming that verifikat, before posting', async () => {
     refuseWhenPairBookedMock.mockResolvedValueOnce({
       ok: false,
@@ -798,6 +871,38 @@ describe('commitPendingOperation: create_voucher', () => {
     const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
     expect(result.status).not.toBe('committed')
     expect(JSON.stringify(result)).toContain('INBOX_ITEM_PAIR_ALREADY_BOOKED')
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('inbox-direct: asks the guard again about a receipt from a seller abroad booked without reverse charge', async () => {
+    mockVoucherGuard.mockResolvedValueOnce({ ok: false, code: 'VOUCHER_NEEDS_CONFIRMATION', details: { warnings: [] } })
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({
+      data: { ...UNBOOKED_ITEM, extracted_data: { supplier: { vatNumber: 'DE123456789', address: 'Hauptstr. 1, 10117 Berlin' } } },
+      error: null,
+    }) // inbox item read before posting
+    enqueue({ data: [], error: null }) // chart_of_accounts: the company's own momskoder
+    enqueue({ data: null, error: null }) // dispatcher's failure update
+
+    const op = makePendingOp({
+      params: {
+        entry_date: '2026-05-12',
+        description: 'Programvara',
+        fiscal_period_id: 'fp-1',
+        inbox_item_id: 'inbox-1',
+        document_id: 'doc-1',
+        lines: [
+          { account_number: '5420', debit_amount: 1000, credit_amount: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+        ],
+      },
+    })
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result.status).not.toBe('committed')
+    const options = mockVoucherGuard.mock.calls[0][4] as { extra?: Array<{ code: string }> }
+    expect(options.extra?.map((w) => w.code)).toEqual(['FOREIGN_SELLER_REVERSE_CHARGE'])
     expect(createJournalEntry).not.toHaveBeenCalled()
   })
 
@@ -1960,6 +2065,84 @@ describe('commitPendingOperation: reverse_entry', () => {
     expect(result.status).toBe('rejected')
     expect(result.http_status).toBe(409)
     expect(result.error).toMatch(/låst|omprövning/i)
+    expect(reverseEntry).not.toHaveBeenCalled()
+  })
+
+  // A storno staged with a reversal_date after the company lock date, of an
+  // original dated before it, in a year that is still open: the staging
+  // (assertStornoTarget on the storno's date), the engine and the v1 reverse
+  // route all take it. The approval checked the original's date instead and
+  // refused it as "Räkenskapsperioden är låst".
+  it('posts a storno whose reversal_date is after the company-wide lock, of an original before it', async () => {
+    vi.mocked(reverseEntry).mockResolvedValueOnce(
+      makeJournalEntry({ id: 'je-storno', voucher_number: 101, voucher_series: 'A', fiscal_period_id: 'fp-1' })
+    )
+
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({
+      data: {
+        id: 'je-original',
+        status: 'posted',
+        entry_date: '2026-09-09',
+        fiscal_period_id: 'fp-1',
+        fiscal_periods: { is_closed: false, locked_at: null },
+      },
+      error: null,
+    }) // pre-flight fetch: the original's year is open
+    // resolvePeriodStatusForDate: the company is locked through 2025-09-30.
+    enqueue({ data: { bookkeeping_locked_through: '2026-09-30' }, error: null })
+    enqueue({ data: { id: 'fp-1', is_closed: false, locked_at: null }, error: null }) // the year covering the storno's date
+    enqueue({ data: null, error: null }) // dispatcher's commit update
+
+    const op = makePendingOp({
+      operation_type: 'reverse_entry',
+      params: { entry_id: 'je-original', reversal_date: '2026-11-25' },
+    })
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result.status).toBe('committed')
+    expect(result.data).toMatchObject({ original_entry_id: 'je-original', reversal_entry_id: 'je-storno' })
+    // The lock was read for the storno's date, the one the staging checked.
+    expect(findCalls('fiscal_periods', 'lte')).toContainEqual(['period_start', '2026-11-25'])
+    expect(reverseEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      'company-1',
+      'user-1',
+      'je-original',
+      '2026-11-25',
+      { allowDeepChain: false }
+    )
+  })
+
+  it('still refuses a storno whose reversal_date is on or before the company-wide lock', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({
+      data: {
+        id: 'je-original',
+        status: 'posted',
+        entry_date: '2026-09-09',
+        fiscal_period_id: 'fp-1',
+        fiscal_periods: { is_closed: false, locked_at: null },
+      },
+      error: null,
+    })
+    enqueue({ data: { bookkeeping_locked_through: '2026-09-30' }, error: null })
+    enqueue({ data: { id: 'fp-1' }, error: null }) // covering period lookup
+    enqueue({ data: null, error: null }) // dispatcher's reject update
+
+    const op = makePendingOp({
+      operation_type: 'reverse_entry',
+      params: { entry_id: 'je-original', reversal_date: '2026-09-30' },
+    })
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result.status).toBe('rejected')
+    expect(result.http_status).toBe(409)
+    expect(result.error).toMatch(/låst/i)
     expect(reverseEntry).not.toHaveBeenCalled()
   })
 })

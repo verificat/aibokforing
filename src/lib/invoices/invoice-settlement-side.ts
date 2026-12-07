@@ -14,9 +14,12 @@
  *               26xx, IS the whole booking. The money may also have reached
  *               the owner privately (a private account or wallet, crm#1580):
  *               Dr 2013 Övriga egna uttag / Cr 30xx + 26xx, the verifikat the
- *               mark-paid dialog books for such a payment. Which lines count
- *               is settlesOnAccount, the twin of invoice_settlement_line()
- *               (20261031225028). The verifikat must also book the
+ *               mark-paid dialog books for such a payment. A card sale booked
+ *               when the card was charged settles the same way on the claim
+ *               on the card acquirer: Dr 1686 (1580 in a BAS 2025 ledger) /
+ *               Cr 30xx + 26xx. Which lines count is settlesOnAccount, the
+ *               twin of invoice_settlement_line() (20261031225028,
+ *               20261206220000). The verifikat must also book the
  *               invoice's sale or receivable, not a private withdrawal or an
  *               owner's deposit: voucherBooksSale, the twin of
  *               invoice_voucher_books_sale() (#146).
@@ -37,6 +40,8 @@
  * (__tests__/invoice-settlement-side.pg.test.ts) pins the two together.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
+import { SE_BAS_2025_ROLE_ACCOUNTS } from '@/lib/bookkeeping/account-roles/se-bas'
 import { fetchLinesByEntryIds } from '@/lib/bookkeeping/entry-lines'
 import { SE_ENSKILD_FIRMA } from '@/lib/company/forms/se-enskild-firma'
 import { createLogger } from '@/lib/logger'
@@ -77,19 +82,34 @@ export const BANK_DEBIT_SIDE: InvoiceSettlementSide = {
 export const OWNER_PRIVATE_FUNDS_ACCOUNT = SE_ENSKILD_FIRMA.equity.settlement.withdrawal
 
 /**
+ * The claim on a card acquirer or payment provider (Stripe, Klarna, a card
+ * terminal) from a sale until its payout: BAS 2026 1686 Fordringar för
+ * kontokort och kuponger, and 1580, the same account's number in BAS 2025,
+ * which a ledger kept on that chart or moved in from another system still
+ * books on (swedish-daily-bookkeeping, payment-providers §2). Under
+ * kontantmetoden a card sale is booked when the card is charged, Dr 1686 /
+ * Cr 30xx + 26xx: the customer has paid and is discharged, so that debit
+ * settles the invoice. invoice_settlement_line() names the same accounts.
+ */
+export const CARD_ACQUIRER_RECEIVABLE_ACCOUNTS: readonly string[] = [
+  resolveAccountRole(PINNED_JURISDICTION, 'payment_provider_balance'),
+  SE_BAS_2025_ROLE_ACCOUNTS.payment_provider_balance,
+].filter((account): account is string => !!account)
+
+/**
  * Accounts that settle on a side besides its accountPrefix: the owner's
- * private funds on the bank_debit side.
+ * private funds and the claim on a card acquirer on the bank_debit side.
  */
 export const SETTLEMENT_ACCOUNTS_BEYOND_PREFIX: Readonly<Record<InvoiceSettlementSideName, readonly string[]>> = {
-  bank_debit: [OWNER_PRIVATE_FUNDS_ACCOUNT],
+  bank_debit: [OWNER_PRIVATE_FUNDS_ACCOUNT, ...CARD_ACQUIRER_RECEIVABLE_ACCOUNTS],
   ar_credit: [],
 }
 
 /**
  * Whether a verifikat line on `accountNumber` is on the settlement side: the
- * TypeScript twin of invoice_settlement_line() (20261031225028), which the
- * link_invoice_to_voucher RPC reads. 19xx or 2013 on bank_debit, 151x on
- * ar_credit.
+ * TypeScript twin of invoice_settlement_line() (20261031225028,
+ * 20261206220000), which the link_invoice_to_voucher RPC reads. 19xx, 2013,
+ * 1686 or 1580 on bank_debit, 151x on ar_credit.
  */
 export function settlesOnAccount(
   side: InvoiceSettlementSide,
@@ -113,17 +133,20 @@ const SALE_ACCOUNT_PREFIX = '3'
 /**
  * Whether a verifikat read on the bank_debit side books this invoice's sale
  * or its receivable (#146): the TypeScript twin of invoice_voucher_books_sale()
- * (20261109060100), which link_invoice_to_voucher reads. A pg-real parity
- * test pins the two together.
+ * (20261109060100, 20261206220000), which link_invoice_to_voucher reads. A
+ * pg-real parity test pins the two together.
  *
  * Accepted: a credit on revenue (3xxx), on kundfordringar (151x, a receivable
  * booked elsewhere, such as a migrated year-end carry or a manual Dr 1510),
  * or on an account the invoice's own lines post to (`invoiceLineAccounts`,
  * invoice_items.revenue_account: an outlay, a deposit on 2420, interest on
  * 8xxx). Refused: a verifikat with none of those credits, such as a private
- * withdrawal (Dr 2013 / Cr 19xx) or an owner deposit (Dr 19xx / Cr 2018), and
+ * withdrawal (Dr 2013 / Cr 19xx) or an owner deposit (Dr 19xx / Cr 2018);
  * any verifikat that debits 2013 while crediting 19xx: firm money moved to
- * the owner, which the 2013 debit would count as the customer's payment.
+ * the owner, which the 2013 debit would count as the customer's payment; and
+ * any verifikat that credits the claim on a card acquirer (1686, 1580) while
+ * debiting 19xx or 2013: the claim paid out in the same verifikat, whose
+ * payout debit would count the card sale's money a second time.
  *
  * Adding line accounts can only turn a refusal into an acceptance, so a
  * caller may ask with none first and read the invoice's lines only when that
@@ -146,15 +169,26 @@ export function voucherBooksSale(
     !!line.account_number &&
     line.account_number.startsWith(BANK_DEBIT_SIDE.accountPrefix) &&
     Number(line.credit_amount) > 0)
-  return !(ownerWithdrawal && paidFromFunds)
+  if (ownerWithdrawal && paidFromFunds) return false
+  const cardClaimPaidOut = lines.some((line) =>
+    !!line.account_number &&
+    CARD_ACQUIRER_RECEIVABLE_ACCOUNTS.includes(line.account_number) &&
+    Number(line.credit_amount) > 0)
+  const fundsOrOwnerReceived = lines.some((line) =>
+    !!line.account_number &&
+    (line.account_number.startsWith(BANK_DEBIT_SIDE.accountPrefix) ||
+      line.account_number === OWNER_PRIVATE_FUNDS_ACCOUNT) &&
+    Number(line.debit_amount) > 0)
+  return !(cardClaimPaidOut && fundsOrOwnerReceived)
 }
 
 /**
  * The remainder under one krona that a verifikat read on the bank_debit side
  * wrote off itself (20261130035000), else 0. `remaining` is what the invoice
  * still owes and `paid` what the verifikat debited on its settlement side
- * (19xx, 2013). The gap between them counts when it is inside the öre band
- * (oreSettlementResidual: more than nothing, strictly under one krona) and
+ * (settlesOnAccount: 19xx, 2013, 1686, 1580). The gap between them counts
+ * when it is inside the öre band (oreSettlementResidual: more than nothing,
+ * strictly under one krona) and
  * the verifikat debits exactly that gap to an account that neither settles
  * nor is a kundfordran (151x): 3740 Öres- och kronutjämning, or a write-off
  * account. The link then settles the invoice in full and books nothing: the
@@ -177,12 +211,28 @@ export function writtenOffRemainder(
 }
 
 /**
+ * Whether a line of a kreditfaktura's refund verifikat is on the side the
+ * money went back from: liquid funds (19xx), or the claim on a card acquirer
+ * (CARD_ACQUIRER_RECEIVABLE_ACCOUNTS, 1686 / 1580) when the acquirer refunded
+ * the card and the refund was booked against that claim, Dr 30xx + 26xx /
+ * Cr 1686 (swedish-daily-bookkeeping, payment-providers §10). The refund's
+ * mirror of a card sale settling on the bank_debit side (settlesOnAccount).
+ */
+export function refundLeavesFromAccount(accountNumber: string | null | undefined): boolean {
+  if (!accountNumber) return false
+  return accountNumber.startsWith(BANK_DEBIT_SIDE.accountPrefix) ||
+    CARD_ACQUIRER_RECEIVABLE_ACCOUNTS.includes(accountNumber)
+}
+
+/**
  * Whether a verifikat takes back a sale and does nothing else: the mirror of
  * voucherBooksSale for the refund of a kreditfaktura under kontantmetoden,
- * where the money going back books the credit too (Dr 30xx + 26xx / Cr 19xx;
- * BFL 5 kap 2 § third paragraph lets the books wait until payment).
+ * where the money going back books the credit too (Dr 30xx + 26xx / Cr 19xx,
+ * or Cr 1686 / 1580 when the card acquirer refunded the card; BFL 5 kap 2 §
+ * third paragraph lets the books wait until payment).
  *
- * Besides the liquid-funds lines (19xx, read by the caller), every debit is on
+ * Besides the lines the money left from (refundLeavesFromAccount, read by the
+ * caller), every debit is on
  * revenue (3xxx), on utgående moms, or on an account the original's lines post
  * to (`invoiceLineAccounts`), and at least one is on revenue other than the
  * öresavrundning or on such a line account; the only other credit is the
@@ -190,12 +240,27 @@ export function writtenOffRemainder(
  * debit 3740 (a supplier payment, an expense) is not taken for a refund, and
  * neither is a debit on 151x, which clears a receivable: the refund of a
  * credit booked elsewhere, not the credit itself.
+ *
+ * Refused too, the mirror of voucherBooksSale's card guard: a verifikat that
+ * debits the claim on a card acquirer (1686, 1580) while crediting 19xx or
+ * 2013. That is the claim paid back to the acquirer in the same verifikat:
+ * the money that went back leaves once on the claim and again on 19xx, and
+ * the verifikat is the settlement with the acquirer as much as the refund.
  */
 export function voucherReversesSale(
   lines: readonly SaleCheckLine[],
   invoiceLineAccounts: readonly string[],
 ): boolean {
-  const onFunds = (account: string) => account.startsWith(BANK_DEBIT_SIDE.accountPrefix)
+  const claimPaidBack = lines.some((line) =>
+    !!line.account_number &&
+    CARD_ACQUIRER_RECEIVABLE_ACCOUNTS.includes(line.account_number) &&
+    Number(line.debit_amount) > 0)
+  const fundsOrOwnerPaid = lines.some((line) =>
+    !!line.account_number &&
+    (line.account_number.startsWith(BANK_DEBIT_SIDE.accountPrefix) ||
+      line.account_number === OWNER_PRIVATE_FUNDS_ACCOUNT) &&
+    Number(line.credit_amount) > 0)
+  if (claimPaidBack && fundsOrOwnerPaid) return false
   const saleAccount = (account: string) =>
     account.startsWith(SALE_ACCOUNT_PREFIX) || invoiceLineAccounts.includes(account)
   const outputVat = (account: string) => OUTPUT_VAT_ROLES.has(bookingVatRole(account))
@@ -203,7 +268,7 @@ export function voucherReversesSale(
   for (const line of lines) {
     const account = line.account_number
     if (!account) return false
-    if (onFunds(account)) continue
+    if (refundLeavesFromAccount(account)) continue
     if (Number(line.debit_amount) > 0) {
       if (!saleAccount(account) && !outputVat(account)) return false
       if (saleAccount(account) && account !== ORE_ROUNDING_ACCOUNT) takesBackSale = true

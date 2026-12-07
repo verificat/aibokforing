@@ -1,8 +1,11 @@
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { noFiscalYearMessages } from '@/lib/invoices/no-fiscal-year-messages'
 import { createInvoiceJournalEntry } from '@/lib/bookkeeping/invoice-entries'
 import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
+import { NON_ISSUED_INVOICE_STATUSES } from '@/lib/bookkeeping/matchable-statuses'
 import {
   ACCRUAL_RELEASE_FAILED_WARNING,
   createSchedulesForCustomerInvoice,
@@ -11,7 +14,7 @@ import { emitInvoiceSent } from '@/lib/invoices/invoice-sent-event'
 import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ensure-invoice-number'
 import type { CustomIssuanceLine } from '@/lib/invoices/issuance-custom-lines'
 import { paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
-import { paidAtIssueAccountRefusal } from '@/lib/invoices/paid-at-issue-accounts'
+import { paidAtIssueAccountRefusal, paidAtIssueOrderSeries } from '@/lib/invoices/paid-at-issue-accounts'
 import { settleInvoicePayment } from '@/lib/invoices/settle-invoice-payment'
 import { recordManualInvoiceDelivery } from '@/lib/invoices/invoice-deliveries'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
@@ -91,6 +94,42 @@ export function issuable(
  */
 export function emailRefusal(invoice: Pick<Invoice, 'document_type'>): IssueRefusal | null {
   return invoice.document_type === 'delivery_note' ? { code: 'INVOICE_SEND_DELIVERY_NOTE' } : null
+}
+
+/**
+ * Which refusal a credit note gets at a door that issues ordinary invoices
+ * (the agent's send and mark-sent): a credit note has its own issue step.
+ */
+export function creditNoteDoorRefusal(
+  invoice: Pick<Invoice, 'status' | 'credited_invoice_id'>,
+): IssueRefusal {
+  // A cancelled credit note is not a valid document: no PDF goes to anyone.
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (invoice.status !== 'draft') return { code: 'INVOICE_SEND_CREDIT_NOTE_ISSUED' }
+  return {
+    code: invoice.credited_invoice_id ? 'INVOICE_SEND_CREDIT_NOTE_DRAFT' : 'INVOICE_CREDIT_NOTE_NOT_ISSUABLE',
+  }
+}
+
+/**
+ * Which refusal the agent's email send (gnubok_send_invoice) gives this
+ * document: the code its staging and its approval (commitSendInvoice) both
+ * refuse with, so the agent hears it before a person approves, not after.
+ * That send emails and issues a draft. A credit note has its own step, a
+ * följesedel is marked sent (emailRefusal), an issued invoice is issued
+ * already, and a cancelled one is no faktura.
+ */
+export function emailSendRefusal(
+  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'total'>,
+): IssueRefusal | null {
+  if (isCreditNoteDocument(invoice)) return creditNoteDoorRefusal(invoice)
+  const notEmailed = emailRefusal(invoice)
+  if (notEmailed) return notEmailed
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (!(NON_ISSUED_INVOICE_STATUSES as readonly string[]).includes(invoice.status)) {
+    return { code: 'INVOICE_ALREADY_SENT', details: { currentStatus: invoice.status } }
+  }
+  return null
 }
 
 /**
@@ -209,6 +248,8 @@ export async function archiveIssuedInvoicePdf(args: {
     // underlag carries the same QR code as the document the customer holds
     // (and the preview): it used to archive no payment-link code at all.
     const { buffer: pdfBuffer } = await renderInvoicePdfBuffer({
+      supabase,
+      companyId,
       invoice: renderableInvoice,
       customer: invoice.customer as Customer,
       items,
@@ -267,18 +308,70 @@ export type MarkSentAndBookResult =
         | 'INVOICE_MARK_SENT_RACE'
         | 'INVOICE_MARK_SENT_BOOK_FAILED'
         | 'INVOICE_CUSTOMER_MISSING'
+        /** No open fiscal period on the invoice date (invoiceDatePeriodRefusal). */
+        | InvoiceDatePeriodRefusal['errorCode']
         /** paidAtIssue only: the payment at issue was refused (settleInvoicePayment's code). */
         | PaidAtIssueSettleFailureCode
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD and PERIOD_LOCKED: the invoice date, as the Bokför step answers them. */
+      details?: Record<string, unknown>
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD: the sentence that names the date and what to do. */
+      messageSv?: string
+      messageEn?: string
       /**
        * INVOICE_MARK_SENT_BOOK_FAILED only: why no verifikat was posted, in
        * Swedish (the engine's refusal, such as a required dimension or an
-       * archived dimension value, or no open fiscal period for the date), so
-       * the caller can show it where the user can fix it.
+       * archived dimension value), so the caller can show it where the user
+       * can fix it.
        */
       reason?: string
       /** INVOICE_MARK_SENT_BOOK_FAILED only: the engine's thrown refusal. */
       bookingError?: unknown
     }
+
+/** Why no open fiscal period covers an invoice date, as a refusal the person can act on. */
+export interface InvoiceDatePeriodRefusal {
+  errorCode: 'INVOICE_BOOK_NO_FISCAL_PERIOD' | 'PERIOD_LOCKED'
+  details: Record<string, unknown>
+  messageSv?: string
+  messageEn?: string
+}
+
+/**
+ * Why the invoice's verifikat found no open fiscal period on its invoice date
+ * (buildInvoiceJournalEntryInput answers null for that alone), read the way
+ * the Bokför step reads the same date (book-service.ts), so both answer it
+ * alike. No fiscal year covers the date: INVOICE_BOOK_NO_FISCAL_PERIOD, with
+ * a sentence that names the date and the two ways on, as the invoice is
+ * still a draft. A date in a closed year (or one the company lock date covers
+ * while no open year does): PERIOD_LOCKED. Null when the periods cannot be
+ * read, or the date has an open period by now: the caller keeps its own
+ * failure.
+ */
+async function invoiceDatePeriodRefusal(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoiceDate: string,
+): Promise<InvoiceDatePeriodRefusal | null> {
+  const verdict = await checkPeriodLock(supabase, companyId, invoiceDate)
+  if (verdict.reason === 'no_fiscal_period') {
+    return {
+      errorCode: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
+      details: { invoiceDate },
+      ...noFiscalYearMessages(invoiceDate, true),
+    }
+  }
+  if (verdict.locked && verdict.reason !== 'lookup_failed') {
+    return {
+      errorCode: 'PERIOD_LOCKED',
+      details: {
+        reason: verdict.reason,
+        ...(verdict.fiscal_period_id ? { fiscal_period_id: verdict.fiscal_period_id } : {}),
+        invoice_date: invoiceDate,
+      },
+    }
+  }
+  return null
+}
 
 /** The settleInvoicePayment refusals a kontantfaktura's payment at issue can answer with. */
 export type PaidAtIssueSettleFailureCode =
@@ -353,6 +446,7 @@ export async function markInvoiceSentAndBook(
   const partialFailures: IssuePartialFailure[] = []
   let bookingReason = 'Fakturans verifikat kunde inte skapas.'
   let bookingError: unknown
+  let noOpenPeriod = false
 
   // Custom lines only apply where issuance books inline; elsewhere they are
   // deliberately ignored (documented in MarkInvoiceSentSchema). Log it so the
@@ -458,6 +552,8 @@ export async function markInvoiceSentAndBook(
           })
         }
       } else {
+        // The generator's one null: no open fiscal period covers the date.
+        noOpenPeriod = true
         bookingReason = 'Ingen öppen bokföringsperiod hittades för fakturans datum.'
       }
     } catch (err) {
@@ -470,7 +566,14 @@ export async function markInvoiceSentAndBook(
   // Fail-closed only when inline booking was supposed to happen: deferred
   // (#967) and cash-method invoices are legitimately unbooked at this point.
   if (booksOnIssue && !journalEntryId) {
-    await restoreUnbookedDraft(supabase, companyId, id, log)
+    const restored = await restoreUnbookedDraft(supabase, companyId, id, log)
+    // An invoice date without an open fiscal year is the person's to fix
+    // (create the year, or change the date), not a failure of the server:
+    // once the draft is back. An invoice the restore did not put back is no
+    // draft to fix, so it keeps the server's failure.
+    const refusal =
+      noOpenPeriod && restored ? await invoiceDatePeriodRefusal(supabase, companyId, invoice.invoice_date) : null
+    if (refusal) return { ok: false, ...refusal }
     return {
       ok: false,
       errorCode: 'INVOICE_MARK_SENT_BOOK_FAILED',
@@ -506,6 +609,9 @@ async function settleAtIssue(
 
   let settled: Awaited<ReturnType<typeof settleInvoicePayment>>
   try {
+    // Made from a webshop order: the series its store books the order's
+    // payment method in, the one Bokför would use.
+    const voucherSeries = await paidAtIssueOrderSeries(supabase, companyId, invoice.id)
     settled = await settleInvoicePayment(supabase, companyId, userId, {
       invoice: { ...(invoice as Invoice), status: 'sent' },
       paymentAmountInInvoiceCurrency: remaining,
@@ -515,6 +621,7 @@ async function settleAtIssue(
       settlementAccountNumber,
       paymentSource: 'manual',
       recognizeSaleAtPayment: true,
+      ...(voucherSeries ? { voucherSeries } : {}),
     })
   } catch (err) {
     log.error('kontantfaktura: settlement at issue threw', err as Error)
@@ -660,6 +767,8 @@ export async function issueAndBookInvoice(
     return {
       ok: false,
       errorCode: issued.errorCode,
+      ...(issued.details ? { details: issued.details } : {}),
+      ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
       ...(issued.reason !== undefined ? { reason: issued.reason } : {}),
       ...(issued.bookingError !== undefined ? { bookingError: issued.bookingError } : {}),
     }

@@ -728,6 +728,53 @@ describe('gnubok_create_voucher: staging gates', () => {
     expect(result.preview.compliance_warning).toBeUndefined()
   })
 
+  it('hands the guard a warning when the receipt is from a seller abroad and the cost has no reverse charge', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'fp-1', is_closed: false, period_start: '2026-01-01', period_end: '2026-12-31', name: '2026' }, error: null })
+    enqueue({
+      data: [
+        { account_number: '5420', account_name: 'Programvaror', is_active: true },
+        { account_number: '1930', account_name: 'Företagskonto', is_active: true },
+      ],
+      error: null,
+    })
+    enqueue({
+      data: {
+        id: 'inbox-de',
+        document_id: 'doc-de',
+        created_journal_entry_id: null,
+        created_supplier_invoice_id: null,
+        extracted_data: { supplier: { name: 'Software GmbH', vatNumber: 'DE123456789', address: 'Hauptstr. 1, 10117 Berlin' } },
+      },
+      error: null,
+    }) // invoice_inbox_items lookup
+    enqueue({ data: [], error: null }) // chart_of_accounts: the company's own momskoder
+    enqueue({ data: null, error: null }) // resolvePeriodStatusForDate layer 1
+    enqueue({ data: null, error: null }) // resolvePeriodStatusForDate layer 2
+    enqueue({ data: { id: 'op-de' }, error: null }) // pending_operations insert
+
+    await createVoucher.execute(
+      {
+        entry_date: '2026-05-12',
+        description: 'Programvara, månadsabonnemang',
+        fiscal_period_id: 'fp-1',
+        inbox_item_id: 'inbox-de',
+        lines: [
+          { account_number: '5420', debit_amount: 1000, credit_amount: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+        ],
+      },
+      'company-1',
+      'user-1',
+      supabase as never,
+    )
+
+    const options = mockVoucherGuard.mock.calls[0][4] as { extra?: Array<{ code: string; details: Record<string, unknown> }> }
+    expect(options.extra).toHaveLength(1)
+    expect(options.extra?.[0].code).toBe('FOREIGN_SELLER_REVERSE_CHARGE')
+    expect(options.extra?.[0].details).toMatchObject({ reason: 'no_reverse_charge', seller_country: 'DE' })
+  })
+
   describe('a foreign underlag (crm#1146, accounted#58 X4)', () => {
     function enqueueUpToInbox(enqueue: (r: { data?: unknown; error?: unknown }) => void) {
       enqueue({ data: { id: 'fp-1', is_closed: false, period_start: '2026-01-01', period_end: '2026-12-31', name: '2026' }, error: null })
@@ -1743,6 +1790,50 @@ describe('gnubok_reverse_journal_entry: staging gates', () => {
         supabase as never,
       ),
     ).rejects.toThrow(/posted entries can be reversed/i)
+  })
+
+  // An agent undoing a makulering it regretted staged a storno of the storno;
+  // the engine refuses that at approval every time (CannotReverseStornoError),
+  // so the person approved a card that could only fail.
+  it('refuses a storno verifikat before anything is staged, with the engine\'s own answer', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    enqueue({
+      data: {
+        id: '33333333-3333-3333-3333-333333333333',
+        status: 'posted',
+        entry_date: '2026-05-12',
+        description: 'Makulering: Kontorsmaterial',
+        voucher_number: 146,
+        voucher_series: 'A',
+        fiscal_period_id: 'fp-1',
+        correction_of_id: null,
+        reverses_id: '44444444-4444-4444-8444-444444444444',
+        source_type: 'storno',
+        source_id: null,
+        fiscal_periods: { name: '2026', is_closed: false, locked_at: null },
+        lines: [],
+      },
+      error: null,
+    })
+    const { getStructuredError } = await import('@/lib/errors/get-structured-error')
+
+    let thrown: unknown
+    try {
+      await reverseEntry.execute(
+        { entry_id: '33333333-3333-3333-3333-333333333333' },
+        'company-1',
+        'user-1',
+        supabase as never,
+      )
+    } catch (err) {
+      thrown = err
+    }
+
+    expect(thrown).toMatchObject({ code: 'CANNOT_REVERSE_STORNO' })
+    const envelope = getStructuredError(thrown)
+    expect(envelope.code).toBe('CANNOT_REVERSE_STORNO')
+    expect(envelope.message_sv).toMatch(/bokför den på nytt/)
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
   })
 
   it('rejects when the original entry is in a closed period', async () => {

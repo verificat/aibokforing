@@ -6,7 +6,7 @@ import { readFortnoxTopup } from './lib/fortnox-topup'
 import { companyMismatchMessages } from './lib/company-mismatch-message'
 import { renderPopupOutcomePage } from '@/lib/branding/popup-outcome-page'
 import { archiveSIEIntakeText, readSIEIntakeFile, SIEArchiveUnavailableError } from '@/lib/import/sie-intake'
-import { buildTheaterModel } from '@/lib/import/theater-model'
+import { theaterModelFromTally } from '@/lib/import/theater-model'
 import { submitSIEJob } from '@/lib/import/sie-jobs'
 import { runSIEWorker } from '@/lib/import/sie-job-worker'
 import type { Extension, ExtensionContext } from '@/lib/extensions/types'
@@ -73,7 +73,7 @@ import { completeBokioSupplierInvoices } from './lib/complete-bokio-supplier-inv
 import type { ArcimProvider } from './types'
 import { ARCIM_PROVIDERS } from './types'
 import { parseSIEFile, validateSIEFile } from '@/lib/import/sie-parser'
-import { mergeParsedSIEFiles } from '@/lib/import/sie-merge'
+import { SIEDatasetTally } from '@/lib/import/sie-dataset'
 import { scanSieForCp1252Artifacts, formatSieArtifactWarning } from '@/lib/import/sie-artifact-scan'
 import { getMappingStats } from '@/lib/import/account-mapper'
 import { suggestSIEMappings } from '@/lib/import/sie-preview-mappings'
@@ -91,6 +91,7 @@ import {
   getBjornLundenActivationKey,
 } from '@/lib/providers/bjornlunden/activation'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
 import { userFacingCode } from '@/lib/errors/user-facing'
 import { SIEIntakeNotFoundError, SIEIntakePathError, SIEJobDatabaseError, SIEJobValidationError } from '@/lib/import/sie-jobs'
 import { sieJobValidationResponse } from '@/lib/import/sie-job-validation-response'
@@ -318,6 +319,21 @@ async function buildBjornLundenActivationUrl(
 }
 
 /**
+ * The connection a request names is gone. getConsent refuses a deleted or
+ * foreign one with ConsentNotFoundError; resolveConsent, which reads the
+ * tokens, throws a plain `{ status: 404, message: 'Consent not found' }` for a
+ * row that vanished after that check (a disconnect in another tab). Either
+ * way the answer is PROVIDER_CONSENT_NOT_FOUND, never a 5xx: the page retries
+ * a 5xx, and no retry brings a deleted connection back.
+ */
+function isConsentGone(error: unknown): boolean {
+  if (error instanceof ConsentNotFoundError) return true
+  if (typeof error !== 'object' || error === null || error instanceof Error) return false
+  const { status, message } = error as { status?: unknown; message?: unknown }
+  return status === 404 && message === 'Consent not found'
+}
+
+/**
  * Answer a failed provider call with its classified code, falling back to the
  * caller's own code when the failure is not provider-shaped.
  *
@@ -328,6 +344,7 @@ async function buildBjornLundenActivationUrl(
  * through entryFor() to INTERNAL_ERROR and answer 500.
  */
 function providerFailureResponse(error: unknown, fallbackCode: string): NextResponse {
+  if (isConsentGone(error)) return errorResponseFromCode('PROVIDER_CONSENT_NOT_FOUND', moduleLog)
   const classified = classifyProviderError(error)
   const ctx = {
     details: {
@@ -828,6 +845,13 @@ export const arcimMigrationExtension: Extension = {
                 details: { provider, reason: error.message },
               })
             }
+            // WINT: what was pasted is no API key, so a retry cannot help;
+            // say what the key looks like and where it is.
+            if (error.kind === 'api-key-invalid') {
+              return errorResponseFromCode('WINT_API_KEY_INVALID', moduleLog, {
+                details: { provider, reason: error.message },
+              })
+            }
             return errorResponseFromCode('PROVIDER_TOKEN_INVALID', moduleLog, {
               details: { provider, reason: error.message },
             })
@@ -1244,11 +1268,14 @@ export const arcimMigrationExtension: Extension = {
               )
               sourceYears = source
               if (files.length > 0) {
-                const merged = mergeParsedSIEFiles(files.map((f) => parseSIEFile(f.rawContent)))
+                // One year's parse at a time, as /sie-data builds it (#4545).
+                const dataset = new SIEDatasetTally()
+                for (const file of files) dataset.add(parseSIEFile(file.rawContent))
+                const merged = dataset.merged()
                 sieAvailable = true
                 sieStats = {
                   accountCount: merged.accounts.length,
-                  transactionCount: merged.vouchers.length,
+                  transactionCount: merged.stats.totalVouchers,
                   // The years these counts were read from, not the default
                   // window: a year whose export failed is in neither. The
                   // wizard shows the counts only while exactly these years
@@ -1343,6 +1370,10 @@ export const arcimMigrationExtension: Extension = {
     {
       method: 'GET',
       path: '/sie-data',
+      // A read by method, but it archives each fetched file in the
+      // company's sie-files folder, whose upload policy takes the roles that
+      // may import only: a viewer is refused here, before any provider call.
+      requireWrite: true,
       handler: async (request: Request, ctx: ExtensionContext) => {
         const log = ctx.log
         const supabase = ctx.supabase
@@ -1434,48 +1465,57 @@ export const arcimMigrationExtension: Extension = {
             })
           }
 
-          // Parse every file ONCE: validation, account collection, the
-          // preview and the returned `parsed` all read from these parses.
-          const parsedFiles = sieFiles.map((file) => ({
-            file,
-            parsed: parseSIEFile(file.rawContent),
-          }))
-
-          // Validate the most recent file's parse: unchanged behavior, so no
-          // previously accepted dataset is newly rejected. Older years get no
-          // gate here (they never had one); their problems still surface
-          // per-file at import time. Validating the merged parse instead
-          // would be wrong: validateSIEFile assumes single-file invariants
-          // (balance yearIndexes relative to ONE current year) that the
-          // merged view deliberately does not preserve.
-          const newestFile = parsedFiles[parsedFiles.length - 1]
-          const validation = validateSIEFile(newestFile.parsed)
-
-          if (!validation.valid) {
-            log.warn(
-              `arcim sie-data validation failed for ${provider} fiscal year ${newestFile.file.fiscalYear}: ` +
-              `${validation.errors.length} error(s): ${validation.errors.slice(0, 3).join(' | ')}`,
-            )
-            return NextResponse.json({
-              error: 'validation',
-              message: 'SIE file validation failed',
-              validation,
-            }, { status: 400 })
-          }
-
           // Whole-dataset view across ALL fiscal years. Mid-year provider
           // exports have few or zero vouchers in the newest file, so the
           // preview counts and the theater model must never be built from
           // that file alone ("Hittade 740 konton och 0 verifikationer" while
-          // 4153 vouchers were about to be imported).
-          const merged = mergeParsedSIEFiles(parsedFiles.map((p) => p.parsed))
+          // 4153 vouchers were about to be imported). Built one year's parse
+          // at a time: a parse is several times its file in memory, and
+          // every selected year's parse held at once ran the function out
+          // of memory (#4545). Each parse is let go once tallied.
+          const dataset = new SIEDatasetTally()
+          const yearStats: { fiscalYearStart: string | null; fiscalYearEnd: string | null; voucherCount: number }[] = []
+          let validation: ReturnType<typeof validateSIEFile> | null = null
+          for (const [index, file] of sieFiles.entries()) {
+            const parsed = parseSIEFile(file.rawContent)
+            // Validate the most recent file's parse: unchanged behavior, so
+            // no previously accepted dataset is newly rejected. Older years
+            // get no gate here (they never had one); their problems still
+            // surface per-file at import time. Validating the merged parse
+            // instead would be wrong: validateSIEFile assumes single-file
+            // invariants (balance yearIndexes relative to ONE current year)
+            // that the merged view deliberately does not preserve.
+            if (index === sieFiles.length - 1) {
+              validation = validateSIEFile(parsed)
+              if (!validation.valid) {
+                log.warn(
+                  `arcim sie-data validation failed for ${provider} fiscal year ${file.fiscalYear}: ` +
+                  `${validation.errors.length} error(s): ${validation.errors.slice(0, 3).join(' | ')}`,
+                )
+                return NextResponse.json({
+                  error: 'validation',
+                  message: 'SIE file validation failed',
+                  validation,
+                }, { status: 400 })
+              }
+            }
+            dataset.add(parsed)
+            yearStats.push({
+              fiscalYearStart: parsed.stats.fiscalYearStart,
+              fiscalYearEnd: parsed.stats.fiscalYearEnd,
+              voucherCount: parsed.stats.totalVouchers,
+            })
+          }
+          // sieFiles is not empty (checked above), so the newest was validated.
+          if (!validation) throw new Error('arcim sie-data: no fiscal year was parsed')
+          const merged = dataset.merged()
 
           // All unique accounts across all files (first file's name wins,
           // same as the merge's account union). A source-system account
           // (0xxx, Fortnox 0099) is left out only while it carries no amount
           // in any year; hidden with amounts on it, its vouchers were skipped
           // and the import still read completed.
-          const allAccounts = sieAccountsOfferedForMapping(merged.accounts, parsedFiles.map((p) => p.parsed))
+          const allAccounts = sieAccountsOfferedForMapping(merged.accounts, dataset.carrying)
             .map(a => ({ number: a.number, name: a.name }))
 
           // The company's remembered mappings, every one of them (paged).
@@ -1492,7 +1532,7 @@ export const arcimMigrationExtension: Extension = {
           // to 2999; without this a stored 9xxx mapping, the chart's own 9xxx
           // row or the onboarding step's self-map handed the job a 9xxx target
           // it refuses, on every retry. Unused definitions are still kept.
-          const decided = suggestSIEMappings(merged, mappingTargets, existingRecords, allAccounts)
+          const decided = suggestSIEMappings(merged, mappingTargets, existingRecords, allAccounts, dataset.usage)
           let mappings = decided.mappings
 
           // The momskod each account has in the source system. SIE4 #KONTO
@@ -1521,7 +1561,7 @@ export const arcimMigrationExtension: Extension = {
 
           log.info(`Account mapping: ${allAccounts.length} unique accounts across ${sieFiles.length} files, ${mappingStats.unmapped} unmapped`)
 
-          const preview = generateImportPreview(merged, mappings)
+          const preview = generateImportPreview(merged, mappings, dataset.voucherSeries)
           // Definitions the decision left out of the mapping (unused numbers
           // no chart can hold) are named, as the upload's preview names them.
           preview.archivedOnlyAccounts = decided.archivedOnlyAccounts
@@ -1535,10 +1575,12 @@ export const arcimMigrationExtension: Extension = {
           // the /import-sie request body hit the hosting gateway's 4.5 MB
           // body limit, so a large company's import could not start. The
           // archive is the intake a browser upload writes; /import-sie reads
-          // it back only for the active company.
-          const archived = await Promise.all(
-            parsedFiles.map(({ file }) => archiveSIEIntakeText(supabase, companyId, file.rawContent)),
-          )
+          // it back only for the active company. One file at a time: an
+          // upload holds two more copies of its file while it runs (#4545).
+          const archived: Awaited<ReturnType<typeof archiveSIEIntakeText>>[] = []
+          for (const file of sieFiles) {
+            archived.push(await archiveSIEIntakeText(supabase, companyId, file.rawContent))
+          }
 
           // Detect prior imports by *fiscal period overlap*, not file hash.
           // Providers embed the export-time #GEN date in every SIE export so
@@ -1557,9 +1599,8 @@ export const arcimMigrationExtension: Extension = {
               fiscalYearEnd: string | null
             } | null
           }[] = []
-          for (const [index, { file, parsed: fileParsed }] of parsedFiles.entries()) {
-            const fyStart = fileParsed.stats.fiscalYearStart
-            const fyEnd = fileParsed.stats.fiscalYearEnd
+          for (const [index, file] of sieFiles.entries()) {
+            const { fiscalYearStart: fyStart, fiscalYearEnd: fyEnd, voucherCount } = yearStats[index]
 
             let priorImport: {
               id: string
@@ -1587,7 +1628,7 @@ export const arcimMigrationExtension: Extension = {
               storagePath: archived[index].path,
               filename: `migration-sie-${file.fiscalYear}.se`,
               bytes: archived[index].bytes,
-              voucherCount: fileParsed.stats.totalVouchers,
+              voucherCount,
               previousImport: priorImport
                 ? {
                     id: priorImport.id,
@@ -1607,7 +1648,7 @@ export const arcimMigrationExtension: Extension = {
             // files and stays on the server with them. The theater must see
             // every fiscal year, not just the newest file.
             accounts: merged.accounts,
-            theater: buildTheaterModel(merged),
+            theater: theaterModelFromTally(merged, dataset.theater),
             mappings,
             mappingStats,
             preview,
@@ -1778,6 +1819,18 @@ export const arcimMigrationExtension: Extension = {
           // it was a 500 that said the outcome could not be confirmed, while
           // nothing had started and the sentence said what to change.
           if (userFacingCode(error)) return errorResponse(error, moduleLog, { requestId: ctx.requestId })
+          // The database refused the session's own write, not the file: the
+          // active company was switched in another tab after the dispatcher
+          // let this request in (creating a company makes it the active one).
+          // The job is created last, so nothing started: the answer is the
+          // dispatcher's own for a write from another company's tab, and the
+          // year is run again on the right company. As SIE_IMPORT_UNEXPECTED
+          // the wizard said the outcome could not be confirmed, and the year
+          // was left out of the books.
+          if (refusedByCompanyContext(error)) {
+            log.warn('arcim sie import stopped: the session may no longer write in this company')
+            return errorResponseFromCode('ACTIVE_COMPANY_CHANGED', moduleLog, { requestId: ctx.requestId })
+          }
           log.error('arcim sie import failed', error as Error)
           return providerFailureResponse(error, 'SIE_IMPORT_UNEXPECTED')
         }
@@ -2411,6 +2464,10 @@ export const arcimMigrationExtension: Extension = {
           if (error instanceof ProviderCallError) {
             log.warn('arcim import-documents could not refresh the connection', { code: error.code, cursor })
             return providerFailureResponse(error, 'PROVIDER_IMPORT_DOCUMENTS_FAILED')
+          }
+          if (isConsentGone(error)) {
+            log.warn('arcim import-documents stopped: the connection no longer exists', { cursor })
+            return errorResponseFromCode('PROVIDER_CONSENT_NOT_FOUND', moduleLog, { details: { consentId } })
           }
           // "400 Bad Request" alone told us nothing when a live Fortnox
           // discovery failed (2026-08-20): keep status, Fortnox's own

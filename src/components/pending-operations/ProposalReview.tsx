@@ -51,6 +51,7 @@ import {
 } from './review-model'
 import { useRowsUnderlag } from './use-rows-underlag'
 import { REJECTION_CATEGORY_LABELS, rejectionCategoryLabel } from './vocabulary'
+import { useProposalTitle } from './proposal-title'
 
 const SECTION_TITLE_CLASS = 'text-[15px] font-medium text-strong'
 const SLOT_LABEL_CLASS = 'mb-1 text-xs font-medium text-muted-foreground'
@@ -311,6 +312,7 @@ export function ReviewUnderlag({
  */
 export function ReviewProposal({ op }: { op: PendingOperation }) {
   const t = useTranslations('pending')
+  const proposalTitle = useProposalTitle()
   const posts = stagedPostingLines(op.preview_data).length > 0
   const { reason, note } = reviewReason(op)
   const missing = missingFields(op).map((label) => factLabelText(label, t))
@@ -323,7 +325,7 @@ export function ReviewProposal({ op }: { op: PendingOperation }) {
       <h3 className={SECTION_TITLE_CLASS}>{t(posts ? 'review_posts_heading' : 'review_proposal_heading')}</h3>
       <div className="mt-2">
         <MissingLabelsContext.Provider value={new Set(missing)}>
-          <ReviewTitleContext.Provider value={op.title}>
+          <ReviewTitleContext.Provider value={proposalTitle(op)}>
             <OperationPreview op={op} detail template />
           </ReviewTitleContext.Provider>
         </MissingLabelsContext.Provider>
@@ -732,9 +734,28 @@ export function ReviewRejectChips({
 /* ------------------------------------------------------------------ drawer */
 
 /**
- * The template inside the Rutin drawer: one column. The proposal comes
- * before the underlag here (the file is tall, and what posts must be read
- * without scrolling past it); the full page sets them side by side.
+ * Whether the drawer sets the proposal's underlag beside it: the
+ * proposal rests on one (a file, the bank row it acts on, the rows of a
+ * batch). The page that holds the drawer widens it for these
+ * (REVIEW_DRAWER_WIDE_CLASS), and the body lays them out as the full page
+ * does once it is wide enough.
+ */
+export function drawerSetsUnderlagBeside(op: PendingOperation): boolean {
+  return underlagOf(op) !== null
+}
+
+/** The drawer's width: 640px, wide enough for the underlag beside the proposal where it has one. */
+export const REVIEW_DRAWER_CLASS = 'w-[640px]'
+export const REVIEW_DRAWER_WIDE_CLASS = 'w-[1120px]'
+
+/**
+ * The template inside the Rutin drawer. A proposal that rests on an underlag
+ * has it in a fixed column beside the proposal, on the left and sticky while
+ * the proposal scrolls, as on the full page; the slot then keeps its place
+ * and says when there is none. Where the drawer is narrow (a phone), and for
+ * a proposal with no underlag, one column: the proposal comes before the
+ * underlag (the file is tall, and what posts must be read without scrolling
+ * past it).
  */
 export function ProposalReviewDrawerBody({
   op,
@@ -754,8 +775,9 @@ export function ProposalReviewDrawerBody({
   historyTrailing?: ReactNode
 }) {
   const amount = headlineAmount(op)
+  const history = <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
   return (
-    <div className="space-y-5">
+    <div className="@container space-y-5">
       {banner}
       {(amount || op.risk_level !== 'low') && (
         <div className="flex items-center gap-3">
@@ -764,10 +786,25 @@ export function ProposalReviewDrawerBody({
         </div>
       )}
       <ReviewAttention op={op} />
-      <ReviewProposal op={op} />
-      <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
-      {outcome}
-      <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
+      {drawerSetsUnderlagBeside(op) ? (
+        <div className={WALK_COLUMNS_CLASS}>
+          <div className="order-last min-w-0 @[700px]:sticky @[700px]:top-0 @[700px]:order-none">
+            <ReviewUnderlag op={op} viewerClassName="h-[56vh] @[700px]:h-[min(62vh,640px)]" slot />
+          </div>
+          <div className="min-w-0 space-y-5">
+            <ReviewProposal op={op} />
+            {outcome}
+            {history}
+          </div>
+        </div>
+      ) : (
+        <>
+          <ReviewProposal op={op} />
+          <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
+          {outcome}
+          {history}
+        </>
+      )}
     </div>
   )
 }
@@ -791,7 +828,7 @@ export function ReviewWalkLoading() {
             <Skeleton key={i} className="h-[22px] w-full rounded-sm" />
           ))}
         </div>
-        <div className="space-y-5">
+        <div className="flex min-w-0 flex-col gap-5 max-md:pb-52 md:min-h-[calc(100dvh-7.25rem)]">
           <div>
             <div className="flex items-start gap-6 md:min-h-[4.75rem]">
               <div className="flex-1 space-y-2">
@@ -812,6 +849,14 @@ export function ReviewWalkLoading() {
                 ))}
               </div>
             </div>
+          </div>
+          {/* The step's bar, so the assistant button does not move when it mounts. */}
+          <div
+            {...PAGE_BOTTOM_BAR_PROPS}
+            className="z-10 mt-auto flex items-center gap-2 border-t-hairline bg-background py-3 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--bottom-nav-h)] max-md:px-4 md:sticky md:bottom-0 md:-mb-8"
+          >
+            <Skeleton className="h-7 w-40 rounded-md" />
+            <Skeleton className="ml-auto h-7 w-40 rounded-md" />
           </div>
         </div>
       </div>
@@ -921,6 +966,7 @@ export function ReviewWalk({
 }) {
   const t = useTranslations('pending')
   const tHem = useTranslations('hem')
+  const proposalTitle = useProposalTitle()
   const router = useRouter()
   const { canWrite } = useViewerLock()
   const titleRef = useRef<HTMLHeadingElement>(null)
@@ -1020,8 +1066,8 @@ export function ReviewWalk({
       {/* Says which proposal is on screen when it changes (an approval moves on by itself). */}
       <p className="sr-only" role="status" aria-live="polite" data-ph-mask="">
         {number === null
-          ? t('review_live_position', { index: position.index + 1, count: position.count, title: op.title })
-          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: op.title })}
+          ? t('review_live_position', { index: position.index + 1, count: position.count, title: proposalTitle(op) })
+          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: proposalTitle(op) })}
       </p>
 
       {/* The queue: where you are and what comes next. Beside the step on a
@@ -1049,8 +1095,8 @@ export function ReviewWalk({
                   ref={on ? currentRef : undefined}
                   type="button"
                   aria-current={on ? 'step' : undefined}
-                  aria-label={[proposalNumberLabel(item, t), item.title, mark].filter(Boolean).join(', ')}
-                  title={item.title}
+                  aria-label={[proposalNumberLabel(item, t), proposalTitle(item), mark].filter(Boolean).join(', ')}
+                  title={proposalTitle(item)}
                   onClick={() => onStep(item.id)}
                   className={cn(
                     '-mx-2 flex min-h-[30px] w-[calc(100%+1rem)] items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70',
@@ -1059,7 +1105,7 @@ export function ReviewWalk({
                 >
                   <ProposalNumber op={item} className="text-xs" />
                   <span className="min-w-0 flex-1 truncate" data-ph-mask="">
-                    {queueName(item.title)}
+                    {queueName(proposalTitle(item))}
                   </span>
                   {mark ? (
                     <span className="shrink-0 text-xs font-normal text-attn" data-refused="">
@@ -1086,10 +1132,10 @@ export function ReviewWalk({
                 ref={titleRef}
                 tabIndex={-1}
                 className="break-words text-xl text-strong outline-none md:line-clamp-2"
-                title={op.title}
+                title={proposalTitle(op)}
                 data-ph-mask=""
               >
-                {op.title}
+                {proposalTitle(op)}
               </h2>
               <p className="mt-0.5 break-words text-[13px] text-muted-foreground md:truncate" title={kicker} data-ph-mask="">
                 {kicker}

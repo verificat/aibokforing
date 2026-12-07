@@ -38,6 +38,9 @@ const RISK_TIERS = {
   // update sit at the lowest tier next to create_customer.
   create_article: 'low',
   update_article: 'low',
+  // Articles set inactive, one or many under one approval: what
+  // update_article with active false does to one.
+  deactivate_articles: 'low',
   // A draft inventeringslista (year-end stock count): no booking until a
   // person signs it and the booking is approved on its own.
   save_inventory_count: 'low',
@@ -76,6 +79,13 @@ const RISK_TIERS = {
   // Webshop orders: booking posts the order's verifikat with the caller's lines.
   book_webshop_order: 'high',
   book_webshop_day: 'high',
+  // Spend (company card and spend platforms): booking posts the expense's
+  // verifikat; the settings decide the counter accounts of future bookings;
+  // disconnecting only stops the delivery.
+  book_spend_item: 'high',
+  book_spend_items: 'high',
+  update_spend_settings: 'medium',
+  disconnect_spend_connection: 'medium',
   // Collections: a customer's claim goes to, or a decision is sent to, the
   // company's collections provider, which writes to the customer. External
   // and not undone by a later call. Handing over and escalating are also
@@ -111,6 +121,9 @@ const RISK_TIERS = {
   delete_document: 'medium',
   delete_inbox_item: 'medium',
   detach_document_from_transaction: 'low',
+  // A wrongly linked underlag struck on its verifikat (a rättelse of the
+  // verifikation, BFL 5 kap 9 §): permanent, so a typed confirmation.
+  strike_document_link: 'high',
   // Underlag behind a customer invoice (accounted#42): a reference to an
   // archived document, no verifikat, nothing sent; undone by the other one.
   attach_invoice_underlag: 'low',
@@ -148,6 +161,7 @@ const RISK_TIERS = {
   commit_k3_transition: 'high',
   redate_entry: 'high',
   mark_no_document_required: 'medium',
+  mark_no_document_required_by_filter: 'medium',
   book_vat_settlement: 'high',
   // Momsdeklaration filing record: completes or reopens the period's moms
   // deadline and nothing else (no verifikat, nothing sent to Skatteverket).
@@ -173,6 +187,8 @@ const RISK_TIERS = {
   // A deadline off the list: deleted when added by hand, dismissed when
   // generated. A reminder: no verifikat, period or filing.
   delete_deadline: 'low',
+  // A deadline added by hand: a reminder, no verifikat, period or filing.
+  create_deadline: 'low',
   // A learned booking rule (categorization_templates): renamed, paused,
   // resumed or set to always ask for a review. Changes proposals from then
   // on, never a verifikat; each change is undone in one call.
@@ -196,6 +212,9 @@ const RISK_TIERS = {
   delete_payslip_line: 'medium',
   mark_salary_run_paid: 'medium',
   correct_salary_run: 'high',
+  // The review step's adjustment of skatt and avgifter (salary-run-adjustment.ts):
+  // it changes what is booked, declared and paid, before the run is approved.
+  set_payslip_adjustment: 'medium',
   set_worked_days: 'medium',
   delete_worked_days: 'medium',
   add_employee_benefit: 'medium',
@@ -210,6 +229,9 @@ const RISK_TIERS = {
   // Bank payments: a prepared order is a draft a person still approves and
   // signs with BankID; a cancel only counts when the bank confirms it.
   prepare_payment_orders: 'medium',
+  // A salary run's net pay as draft bank payments (lib/operations/salary-run-bank-payment.ts):
+  // drafts only, a person approves and signs them with BankID, as for supplier payments.
+  prepare_salary_payment_orders: 'medium',
   cancel_payment_order: 'medium',
   // The signatory link mints a 7-day credential URL (and may mail it); the
   // consent itself is still signed by the firmatecknare with BankID.
@@ -398,6 +420,10 @@ const RISK_TIERS = {
   // booked and un-archiving undoes it; medium like the v1 DELETE, so a
   // person decides which supplier card goes.
   archive_supplier: 'medium',
+  // Takes customer cards off the customer list, one or many under one
+  // approval. Nothing is booked and Återställ undoes it; medium like
+  // archive_supplier, so a person decides which cards go.
+  archive_customers: 'medium',
   // Moves a duplicate customer's invoices, orders and schedules to the card
   // that stays and archives the duplicate (crm#1299). Nothing is booked and
   // the dashboard can undo it, but issued invoices then show the survivor's
@@ -425,6 +451,9 @@ const RISK_TIERS = {
 
   // ── High: irreversible, compliance-critical, or external side-effects
   send_invoice: 'high',          // emails the customer
+  // Issues and emails up to BULK_SEND_MAX_INVOICES drafts in one approval:
+  // each one is the send_invoice above, so the tier is the same.
+  bulk_send_invoices: 'high',
   mark_invoice_paid: 'high',     // posts payment journal entry
   mark_invoice_sent: 'high',     // assigns invoice number, accrual JE
 
@@ -587,11 +616,15 @@ const RISK_TIERS = {
   // the votes and with them the verkliga huvudmän, medium; an LRVH
   // assessment is a legal record and may raise a filing, medium. Roles, a
   // new class and the firmateckning are end-dated or superseded later: low.
+  // Correcting or removing a role entered wrong touches no protocol and no
+  // LRVH record (those rows refuse it): low.
   register_share_event: 'medium',
   create_share_class: 'low',
   update_share_class: 'medium',
   add_company_role: 'low',
   end_company_role: 'low',
+  correct_company_role: 'low',
+  remove_company_role: 'low',
   set_signatory_rule: 'low',
   confirm_beneficial_owners: 'medium',
 
@@ -602,6 +635,10 @@ const RISK_TIERS = {
   // payout, a tillskott, an emission's payment or registration) moves
   // equity in the ledger and is corrected only by storno: high.
   create_dividend: 'medium',
+  // Who received a dividend already booked on 2898 (the "who received"
+  // step): books nothing, but the recipients feed KU31, so medium like the
+  // decision.
+  record_ledger_dividend: 'medium',
   book_dividend: 'high',
   pay_dividend: 'high',
   cancel_dividend: 'high',
@@ -646,6 +683,11 @@ const RISK_TIERS = {
   // Saves a year of prior tax losses: no verifikat, re-saved to undo, but
   // its 4.14 a feeds the year's tax provision and INK2, so a person reviews.
   save_tax_loss_carryforward: 'medium',
+  // ── Agent memory ───────────────────────────────────────────────────
+  // A fact an agent learned, waiting because the company asked to see them
+  // first (company_settings.agent_memory_requires_approval): no ledger write,
+  // forgotten again with one click.
+  remember_fact: 'low',
 } as const satisfies Record<string, RiskLevel>
 
 /** A pending_operations.operation_type: a key of the tier table above. */
@@ -702,6 +744,11 @@ export const WEB_ONLY_APPROVAL_TYPES: ReadonlySet<string> = new Set([
   // authority to agents: only the person decides, in the app, so an agent
   // never accepts its own grant whatever key it holds.
   'create_grant',
+  // Striking an underlag's link on a posted verifikat is a rättelse of the
+  // verifikation (BFL 5 kap 9 §) and is permanent: whoever holds a key, an
+  // agent only proposes it (gnubok_strike_document_link, the v1 strike with
+  // ?stage=true), and the person who approves it in the app makes it.
+  'strike_document_link',
 ])
 
 /**

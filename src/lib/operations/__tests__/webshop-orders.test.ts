@@ -50,6 +50,8 @@ function order(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     customer_email: null,
     customer_orgnr: null,
     customer_country: 'SE',
+    customer_country_taxed: false,
+    customer_address_country: null,
     customer_address_line1: null,
     customer_address_line2: null,
     customer_postal_code: null,
@@ -153,8 +155,8 @@ describe('webshop-orders: contract', () => {
       order_number: '#1042',
       journal_entry: { entry_date: '2026-10-14', fiscal_period_id: 'fp-1', description: 'Order #1042' },
     }
-    expect(stage.title({}, preview)).toBe('Bokför order #1042')
-    expect(stage.title({}, undefined)).toBe('Bokför webshoporder')
+    expect(stage.title({}, preview).text).toBe('Bokför order #1042')
+    expect(stage.title({}, undefined).text).toBe('Bokför webshoporder')
     expect(stage.pinParams!({ webshop_order_id: 'o', lines: [] }, preview)).toEqual({
       webshop_order_id: 'o',
       lines: [],
@@ -215,7 +217,10 @@ describe('webshopOrderWarnings', () => {
       'country_outside_sweden',
       'unsupported_vat_rate',
     ])
-    expect(codes(order({ vat_breakdown: [] }))).toEqual(['vat_breakdown_missing'])
+    const lines = [{ name: 'Vara', quantity: 1, total: 100, total_tax: 25, vat_rate: 25 }]
+    expect(codes(order({ vat_breakdown: [], line_items: lines }))).toEqual(['vat_breakdown_missing'])
+    // Without lines that name the rate the suggestion leaves revenue and VAT out.
+    expect(codes(order({ vat_breakdown: [] }))).toEqual(['vat_breakdown_missing', 'vat_breakdown_gap'])
   })
 
   it('drops the outside-Sweden hints for buckets the store\'s country rules book (crm#1032)', () => {

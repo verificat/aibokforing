@@ -70,6 +70,7 @@ import {
   salaryRunsList,
   salaryRunsMarkPaid,
 } from './salary-run-structure'
+import { salaryRunsEmployeesAdjust } from './salary-run-adjustment'
 import {
   employeesBenefitsCreate,
   employeesBenefitsDelete,
@@ -85,6 +86,7 @@ import {
   employeesWorkedDaysUpsert,
 } from './salary-employee-setup'
 import { salaryRunsPaymentFilesList } from './salary-payment-files'
+import { salaryRunsPrepareBankPayment } from './salary-run-bank-payment'
 import { salaryForaReportGet } from './salary-fora-report'
 import { salaryVacationLiabilityReconcile } from './salary-vacation-liability'
 import {
@@ -95,7 +97,13 @@ import {
 import { invoicesCancel } from './invoice-cancel'
 import { invoicesLinkCreditNote } from './invoice-credit-link'
 import { invoicesUnderlagAttach, invoicesUnderlagDetach, invoicesUnderlagList } from './invoice-underlag'
+import { invoicesAttachmentsAttach, invoicesAttachmentsDetach, invoicesAttachmentsList } from './invoice-attachments'
 import { invoicesLatePaymentInterestGet } from './late-payment-interest'
+import {
+  recurringInvoiceSchedulesCreate,
+  recurringInvoiceSchedulesList,
+  recurringInvoiceSchedulesUpdate,
+} from './recurring-invoice-schedules'
 import {
   invoicesPeppolDeliveries,
   invoicesPeppolReadiness,
@@ -105,7 +113,8 @@ import {
   peppolRequestAccess,
 } from './peppol'
 import { suppliersArchive, suppliersCreate, suppliersUpdate } from './suppliers'
-import { customersMerge, customersMergeUndo } from './customers'
+import { customersArchive, customersMerge, customersMergeUndo } from './customers'
+import { articlesDeactivate } from './articles'
 import {
   supplierInvoicesChangeSupplier,
   supplierInvoicesDelete,
@@ -115,6 +124,13 @@ import {
   supplierInvoicesUpdateItemAccount,
 } from './supplier-invoice-actions'
 import {
+  selfBillingDraftsCreate,
+  selfBillingDraftsDelete,
+  selfBillingDraftsGet,
+  selfBillingDraftsIssue,
+  selfBillingDraftsList,
+} from './self-billing-drafts'
+import {
   expenseClaimsCreate,
   expenseClaimsDelete,
   expenseClaimsGet,
@@ -122,6 +138,7 @@ import {
   expenseClaimsRecordPayout,
   transactionsMatchExpensePayout,
 } from './expense-claims'
+import { mileageTripsBook, mileageTripsCreate, mileageTripsList } from './mileage-trips'
 import {
   supplierPaymentBatchesCancel,
   supplierPaymentBatchesCreate,
@@ -151,6 +168,7 @@ import {
   documentsGet,
   documentsList,
   documentsSetType,
+  documentsStrikeLink,
   transactionsAttachDocument,
   transactionsDetachDocument,
 } from './documents'
@@ -193,6 +211,7 @@ import { importsDepositSpecification } from './deposit-specification'
 import {
   journalEntriesBatchNoDocumentRequired,
   journalEntriesClearNoDocumentRequired,
+  journalEntriesFilterNoDocumentRequired,
   journalEntriesCorrectMetadata,
   journalEntriesRattelseLog,
   journalEntriesRedate,
@@ -229,7 +248,7 @@ import {
 import { vatCheckReviewsMark } from './vat-check-reviews'
 import { vatMomsredovisningMarksMark, vatMomsredovisningMarksWithdraw } from './vat-momsredovisning-marks'
 import { agiFilingsMark } from './agi-filings'
-import { deadlinesComplete, deadlinesDelete, deadlinesList } from './deadlines'
+import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesList } from './deadlines'
 import { byraTasksComplete, byraTasksCreate, byraTasksRemove, byraTasksUpdate } from './byra-tasks'
 import { counterpartyTemplatesRename, counterpartyTemplatesUpdate } from './counterparty-templates'
 import {
@@ -265,6 +284,7 @@ import {
   posSalesVenuesList,
 } from './pos-sales'
 import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersGet, webshopOrdersList, webshopOrdersOssUnderlag } from './webshop-orders'
+import { SPEND_OPERATIONS_LIST } from './spend'
 import { COLLECTIONS_OPERATION_LIST } from './collections'
 import { PACKAGE_OPERATIONS } from './packages'
 import { K3_OPERATIONS } from './k3'
@@ -351,8 +371,12 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   salaryRunsLinesDelete,
   salaryRunsCorrect,
   salaryRunsMarkPaid,
+  // salary-run-adjustment (MCP only: the app's review-step adjustment, on the same service)
+  salaryRunsEmployeesAdjust,
   // salary-payment-files (MCP only, metadata only: no door builds or hands over a file)
   salaryRunsPaymentFilesList,
+  // salary-run-bank-payment (MCP only, staged: the run page has its own route over the same service)
+  salaryRunsPrepareBankPayment,
   // salary-fora-report (v1 + MCP, summary only: the file is the salary run page's download)
   salaryForaReportGet,
   // salary-vacation-liability (v1; the dashboard route calls the same service)
@@ -384,6 +408,14 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   invoicesUnderlagList,
   invoicesUnderlagAttach,
   invoicesUnderlagDetach,
+  // files emailed with an invoice (its Bilagor): changed on a draft only, under invoices:draft
+  invoicesAttachmentsList,
+  invoicesAttachmentsAttach,
+  invoicesAttachmentsDetach,
+  // recurring-invoice-schedules (återkommande fakturor: v1 and MCP; the dashboard routes enforce the same rules)
+  recurringInvoiceSchedulesList,
+  recurringInvoiceSchedulesCreate,
+  recurringInvoiceSchedulesUpdate,
   // peppol
   invoicesPeppolReadiness,
   invoicesSendPeppol,
@@ -395,9 +427,14 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   suppliersCreate,
   suppliersUpdate,
   suppliersArchive,
-  // customers (merge; create, update, list, get and archive are hand-written doors)
+  // customers (merge, and the MCP archive of one or many; create, update, list,
+  // get and the v1 archive are hand-written doors)
   customersMerge,
   customersMergeUndo,
+  customersArchive,
+  // articles (the MCP deactivation of one or many; create, update and list are
+  // hand-written doors)
+  articlesDeactivate,
   // supplier-invoice-actions
   supplierInvoicesDelete,
   supplierInvoicesUncredit,
@@ -405,6 +442,12 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   supplierInvoicesUpdateItemAccount,
   supplierInvoicesChangeSupplier,
   supplierInvoicesMarkBankEntered,
+  // self-billing-drafts (#4105)
+  selfBillingDraftsList,
+  selfBillingDraftsGet,
+  selfBillingDraftsCreate,
+  selfBillingDraftsDelete,
+  selfBillingDraftsIssue,
   // expense-claims
   expenseClaimsList,
   expenseClaimsGet,
@@ -412,6 +455,10 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   expenseClaimsDelete,
   expenseClaimsRecordPayout,
   transactionsMatchExpensePayout,
+  // mileage-trips (körjournal; v1 only, the MCP tools are still hand-written)
+  mileageTripsList,
+  mileageTripsCreate,
+  mileageTripsBook,
   // supplier-payment-batches
   supplierPaymentBatchesPreview,
   supplierPaymentBatchesCreate,
@@ -445,6 +492,7 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   documentsSearch,
   documentsDelete,
   documentsSetType,
+  documentsStrikeLink,
   transactionsAttachDocument,
   transactionsDetachDocument,
   // inbox-items
@@ -492,6 +540,7 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   journalEntriesSetNoDocumentRequired,
   journalEntriesClearNoDocumentRequired,
   journalEntriesBatchNoDocumentRequired,
+  journalEntriesFilterNoDocumentRequired,
   journalEntriesRattelseLog,
   // accrual-schedules (periodisering)
   accrualSchedulesCreate,
@@ -528,8 +577,9 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // deadlines (v1 and MCP: the dashboard ticks a deadline through the same service)
   deadlinesList,
   deadlinesComplete,
-  // MCP only: the dashboard removes a deadline through the same service.
+  // MCP only: the dashboard removes a deadline, and adds one by hand, through the same services.
   deadlinesDelete,
+  deadlinesCreate,
   // byra-tasks (v1 and MCP, written directly: the dashboard's Uppgifter writes through the same service, #4166)
   byraTasksCreate,
   byraTasksUpdate,
@@ -579,6 +629,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   webshopOrdersBook,
   webshopOrdersBookDay,
   webshopOrdersOssUnderlag,
+  // spend (company card and spend platforms via Accounted Connect; connecting is browser-only, the fetch is v1 only)
+  ...SPEND_OPERATIONS_LIST,
   // bank-feed (reading a bank with BankID through Open Payments): the reads and the signatory link bind v1 + MCP;
   // start, poll, restart, select and disconnect have no door (a person's BankID and a person's choice), and sync
   // is already served by POST /bank-connections/:connectionId/sync and gnubok_sync_bank for every aggregator.

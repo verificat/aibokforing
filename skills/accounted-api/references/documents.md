@@ -20,14 +20,14 @@ Returns document metadata (file name, MIME type, size, SHA-256, version, upload 
 **Pitfalls:**
 - linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one.
 - Dates filter the upload time in UTC, not the invoice date on the document.
-- doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.
+- doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.
 - A type is a person's (PUT /documents/{id}/type, Dokument) or the reading's, which can be wrong: check the text (GET /documents/{id}?include=text) before acting on it.
 - The page is in data.documents with data.next_cursor; a cursor that no longer decodes starts from the first page.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
 | `companyId` | path | `string` | yes |  |
-| `doc_type` | query | `"supplier_invoice" \| "receipt" \| "credit_note" \| "customer_invoice" \| "bank_statement" \| "tax_account_statement" \| "agreement.lease" \| "agreement.loan" \| "agreement.rental" \| "agreement.insurance" \| "agreement.employment" \| "agreement.shareholder" \| "agreement.investment" \| "agreement.customer" \| "agreement.subscription" \| "agreement.other" \| "registration.bolagsverket" \| "filing.bolagsverket" \| "decision.skatteverket" \| "minutes.board" \| "minutes.agm" \| "share_subscription_list" \| "annual_report" \| "other" \| "agreements" \| "authority" \| "corporate" \| "receipts" \| "supplier_invoices" \| "customer_invoices" \| "bank_statements" \| "untyped"` | no | Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, other), or with no type (untyped). Default: all. |
+| `doc_type` | query | `"supplier_invoice" \| "receipt" \| "credit_note" \| "customer_invoice" \| "bank_statement" \| "tax_account_statement" \| "payslip" \| "agreement.lease" \| "agreement.loan" \| "agreement.rental" \| "agreement.insurance" \| "agreement.employment" \| "agreement.shareholder" \| "agreement.investment" \| "agreement.customer" \| "agreement.subscription" \| "agreement.other" \| "registration.bolagsverket" \| "filing.bolagsverket" \| "decision.skatteverket" \| "minutes.board" \| "minutes.agm" \| "share_register" \| "share_subscription_list" \| "annual_report" \| "other" \| "agreements" \| "authority" \| "corporate" \| "receipts" \| "supplier_invoices" \| "customer_invoices" \| "bank_statements" \| "payroll" \| "untyped"` | no | Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other), or with no type (untyped). Default: all. |
 | `linked` | query | `"true" \| "false"` | no | true = only documents linked to a verifikat, false = only unlinked ones. Default: both. |
 | `journal_entry_id` | query | `string` | no | Only the documents of this verifikat. |
 | `uploaded_from` | query | `string` | no | Uploaded on or after this date (UTC). |
@@ -474,12 +474,98 @@ Example response `200`:
 
 ---
 
+### `POST /api/v1/companies/{companyId}/documents/{id}/strike`
+
+**Strike the link of a document attached to the wrong posted verifikat, and give the right verifikat a copy.**
+`scope:documents:write · risk:high · idempotent · dry-run`
+
+For an underlag linked to the wrong verifikat. The document stays on that verifikat, struck, with when, who and why (a rättelse of the verifikation, BFL 5 kap 9 §; BFNAR 2013:2 punkt 5.15); it no longer counts as its underlag. The verifikat named by journal_entry_id gets a byte-identical copy. Nothing is deleted or moved, and a strike can never be undone. Only for posted verifikat in an open, unlocked period after the lock date. Dry-runnable. Staged only: a person approves it in Accounted, never a key or an agent.
+
+**Use when:** A document was linked to the wrong posted verifikat and the verifikat it belongs to is known.
+**Do not use for:** A document on an unbooked bank transaction (POST /transactions/{id}/detach-document), the same file on two verifikat (link a copy with POST /documents/{id}/link and copy: true), or a verifikat whose amounts or accounts are wrong (a rättelse of the entry).
+
+**Pitfalls:**
+- Send it with ?stage=true: without it the write answers 400 STAGE_REQUIRED and does nothing. The staged strike is approved by a person in Accounted; the approve endpoint and accounted_approve_pending_operation refuse it.
+- The strike is permanent: DOC_STRIKE_ALREADY_STRUCK on a second try.
+- The verifikat holding the document must be posted (DOC_STRIKE_NOT_POSTED) and its period open (DOC_STRIKE_PERIOD_LOCKED); past a lock only a storno of the verifikat remains.
+- The underlag a bank transaction or a supplier invoice holds as its own cannot be struck: DOC_STRIKE_PINNED_TRANSACTION or DOC_STRIKE_PINNED_SUPPLIER_INVOICE.
+- journal_entry_id is the verifikat the document belongs to, never the one it is on now: DOC_STRIKE_SAME_VERIFIKAT.
+- A staged strike holds to the verifikat its preview named: approved after a correction carried the document on, it answers DOC_STRIKE_HOLDER_CHANGED and strikes nothing.
+- A verifikat left with no other underlag is listed as missing underlag again.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for a person to approve in Accounted: 202 with the pending operation. Absent or false answers 400 STAGE_REQUIRED and does nothing (a dry run still previews); other values are 400. No key approves it: POST /pending-operations/{id}/approve refuses it. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{ journal_entry_id: string, reason: string, holder_journal_entry_id?: string }
+```
+
+Example request:
+```json
+{
+  "journal_entry_id": "7a3d…",
+  "reason": "Kvittot hör till A37, inte A36."
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    document: { id: string, handle?: string, file_name: string, journal_entry_id: string, link_struck_at: string, link_struck_by: string, link_struck_reason: string, link_struck_copy_id: string | null },
+    copy: { id: string, journal_entry_id: string, reused: boolean }
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "document": {
+      "id": "4f1c…",
+      "file_name": "kvitto.pdf",
+      "journal_entry_id": "2b9e…",
+      "link_struck_at": "2026-11-30T10:15:00Z",
+      "link_struck_by": "9c0d…",
+      "link_struck_reason": "Kvittot hör till A37, inte A36.",
+      "link_struck_copy_id": "5e2a…"
+    },
+    "copy": {
+      "id": "5e2a…",
+      "journal_entry_id": "7a3d…",
+      "reused": false
+    }
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
 ### `PUT /api/v1/companies/{companyId}/documents/{id}/type`
 
 **Set what an archived document is (its type in Dokument).**
 `scope:documents:write · risk:low · idempotent · dry-run · reversible`
 
-A person's type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (minutes.board and minutes.agm to Bolagshandlingar). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.
+A person's type, as "Ändra typ" in Dokument: it becomes the current classification, the model never overrides it, and the document moves to the folder of the type (minutes.board, minutes.agm, share_register, share_subscription_list, annual_report to Bolagshandlingar, payslip to Lön). What an earlier agreement type derived (the agreement, its deadlines and facts) is withdrawn unless the new type is the same kind of agreement. A receipt, supplier invoice or credit note type can put a document nobody booked in Underlag. Dry-runnable.
 
 **Use when:** A document sits under Utan typ or under the wrong type, e.g. board or general meeting minutes uploaded through the API.
 **Do not use for:** Booking a document (that is the inbox and the verifikat), or linking it to a verifikat (POST /documents/{id}/link, accounted_link_document_to_voucher).
@@ -499,7 +585,7 @@ A person's type, as "Ändra typ" in Dokument: it becomes the current classificat
 Request body:
 ```ts
 {
-  doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_subscription_list" | "annual_report" | "other"
+  doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "payslip" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other"
 }
 ```
 
@@ -516,7 +602,7 @@ Response `200`:
 {
   data: {
     document_id: string,
-    doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_subscription_list" | "annual_report" | "other",
+    doc_type: "supplier_invoice" | "receipt" | "credit_note" | "customer_invoice" | "bank_statement" | "tax_account_statement" | "payslip" | "agreement.lease" | "agreement.loan" | "agreement.rental" | "agreement.insurance" | "agreement.employment" | "agreement.shareholder" | "agreement.investment" | "agreement.customer" | "agreement.subscription" | "agreement.other" | "registration.bolagsverket" | "filing.bolagsverket" | "decision.skatteverket" | "minutes.board" | "minutes.agm" | "share_register" | "share_subscription_list" | "annual_report" | "other",
     previous_doc_type: string | null
   },
   meta: {
@@ -781,7 +867,7 @@ Example response `200`:
 **Read one inbox item with its full reading and e-mail text.**
 `scope:documents:read · risk:low · idempotent`
 
-Returns the item's summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document's file name. When the item has no reading of its own, the document's reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link.
+Returns the item's summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document's file name. When the item has no reading of its own, the document's reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link. bank_match_no_match_reason says why the last check found none.
 
 **Use when:** You are about to correct the reading, convert the item to a supplier invoice or match it, and need every field.
 **Do not use for:** Scanning the queue (GET /inbox-items) or downloading the file (GET /documents/{id}/download).
@@ -793,6 +879,7 @@ Returns the item's summary plus the complete extracted_data (supplier, invoice, 
 - An id from another company answers 404 INBOX_ITEM_NOT_FOUND.
 - reading.fields holds only fields something read; evidence is never the model's own confidence, and a value a person cleared is null with source person.
 - bank_match is only a proposal, re-checked on every read (the bank transaction still unbooked and claimed by nothing else). To accept it for a receipt, pair it (POST /inbox-items/{id}/match-transaction) and book the transaction; for a supplier invoice, convert it (POST /inbox-items/{id}/convert), then POST /transactions/{bank_match.transaction_id}/match-supplier-invoice.
+- An evidence_level of mojlig rests on the amount alone: nothing on the bank transaction names the seller. Show it to the person and pair it only once they have confirmed it is the payment.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -834,7 +921,8 @@ Response `200`:
     updated_at: string,
     intake_source: "intake_email" | "mailbox" | "whatsapp" | "upload" | "peppol" | "partner_api" | "mcp" | "migration" | "system" | "bank_feed" | "bank_file" | "sie" | "billo" | "kivra" | "paypal" | "portal" | null,
     reading?: { document_id: string | null, inbox_item_id: string | null, fields: { seller_name?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_legal_registration_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_vat_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, seller_country_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, document_type?: { value: "receipt" | "supplier_invoice" | "credit_note" | "government_letter" | "other" | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_type_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_number?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_issue_date?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_due_date?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_currency_code?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, amount_due_for_payment?: { value: number | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, vat_breakdown?: { value: { vat_category_rate: number, vat_category_taxable_amount: number, vat_category_tax_amount: number, vat_category_code?: string }[] | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, remittance_information?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_bankgiro?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_plusgiro?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_account_iban?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, payment_service_provider_identifier?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, preceding_invoice_reference?: { value: string | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] }, invoice_lines?: { value: { invoice_line_identifier: string | null, item_name: string, invoiced_quantity: number, item_net_price: number | null, invoice_line_net_amount: number, invoiced_item_vat_category_code: string | null, invoiced_item_vat_rate: number | null }[] | null, source: "xml" | "text" | "vision" | "door" | "person", evidence: "exakt" | "stark" | "trolig" | "ditt_val", page?: number, quote?: string, corroborated_by?: ("second_reading" | "supplier_register" | "vat_identifier" | "vat_breakdown" | "declared_kind")[] } }, door: { intake_source: "intake_email" | "mailbox" | "whatsapp" | "upload" | "peppol" | "partner_api" | "mcp" | "migration" | "system" | "bank_feed" | "bank_file" | "sie" | "billo" | "kivra" | "paypal" | "portal" | null, sender: string | null, received_at: string | null }, notes: ("origin_unknown" | "agent_reading" | "structured_source_missing")[] },
-    bank_match: { transaction_id: string, date: string, amount: number, currency: string, counterparty: string | null, basis: "rule_ocr_reference" | "rule_amount_date" | "rule_counterparty", evidence_level: "exakt" | "stark" | "trolig" } | null
+    bank_match: { transaction_id: string, date: string, amount: number, currency: string, counterparty: string | null, basis: "rule_ocr_reference" | "rule_amount_date" | "rule_counterparty", evidence_level: "exakt" | "stark" | "trolig" | "mojlig" } | null,
+    bank_match_no_match_reason: "not_searchable" | "no_bank_row" | "several_bank_rows" | "other_underlag" | "no_agreement" | null
   },
   meta: {
     request_id: string,
@@ -904,7 +992,8 @@ Example response `200`:
       "counterparty": "CLAS OHLSON",
       "basis": "rule_amount_date",
       "evidence_level": "trolig"
-    }
+    },
+    "bank_match_no_match_reason": null
   },
   "meta": {
     "request_id": "req_…",
@@ -1110,7 +1199,7 @@ Request body:
   notes?: string,
   default_dimensions?: Record<string, string>,
   vat_breakdown?: { vat_rate: 0 | 0.06 | 0.12 | 0.25, vat_amount: number }[],
-  items: { description: string, amount?: number, quantity?: number, unit?: string, unit_price?: number, account_number: string, vat_rate?: 0 | 0.06 | 0.12 | 0.25, vat_amount?: number, vat_code?: string, reverse_charge_rate?: number, apply_slp?: boolean, accrual_period_start?: string | null, accrual_period_end?: string | null, accrual_balance_account?: string | null, dimensions?: Record<string, string> }[]
+  items: { description: string, amount?: number, quantity?: number, unit?: string, unit_price?: number, account_number: string, vat_rate?: 0 | 0.06 | 0.12 | 0.25, vat_amount?: number, vat_code?: string, reverse_charge_rate?: number, reverse_charge_deduction_share?: number, apply_slp?: boolean, accrual_period_start?: string | null, accrual_period_end?: string | null, accrual_balance_account?: string | null, dimensions?: Record<string, string> }[]
 }
 ```
 

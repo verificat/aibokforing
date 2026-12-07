@@ -18,6 +18,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { InvoiceExtractionResult } from '@/types'
 import { getAiService, readAiConfig, extractJsonObject } from '@/lib/ai'
 import { orgNumberKey } from '@/lib/invariants/org-number'
+import { personFieldPaths } from '@/lib/documents/person-corrections'
 import { isMalformedEuVatNumber } from '@/lib/invariants/vat-number'
 import type { AiDocumentInput, AiImageMediaType, ExtractionSkipReason } from '@/lib/ai'
 import { createLogger } from '@/lib/logger'
@@ -395,21 +396,106 @@ export async function fetchOwnCompanyIdentity(
   }
 }
 
+/** The keys of an object schema that must be present but may be null. */
+function nullableKeysOf(schema: { shape: Record<string, z.core.$ZodType> }): string[] {
+  return Object.entries(schema.shape)
+    .filter(([, field]) => !z.safeParse(field, undefined).success && z.safeParse(field, null).success)
+    .map(([key]) => key)
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * An object schema whose keys that may be null may also be left out: a
+ * missing one reads as null. For an agent's own reading
+ * (gnubok_set_inbox_extracted_data), which sends what the document shows: a
+ * receipt without a bankgiro, or a line without a chosen account, says so by
+ * leaving the key out, and refusing that cost the agent a call for a value
+ * the document does not have. A key that may not be null (a line's
+ * lineTotal, the invoice currency) stays required, and an optional key stays
+ * left out, so the stored reading has the same shape as one that sent the
+ * nulls.
+ *
+ * Only when every key the object carries is the schema's own: a misspelled
+ * key (organizationNumber, vat_rate) is stripped by the schema, so filling
+ * the real one with null would lose the value without a word. Such an
+ * object is refused as before, naming the keys it lacks.
+ */
+function missingAsNull<Shape extends z.ZodRawShape>(schema: z.ZodObject<Shape>) {
+  const known = new Set(Object.keys(schema.shape))
+  const nullableKeys = nullableKeysOf(schema)
+  return z.preprocess((value) => {
+    if (!isPlainObject(value) || Object.keys(value).some((key) => !known.has(key))) return value
+    const filled: Record<string, unknown> = { ...value }
+    for (const key of nullableKeys) {
+      if (filled[key] === undefined) filled[key] = null
+    }
+    return filled
+  }, schema)
+}
+
+/** The parts of a reading the agent's door may leave keys out of, beside the lines. */
+const AGENT_READING_PARTS = {
+  supplier: ExtractionSchema.shape.supplier,
+  invoice: ExtractionSchema.shape.invoice,
+  totals: ExtractionSchema.shape.totals,
+} as const
+
 // Agent-supplied extraction: accountSuggestion is preserved instead of forced
 // to null. Agents (unlike AI extractors) can reliably assign a BAS expense
 // account; the regex enforces the class-4-7 range required for cost accounts.
-export const AgentExtractionSchema = ExtractionSchema.omit({ lineItems: true }).extend({
-  lineItems: z.array(
-    z.object({
-      description: z.string(),
-      quantity: z.number(),
-      unitPrice: z.number().nullable(),
-      lineTotal: z.number(),
-      vatRate: z.number().min(0).max(100).nullable(),
-      accountSuggestion: z.string().regex(/^[4-7]\d{3}$/).nullable(),
-    })
-  ),
+const AGENT_LINE_ITEM = z.object({
+  description: z.string(),
+  quantity: z.number(),
+  unitPrice: z.number().nullable(),
+  lineTotal: z.number(),
+  vatRate: z.number().min(0).max(100).nullable(),
+  accountSuggestion: z.string().regex(/^[4-7]\d{3}$/).nullable(),
 })
+
+// A key that may be null may be left out (missingAsNull).
+export const AgentExtractionSchema = ExtractionSchema.omit({ lineItems: true }).extend({
+  supplier: missingAsNull(AGENT_READING_PARTS.supplier),
+  invoice: missingAsNull(AGENT_READING_PARTS.invoice),
+  totals: missingAsNull(AGENT_READING_PARTS.totals),
+  lineItems: z.array(missingAsNull(AGENT_LINE_ITEM)),
+})
+
+/**
+ * The keys an agent's reading leaves out while the item's stored reading has
+ * a value for them, as paths (`supplier.bankgiro`, `lineItems.0.unitPrice`).
+ * The agent's reading replaces the stored one whole, so such a key would read
+ * as null and wipe what an earlier reading found (a bankgiro, an OCR
+ * reference, a due date, an account an agent chose for a line):
+ * gnubok_set_inbox_extracted_data refuses it by name instead, and a key the
+ * stored reading has no value for may be left out. Lines are compared place
+ * by place when the agent sends as many as are stored; a different number is
+ * a new set of lines. A field a person corrected is skipped: keepPersonChoices
+ * keeps the person's value whatever the agent sends.
+ */
+export function agentReadingWipes(reading: unknown, stored: unknown): string[] {
+  if (!isPlainObject(reading) || !isPlainObject(stored)) return []
+  const personHeld = new Set<string>(personFieldPaths(stored))
+  const wipes: string[] = []
+  const compare = (path: string, sent: unknown, kept: unknown, keys: string[]) => {
+    if (!isPlainObject(sent) || !isPlainObject(kept)) return
+    for (const key of keys) {
+      const at = `${path}.${key}`
+      if (sent[key] === undefined && kept[key] !== null && kept[key] !== undefined && !personHeld.has(at)) wipes.push(at)
+    }
+  }
+  for (const [part, schema] of Object.entries(AGENT_READING_PARTS)) {
+    compare(part, reading[part], stored[part], nullableKeysOf(schema))
+  }
+  const sentLines = reading.lineItems
+  const keptLines = stored.lineItems
+  if (Array.isArray(sentLines) && Array.isArray(keptLines) && sentLines.length === keptLines.length) {
+    const lineKeys = nullableKeysOf(AGENT_LINE_ITEM)
+    sentLines.forEach((line, index) => compare(`lineItems.${index}`, line, keptLines[index], lineKeys))
+  }
+  return wipes
+}
 
 const SYSTEM_PROMPT = `You extract invoice and receipt fields from a single document for a Swedish accounting system.
 
@@ -471,8 +557,9 @@ VAT rate convention: BOTH lineItems[].vatRate AND vatBreakdown[].rate use the sa
 
 Rules:
 - Output JSON only. The first character must be '{' and the last must be '}'.
-- documentKind: "receipt" = point-of-sale proof of a COMPLETED payment (kassakvitto, kortkvitto, taxi/parking slip, webshop order confirmation marked paid). "supplier_invoice" = a request for payment (has due date, OCR/payment reference, bankgiro, "Att betala senast"). "credit_note" = a kreditfaktura, kreditnota or credit note that reduces or cancels an earlier invoice ("Kreditfaktura", "Krediterar faktura", "Er tillgodo", negative amounts): never "supplier_invoice", even though it looks like one. "government_letter" = correspondence from a myndighet (Skatteverket, Bolagsverket, Försäkringskassan...). "other" = contracts, statements, reports. null only when truly indeterminate.
+- documentKind: "receipt" = point-of-sale proof of a COMPLETED payment (kassakvitto, kortkvitto, taxi/parking slip, webshop order confirmation marked paid). "supplier_invoice" = a request for payment (has due date, OCR/payment reference, bankgiro, "Att betala senast"). "credit_note" = a kreditfaktura, kreditnota or credit note that reduces or cancels an earlier invoice ("Kreditfaktura", "Krediterar faktura", "Er tillgodo", negative amounts): never "supplier_invoice", even though it looks like one. "government_letter" = correspondence from a myndighet (Skatteverket, Bolagsverket, Försäkringskassan...). "other" = contracts, statements, reports. null only when truly indeterminate. A self-billing invoice is "supplier_invoice" and a self-billing credit note "credit_note", whichever party is the seller (see the self-billing rule).
 - supplier: ALWAYS the party that ISSUED the document and charges or receives the money (the seller, the bank, the myndighet). NEVER the customer or recipient: blocks labeled "Kund", "Kunduppgifter", "Fakturamottagare", "Mottagare", "Kundens ex", "Er referens" or a delivery/billing address describe the RECEIVING company, and none of their fields (name, org number, address) may be used for supplier. On bank documents (avtal, bankintyg, kontoutdrag) the bank is the supplier even when the customer's company details are printed more prominently than the bank's. If only the customer's identity is readable, leave every supplier field null.
+- Self-billing: only a document that is itself a self-billing invoice or credit note, marked so in its title or on its face ("Self billing invoice", "Självfaktura", "Självfakturering", "This invoice is issued by the buyer", "utfärdad av köparen"), AND that names a seller ("Seller", "Säljare", "Leverantör", "Supplier") apart from its issuer. Such a document is issued by the BUYER in the seller's name, so its header, logo, org number and VAT number at the top are the buyer's. On it, supplier is the party named as seller, the one who supplied the goods or services, even when that is the receiving company; the seller's VAT number may stand in a reference row ("Seller's VAT No"). Never the issuing buyer. This rule overrides the supplier rule above. A mention of self-billing in terms, a payout clause or a footer does not make a document self-billing: then the supplier rule above holds.
 - merchantCategory: judge from the merchant name and line items (a receipt from "Prinsen" listing food and wine is "restaurant" even without the word). Use "other" when unsure. null for non-receipts.
 - legibility: "good" = all key amounts and the merchant are readable. "partial" = some key fields are cut off, blurry, or unreadable. "unreadable" = the document is mostly illegible (too blurry/dark/small). Judge the IMAGE quality, not whether fields exist on the document.
 - payment: only for documents that show how payment was made. "card" for kort/VISA/Mastercard; cardLast4 only when a masked card number like ****1234 is printed. "invoice" means the document says it will be billed separately.

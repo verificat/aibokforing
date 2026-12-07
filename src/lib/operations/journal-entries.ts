@@ -40,11 +40,13 @@ import {
   NO_DOC_BATCH_MAX,
   batchSetNoDocumentRequired,
   clearNoDocumentRequired,
+  filterSetNoDocumentRequired,
   setNoDocumentRequired,
 } from '@/lib/bookkeeping/no-doc-required'
 import { linkOpenBankRowsToCorrectedVoucher } from '@/lib/reconciliation/voucher-bank-link'
 import type { JournalEntry } from '@/types'
 import { defineOperation } from './types'
+import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
 
 const META_EXAMPLE = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -138,7 +140,7 @@ export const journalEntriesCorrectMetadata = defineOperation({
     description:
       'Stage an inline rättelse of a posted verifikat\'s description and/or date within the same fiscal period, logged with who and when (BFL 5 kap 5 §). Open, unlocked periods only; amounts are untouched. For another year use gnubok_redate_entry.',
     keywords: ['rättelse', 'rätta verifikationstext', 'ändra datum verifikat', 'ändra beskrivning', 'verifikationstext'],
-    stage: { pendingType: 'correct_entry_metadata', title: () => 'Rättelse av verifikationstext/datum' },
+    stage: { pendingType: 'correct_entry_metadata', title: () => stagedTitle('correct_entry_metadata')`Rättelse av verifikationstext/datum` },
   },
   run: async (ctx, { journal_entry_id, description, entry_date }, { dryRun }) => {
     const outcome = await correctJournalEntryMetadata(ctx, journal_entry_id, { description, entry_date }, { dryRun })
@@ -250,7 +252,7 @@ export const journalEntriesStrikeLines = defineOperation({
     description:
       'Stage an inline rättelse: strike lines of a posted verifikat and add balanced replacement lines in the same verifikat, originals kept in the rättelse log (BFL 5 kap 5 §). Open, unlocked periods; kronor amounts, a foreign line adds its currency facts. Locked: gnubok_correct_entry.',
     keywords: ['rättelse', 'stryk rad', 'ändra verifikat', 'fel konto', 'rätta konto', 'radrättelse'],
-    stage: { pendingType: 'correct_entry_lines_inline', title: () => 'Rättelse av rader i verifikat' },
+    stage: { pendingType: 'correct_entry_lines_inline', title: () => stagedTitle('correct_entry_lines_inline')`Rättelse av rader i verifikat` },
   },
   run: async (ctx, { journal_entry_id, strike_line_ids, lines }, { dryRun }) => {
     const outcome = await strikeJournalEntryLines(
@@ -373,7 +375,7 @@ export const journalEntriesRedate = defineOperation({
     keywords: ['flytta verifikat', 'fel datum', 'fel år', 'byt period', 'ändra datum', 'omdatera'],
     stage: {
       pendingType: 'redate_entry',
-      title: (input) => `Flytta verifikat till ${String(input.new_entry_date ?? '')}`,
+      title: (input) => stagedTitle('redate_entry')`Flytta verifikat till ${String(input.new_entry_date ?? '')}`,
     },
   },
   run: async (ctx, { journal_entry_id, new_entry_date, allow_deep_chain }, { dryRun }) => {
@@ -619,7 +621,7 @@ export const journalEntriesCancelDraft = defineOperation({
     keywords: ['utkast', 'makulera utkast', 'ta bort utkast', 'radera utkast', 'draft', 'delete draft', 'discard draft'],
     stage: {
       pendingType: 'cancel_draft_entry',
-      title: () => 'Makulera utkast till verifikat',
+      title: () => stagedTitle('cancel_draft_entry')`Makulera utkast till verifikat`,
     },
   },
   run: async (ctx, { journal_entry_id }, { dryRun }) => {
@@ -641,12 +643,17 @@ export const journalEntriesCancelDraft = defineOperation({
 
 /** "A142", or "utkast" for a draft that holds no voucher number yet. */
 function voucherLabel(preview: Record<string, unknown>): string {
+  return String(voucherTitleLabel(preview))
+}
+
+/** voucherLabel in a staged title: "utkast" in the approver's language. */
+function voucherTitleLabel(preview: Record<string, unknown>) {
   return preview.voucher_number
     ? formatVoucher({
         voucher_series: preview.voucher_series as string | null | undefined,
         voucher_number: preview.voucher_number as number | null | undefined,
       })
-    : 'utkast'
+    : stagedTitle('draft_voucher')`utkast`
 }
 
 export const journalEntriesSetNote = defineOperation({
@@ -702,8 +709,8 @@ export const journalEntriesSetNote = defineOperation({
       pendingType: 'set_voucher_note',
       title: (_input, preview = {}) =>
         preview.new_notes === null
-          ? `Rensa anteckning på verifikat ${voucherLabel(preview)}`
-          : `Anteckning på verifikat ${voucherLabel(preview)}`,
+          ? stagedTitle('clear_voucher_note')`Rensa anteckning på verifikat ${voucherTitleLabel(preview)}`
+          : stagedTitle('set_voucher_note')`Anteckning på verifikat ${voucherTitleLabel(preview)}`,
       preview: (_input, preview) => ({
         journal_entry_id: preview.journal_entry_id,
         voucher: voucherLabel(preview),
@@ -854,12 +861,99 @@ export const journalEntriesBatchNoDocumentRequired = defineOperation({
       pendingType: 'mark_no_document_required',
       title: (input) => {
         const n = new Set(Array.isArray(input.journal_entry_ids) ? input.journal_entry_ids : []).size
-        return n === 1 ? 'Inget underlag krävs för 1 verifikat' : `Inget underlag krävs för ${n} verifikat`
+        return n === 1 ? stagedTitle('mark_no_document_required_one')`Inget underlag krävs för 1 verifikat` : stagedTitle('mark_no_document_required')`Inget underlag krävs för ${n} verifikat`
       },
     },
   },
   run: (ctx, { journal_entry_ids, reason }, { dryRun }) =>
     batchSetNoDocumentRequired(ctx, journal_entry_ids, reason ?? null, { dryRun }),
+})
+
+export const journalEntriesFilterNoDocumentRequired = defineOperation({
+  id: 'journal-entries.filter-no-document-required',
+  kind: 'write',
+  scope: 'bookkeeping:write',
+  risk: 'medium',
+  reversible: true,
+  docs: {
+    summary: 'Mark every verifikat missing underlag in a period, series or date range as "Inget underlag krävs", in one call.',
+    description: `${NO_DOC_BASIS} The set is the one the verifikat list shows under Visa saknade underlag, narrowed by period, series and dates and taken across every page: the list's Markera alla utan underlag for an agent, where the id batch takes at most ${NO_DOC_BATCH_MAX} ids. Imported verifikat, whose underlag is expected where the earlier books were kept, are not in the set unless include_imported. At least one of period_id, series, date_from or date_to. Idempotent. Dry-runnable: the dry run counts what would be marked.`,
+    useWhen:
+      'The user has confirmed that every verifikat missing underlag in a range has none by nature (bokslutsposter, periodiseringar, transfers between own accounts) and wants them out of the worklist without approving page after page of ids.',
+    doNotUseFor:
+      'Waiving receipts that are missing (find and attach them), or imported verifikat: their underlag is expected where the earlier books were kept, so they need no mark.',
+    pitfalls: [
+      'Dry-run first and tell the user the count (data.would_exempt) before staging it.',
+      'The write reads the set again when it runs: a verifikat booked into the range after the dry run is marked too.',
+      'Undo per verifikat with DELETE /journal-entries/{id}/no-document-required.',
+    ],
+    example: {
+      request: { period_id: '3f1a…', series: 'C', reason: 'Bokslutsposter, egen handling' },
+      response: { data: { exempted: 42 }, meta: META_EXAMPLE },
+    },
+  },
+  input: z
+    .object({
+      period_id: z.string().uuid().optional().describe('Räkenskapsår (fiscal period id) the verifikat belong to.'),
+      series: z
+        .string()
+        .regex(/^[A-Z]$/, 'One verifikationsserie letter, A-Z')
+        .optional()
+        .describe('One verifikationsserie, A-Z.'),
+      date_from: isoDateSchema.optional().describe('First entry date, YYYY-MM-DD.'),
+      date_to: isoDateSchema.optional().describe('Last entry date, YYYY-MM-DD.'),
+      include_imported: z
+        .boolean()
+        .optional()
+        .describe('Also imported verifikat, whose underlag is expected where the earlier books were kept. Default false: they need no mark.'),
+      reason: NO_DOC_REASON,
+    })
+    .refine((v) => !!(v.period_id || v.series || v.date_from || v.date_to), {
+      message: 'Send at least one of period_id, series, date_from or date_to.',
+    }),
+  output: z.object({ exempted: z.number().int() }),
+  errorCodes: ['NO_DOC_REQUIRED_FAILED', 'VALIDATION_ERROR'],
+  http: { method: 'POST', path: '/api/v1/companies/:companyId/journal-entries/no-document-required/by-filter' },
+  mcp: {
+    name: 'gnubok_mark_no_document_required_by_filter',
+    title: 'Mark Missing Underlag by Filter',
+    description:
+      'Stage "Inget underlag krävs" on every verifikat missing underlag in a period, series or date range, across all pages (dry-run counts them). Only what has no underlag by nature; imported verifikat need no mark.',
+    // The id batch keeps the waiver words (guessed waiver names find it
+    // first); this one is found by range: all of them, a series, a year.
+    keywords: ['markera alla utan underlag', 'alla saknade underlag', 'saknade underlag per serie', 'saknade underlag per räkenskapsår', 'by filter', 'bulk no document required'],
+    stage: {
+      pendingType: 'mark_no_document_required_by_filter',
+      title: (input) => {
+        const series = typeof input.series === 'string' ? stagedTitle('voucher_series')`serie ${input.series}` : null
+        const range =
+          typeof input.date_from === 'string' || typeof input.date_to === 'string'
+            ? mapTitleText(
+                stagedTitle('date_range')`${typeof input.date_from === 'string' ? input.date_from : ''} till ${typeof input.date_to === 'string' ? input.date_to : ''}`,
+                (text) => text.trim(),
+              )
+            : null
+        const title =
+          series && range
+            ? stagedTitle('mark_no_document_required_in_both')`Inget underlag krävs för saknade underlag i ${series}, ${range}`
+            : series || range
+              ? stagedTitle('mark_no_document_required_in')`Inget underlag krävs för saknade underlag i ${series ?? range}`
+              : stagedTitle('mark_no_document_required_in_fiscal_year')`Inget underlag krävs för saknade underlag i räkenskapsåret`
+        // The approver is told when the set also takes the imported
+        // verifikat, whose underlag is in the earlier system.
+        return input.include_imported === true
+          ? stagedTitle('mark_no_document_required_with_imported')`${title}, även importerade verifikat`
+          : title
+      },
+    },
+  },
+  run: (ctx, { period_id, series, date_from, date_to, include_imported, reason }, { dryRun }) =>
+    filterSetNoDocumentRequired(
+      ctx,
+      { periodId: period_id, series, dateFrom: date_from, dateTo: date_to, includeImported: include_imported === true },
+      reason ?? null,
+      { dryRun },
+    ),
 })
 
 // ---------------------------------------------------------------------------

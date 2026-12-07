@@ -100,11 +100,16 @@ type LoadedInvoice = Invoice & { customer: Customer | null; items: InvoiceItem[]
 /** Statuses an invoice can be sent to a mailbox from: a draft (issued on the way) or an issued, unpaid one. */
 const SENDABLE_STATUSES = new Set(['draft', ...OWED_INVOICE_STATUSES])
 
-/** Why the invoice itself cannot go to a mailbox, or null. Pure: the editor's readiness reads it too. */
+/**
+ * Why the invoice itself cannot go to a mailbox, or null. Pure: the editor's
+ * readiness reads it too. A självfaktura is the customer's own document,
+ * registered here as sent: it goes to no mailbox, as it gets no e-faktura
+ * (peppol-send-service.ts) and no copy (own-invoice-pdf.ts).
+ */
 export function invoiceMailboxBlock(
-  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'currency' | 'total'>,
+  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'currency' | 'total' | 'is_self_billed'>,
 ): 'DIGITAL_MAILBOX_INVOICE_NOT_SENDABLE' | 'DIGITAL_MAILBOX_CURRENCY_UNSUPPORTED' | null {
-  if ((invoice.document_type || 'invoice') !== 'invoice' || isCreditNoteDocument(invoice)) {
+  if ((invoice.document_type || 'invoice') !== 'invoice' || isCreditNoteDocument(invoice) || invoice.is_self_billed) {
     return 'DIGITAL_MAILBOX_INVOICE_NOT_SENDABLE'
   }
   if (!SENDABLE_STATUSES.has(invoice.status)) return 'DIGITAL_MAILBOX_INVOICE_NOT_SENDABLE'
@@ -305,9 +310,20 @@ export async function sendInvoiceToDigitalMailbox(
   ctx: DigitalMailboxSendContext,
   invoiceId: string,
   providerId: DigitalMailboxProviderId,
+  options: {
+    /**
+     * The caller planned to issue a draft (the invoice list's send): an
+     * invoice issued meanwhile, elsewhere, is refused as already sent instead
+     * of delivered a second time.
+     */
+    draftOnly?: boolean
+  } = {},
 ): Promise<DigitalMailboxSendOutcome> {
   const ready = await mailboxSendPreflight(ctx, invoiceId, providerId)
   if (!ready.ok) return ready
+  if (options.draftOnly && ready.invoice.status !== 'draft') {
+    return { ok: false, code: 'INVOICE_ALREADY_SENT', details: { currentStatus: ready.invoice.status } }
+  }
   const { sender, tenantRef, recipient, settings } = ready
   let invoice = ready.invoice
 
@@ -357,6 +373,8 @@ export async function sendInvoiceToDigitalMailbox(
   let pdf: Buffer
   try {
     ;({ buffer: pdf } = await renderInvoicePdfBuffer({
+      supabase: ctx.supabase,
+      companyId: ctx.companyId,
       invoice: { ...invoice, status: invoice.status === 'draft' ? 'sent' : invoice.status },
       customer,
       items,

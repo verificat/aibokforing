@@ -3,10 +3,10 @@
 import { useState, useEffect, useMemo } from 'react'
 import Link from 'next/link'
 import { useAccounts, useCashAccounts, useCompanySettings, useFiscalPeriods } from '@/lib/reference-data/hooks'
-import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { foreignPayeeChoiceForDraft } from '@/lib/invoices/editor/payment-summary'
 import { invoicePayeeAccountLabel } from '@/lib/cash-accounts/invoice-payee-rules'
-import { chooseForeignInvoicePayee } from '@/lib/invoices/choose-foreign-payee'
+import { hasRequiredInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
+import { InvoicePaymentDetailsPanel } from '@/components/invoices/InvoicePaymentDetailsPanel'
 import { useLocale, useTranslations } from 'next-intl'
 import {
   Dialog,
@@ -47,6 +47,8 @@ import { VatTreatmentNotice } from '@/components/invoices/VatTreatmentNotice'
 import { InvoicePartiesNotice } from '@/components/invoices/InvoicePartiesNotice'
 import { invoicePartiesVerdict } from '@/lib/invoices/invoice-parties'
 import { InvoiceAttachmentsSection } from '@/components/invoices/InvoiceAttachmentsSection'
+import { EmailTextRows, type EmailTextOverride } from '@/components/invoices/editor/EmailTextRows'
+import { useNoMailDomains } from '@/components/invoices/use-no-mail-domains'
 import { offersInvoiceAttachments } from '@/lib/invoices/invoice-attachment-limits'
 import { ChevronDownIcon } from '@/components/icons'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
@@ -62,6 +64,23 @@ import {
   parseInvoiceRecipientText,
   resolveInvoiceEmailRecipients,
 } from '@/lib/invoices/email-recipients'
+
+/** GET /api/invoices/[id]/preview-email: what the send mails, and what editing starts from. */
+interface SavedEmailText {
+  subject: string
+  message: string
+  editable: EmailTextOverride
+}
+
+function isSavedEmailText(value: unknown): value is SavedEmailText {
+  const text = value as Partial<SavedEmailText> | null | undefined
+  return (
+    typeof text?.subject === 'string' &&
+    typeof text.message === 'string' &&
+    typeof text.editable?.subject === 'string' &&
+    typeof text.editable?.body === 'string'
+  )
+}
 
 interface SendInvoiceDialogProps {
   open: boolean
@@ -121,10 +140,19 @@ export default function SendInvoiceDialog({
     error: settingsError,
     refetch: refetchCompanySettings,
   } = useCompanySettings()
-  // A foreign-currency draft with no account chosen for its currency (PH 181):
-  // the send guard refuses it, so the dialog offers the accounts that can
-  // carry it (a SEK account with an IBAN too) instead of a refusal toast.
+  // A draft with nothing to pay to in its currency: the send guard refuses
+  // it (INVOICE_SEND_PAYMENT_ACCOUNT_MISSING, same rule), so the dialog
+  // shows the payment-details panel in its body instead of a refusal in the
+  // footer. An administrator fixes it there (the bank connection's IBAN in
+  // one click, or the fields); a member is asked to get them added, or on a
+  // foreign-currency draft to pick an account in the editor.
   const isCompanyAdmin = role === 'owner' || role === 'admin'
+  const payeeGap =
+    invoice.status === 'draft' && !!companySettings && !hasRequiredInvoicePaymentAccount(companySettings, invoice)
+  // The server refused a press for want of a payee the cached settings did
+  // not show missing: the panel opens with its fields, and a save retries.
+  const [payeeRefused, setPayeeRefused] = useState(false)
+  const [retryAfterPayee, setRetryAfterPayee] = useState(false)
   const { cashAccounts, isLoading: cashAccountsLoading } = useCashAccounts()
   const foreignPayee = useMemo(
     () =>
@@ -137,7 +165,6 @@ export default function SendInvoiceDialog({
       }),
     [companySettings, invoice, cashAccounts, cashAccountsLoading, isCompanyAdmin],
   )
-  const [choosingPayee, setChoosingPayee] = useState(false)
   const {
     periods: fiscalPeriods,
     isLoading: periodsLoading,
@@ -189,6 +216,11 @@ export default function SendInvoiceDialog({
   const [fixedBcc, setFixedBcc] = useState<string[]>([])
   const [additionalCcText, setAdditionalCcText] = useState('')
   const [additionalBccText, setAdditionalBccText] = useState('')
+  // The email's subject and message, as on the editor's Mejl tab: read from
+  // the saved document (null while loading), editable for this send only.
+  const [emailText, setEmailText] = useState<SavedEmailText | null>(null)
+  const [emailTextFailed, setEmailTextFailed] = useState(false)
+  const [emailOverride, setEmailOverride] = useState<EmailTextOverride | null>(null)
   const accountNameByNumber = useMemo(() => {
     const names = new Map(catalog.map((account) => [account.account_number, account.account_name]))
     for (const account of accounts) names.set(account.account_number, account.account_name)
@@ -254,6 +286,8 @@ export default function SendInvoiceDialog({
       setAdditionalBccText('')
       setSwedishVatAcknowledged(false)
       setValidatedCustomer(null)
+      setPayeeRefused(false)
+      setRetryAfterPayee(false)
       return
     }
 
@@ -354,6 +388,31 @@ export default function SendInvoiceDialog({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, invoice.id, invoice.invoice_date, company?.id, canCustomizeRecipients, settingsLoading, periodsLoading, settingsError, periodsError, initAttempt])
 
+  // What the email says, from the rows the send reads. A failed read leaves
+  // the send as it is: it goes with the document's usual texts.
+  useEffect(() => {
+    if (!open || mode !== 'email') {
+      setEmailText(null)
+      setEmailTextFailed(false)
+      setEmailOverride(null)
+      return
+    }
+    let cancelled = false
+    fetch(`/api/invoices/${invoice.id}/preview-email`)
+      .then(async (response) => {
+        const body = (await response.json().catch(() => null)) as { data?: unknown } | null
+        if (cancelled) return
+        if (response.ok && isSavedEmailText(body?.data)) setEmailText(body.data)
+        else setEmailTextFailed(true)
+      })
+      .catch(() => {
+        if (!cancelled) setEmailTextFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, mode, invoice.id])
+
   const proposedLines = useMemo(() => {
     if (!isInitialized || !shouldBookOnIssue) return []
 
@@ -399,6 +458,19 @@ export default function SendInvoiceDialog({
     : exceedsInvoiceEmailRecipientLimit(resolvedRecipients)
       ? t('recipient_too_many', { count: MAX_INVOICE_EMAIL_RECIPIENTS })
       : null
+  // The domains this send goes to that DNS says take no mail: a mistyped
+  // domain is said before the send, never refused. By hand, the customer's
+  // address is the one the person will have used. Bcc only where it shows.
+  const noMailDomains = useNoMailDomains(
+    mode === 'email'
+      ? [
+          ...resolvedRecipients.to,
+          ...resolvedRecipients.cc,
+          ...(canCustomizeRecipients ? resolvedRecipients.bcc : []),
+        ]
+      : [invoice.customer?.email ?? ''],
+    open,
+  )
 
   // Seed the editable grid from the proposal, and follow the proposal while
   // the user has not edited it (a refreshed company setting can change the
@@ -460,7 +532,7 @@ export default function SendInvoiceDialog({
     if (editable && (!isBalanced || hasOrphanAmounts)) return
     if (mode === 'email' && recipientError) return
     if (mode === 'email' && attachmentsBusy) return
-    if (foreignPayee) return
+    if (payeeGap) return
     if (needsSwedishVatAcknowledgement && !swedishVatAcknowledged) return
     setIsSubmitting(true)
     setSubmitError(null)
@@ -496,6 +568,10 @@ export default function SendInvoiceDialog({
         ...(mode === 'email' && canCustomizeRecipients && additionalBcc.length > 0
           ? { additional_bcc: additionalBcc }
           : {}),
+        // This send's own subject and message; not stored on the invoice.
+        ...(mode === 'email' && emailOverride
+          ? { email_subject: emailOverride.subject, email_body: emailOverride.body }
+          : {}),
       }
       const hasPayload = Object.keys(payload).length > 0
 
@@ -510,6 +586,14 @@ export default function SendInvoiceDialog({
       })
 
       if (!response.ok) {
+        // Nothing to pay to: the panel in the body says so and fixes it, so
+        // the footer stays free of the long refusal.
+        const refusal = (await response.clone().json().catch(() => null)) as { error?: { code?: string } } | null
+        if (refusal?.error?.code === 'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING') {
+          setPayeeRefused(true)
+          setIsSubmitting(false)
+          return
+        }
         throw new Error(await getResponseErrorMessage(response, 'invoice', locale))
       }
       const data = await response.json()
@@ -588,32 +672,23 @@ export default function SendInvoiceDialog({
     setIsSubmitting(false)
   }
 
-  // An administrator makes the picked account the currency's default, as in
-  // the editor's Betalning section (crm#1273): later invoices in the currency
-  // print it too, and this draft prints it when issued. The send stays
-  // blocked until the refetched settings show the choice.
-  const choosePayee = async (option: { id: string; label: string; bankIban: string | null }) => {
-    if (!foreignPayee) return
-    const { currency } = foreignPayee
-    setChoosingPayee(true)
-    try {
-      await chooseForeignInvoicePayee({ currency, cashAccountId: option.id, bankIban: option.bankIban, locale })
-      await refetchCompanySettings()
-      await invalidateReferenceData(['ref:cash-accounts', 'company_settings'])
-      toast({
-        title: tPay('foreign_chosen_title', { currency }),
-        description: tPay('foreign_chosen_description', { account: option.label, currency }),
-      })
-    } catch (err) {
-      toast({
-        title: tPay('foreign_choose_failed'),
-        description: getUserErrorMessage(err, { locale }),
-        variant: 'destructive',
-      })
-    } finally {
-      setChoosingPayee(false)
+  // The panel saved the payment details (the settings cache is refetched):
+  // the send stays blocked until the settings show them. A press the server
+  // refused is retried, since the person already confirmed it.
+  const handlePayeeSaved = async () => {
+    await refetchCompanySettings()
+    if (payeeRefused) {
+      setPayeeRefused(false)
+      setRetryAfterPayee(true)
     }
   }
+  useEffect(() => {
+    if (!retryAfterPayee || payeeGap || isSubmitting) return
+    setRetryAfterPayee(false)
+    void handleConfirm()
+  // handleConfirm is this render's: it reads the refetched settings.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryAfterPayee, payeeGap, isSubmitting])
 
   const handleClose = () => {
     onOpenChange(false)
@@ -665,6 +740,7 @@ export default function SendInvoiceDialog({
 
   const labelClass = 'text-[12px] font-medium leading-4 text-muted-foreground'
   const recipientRowClass = 'grid min-h-9 grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-x-4 border-b-hairline py-1.5'
+  const emailTextRowClass = 'grid min-h-9 grid-cols-[7rem_minmax(0,1fr)] items-baseline gap-x-4 border-b-hairline py-2'
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -737,87 +813,102 @@ export default function SendInvoiceDialog({
                 eller använd &laquo;Markera som skickad&raquo;.
               </AttnLine>
             )}
-            {foreignPayee && !cashAccountsLoading && (
-              <AttnLine>
-                <p>
-                  {tPay(foreignPayee.options.length > 0 ? 'foreign_missing' : 'foreign_missing_no_iban', {
-                    currency: foreignPayee.currency,
-                  })}
-                </p>
-                {foreignPayee.options.length > 0 ? (
-                  isCompanyAdmin ? (
-                    <div className="mt-1 flex flex-col items-start gap-1">
-                      {foreignPayee.options.map((option) => (
-                        <button
-                          key={option.id}
-                          type="button"
-                          disabled={choosingPayee || isSubmitting}
-                          onClick={() => void choosePayee(option)}
-                          className="text-left font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60 disabled:opacity-50"
-                          data-ph-mask=""
-                        >
-                          {tPay('foreign_use_account', {
-                            account: option.label,
-                            printed: option.printed,
-                            currency: foreignPayee.currency,
-                          })}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    // A member may pick an account for this invoice alone,
-                    // which the editor saves with the draft.
-                    <Link
-                      href={`/invoices/${invoice.id}/edit`}
-                      className="mt-1 inline-block font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60"
-                    >
-                      {t('foreign_payee_choose_in_editor')}
-                    </Link>
-                  )
-                ) : isCompanyAdmin ? (
+            {(payeeGap || payeeRefused) && (
+              !isCompanyAdmin && foreignPayee && cashAccountsLoading ? null
+              : !isCompanyAdmin && foreignPayee && foreignPayee.options.length > 0 ? (
+                <AttnLine>
+                  <p>{tPay('foreign_missing', { currency: foreignPayee.currency })}</p>
+                  {/* A member may pick an account for this invoice alone,
+                      which the editor saves with the draft. */}
                   <Link
-                    href="/settings/invoicing"
+                    href={`/invoices/${invoice.id}/edit`}
                     className="mt-1 inline-block font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60"
                   >
-                    {tPay('foreign_open_settings')}
+                    {t('foreign_payee_choose_in_editor')}
                   </Link>
-                ) : (
-                  <p className="text-muted-foreground">{tPay('ask_admin')}</p>
-                )}
-              </AttnLine>
+                </AttnLine>
+              ) : (
+                <InvoicePaymentDetailsPanel
+                  currency={invoice.currency}
+                  canEditCompany={isCompanyAdmin}
+                  formOpen={payeeRefused}
+                  onSaved={handlePayeeSaved}
+                />
+              )
             )}
 
             {/* Who gets it: the customer, then the fixed copies from the
                 settings and the customer card. Convention 7: why they are
-                fixed lives behind the "?". */}
+                fixed lives behind the "?". Under them what the email says,
+                editable for this send as on the editor's Mejl tab. */}
             {mode === 'email' && (
-              <dl className="border-t-hairline text-[13px]" data-ph-mask="">
-                <div className={recipientRowClass}>
-                  <dt className="text-muted-foreground">{t('recipient_to_label')}</dt>
-                  {/* break-all, not truncate: the whole address shows before the send. */}
-                  <dd className="min-w-0 break-all">{customerEmail}</dd>
-                  <dd>
-                    <HelpPopover>
-                      <p>{t('recipient_help_fixed')}</p>
-                      {canCustomizeRecipients && <p className="mt-2">{t('recipient_help_additional')}</p>}
-                    </HelpPopover>
-                  </dd>
-                </div>
-                <div className={recipientRowClass}>
-                  <dt className="text-muted-foreground">{t('recipient_fixed_cc_label')}</dt>
-                  <dd className="col-span-2 min-w-0">
-                    {fixedRecipients.cc.length > 0 ? fixedRecipients.cc.join(', ') : t('recipient_none')}
-                  </dd>
-                </div>
-                {canCustomizeRecipients && (
+              <div className="text-[13px]" data-ph-mask="">
+                <dl className="border-t-hairline">
                   <div className={recipientRowClass}>
-                    <dt className="text-muted-foreground">{t('recipient_fixed_bcc_label')}</dt>
-                    <dd className="col-span-2 min-w-0">
-                      {fixedRecipients.bcc.length > 0 ? fixedRecipients.bcc.join(', ') : t('recipient_none')}
+                    <dt className="text-muted-foreground">{t('recipient_to_label')}</dt>
+                    {/* break-all, not truncate: the whole address shows before the send. */}
+                    <dd className="min-w-0 break-all">{customerEmail}</dd>
+                    <dd>
+                      <HelpPopover>
+                        <p>{t('recipient_help_fixed')}</p>
+                        {canCustomizeRecipients && <p className="mt-2">{t('recipient_help_additional')}</p>}
+                      </HelpPopover>
                     </dd>
                   </div>
+                  <div className={recipientRowClass}>
+                    <dt className="text-muted-foreground">{t('recipient_fixed_cc_label')}</dt>
+                    <dd className="col-span-2 min-w-0">
+                      {fixedRecipients.cc.length > 0 ? fixedRecipients.cc.join(', ') : t('recipient_none')}
+                    </dd>
+                  </div>
+                  {canCustomizeRecipients && (
+                    <div className={recipientRowClass}>
+                      <dt className="text-muted-foreground">{t('recipient_fixed_bcc_label')}</dt>
+                      <dd className="col-span-2 min-w-0">
+                        {fixedRecipients.bcc.length > 0 ? fixedRecipients.bcc.join(', ') : t('recipient_none')}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+                {emailText ? (
+                  <EmailTextRows
+                    subject={emailText.subject}
+                    message={emailText.message}
+                    editable={emailText.editable}
+                    override={emailOverride}
+                    onOverrideChange={setEmailOverride}
+                    rowClassName={emailTextRowClass}
+                    labelClassName="text-muted-foreground"
+                    disabled={isSubmitting}
+                  />
+                ) : emailTextFailed ? (
+                  <p className="pt-2 text-[12px] leading-4 text-muted-foreground">{t('email_text_failed')}</p>
+                ) : (
+                  <div className={emailTextRowClass} aria-busy="true">
+                    <Skeleton className="h-4 w-12" />
+                    <Skeleton className="h-4 w-2/3" />
+                  </div>
                 )}
-              </dl>
+              </div>
+            )}
+
+            {/* A recipient domain that takes no mail (DNS): said here, under
+                who gets it; the send still goes. data-ph-mask: the domain
+                is the customer's. */}
+            {noMailDomains.length > 0 && (
+              <AttnLine
+                action={
+                  invoice.customer?.id
+                    ? { label: t('recipient_domain_open_customer'), href: `/customers/${invoice.customer.id}` }
+                    : undefined
+                }
+              >
+                <span data-ph-mask="">
+                  {noMailDomains.length === 1
+                    ? t('recipient_domain_no_mail', { domain: noMailDomains[0] })
+                    : t('recipient_domains_no_mail', { domains: noMailDomains.join(', ') })}
+                </span>
+              </AttnLine>
             )}
 
             {showAttachments && (
@@ -957,11 +1048,19 @@ export default function SendInvoiceDialog({
                 </Button>
                 {(moreOpen || !!recipientError) && (
                   <div id="send-invoice-more-options" className="space-y-3">
+                    {/* Own names, an email type and no autofill on each: a
+                        browser that fills one address field from a saved
+                        suggestion fills every field it takes for email, and a
+                        Bcc address must never show up as a visible copy. */}
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <Label htmlFor="invoice-additional-cc">{t('recipient_additional_cc_label')}</Label>
                         <Input
                           id="invoice-additional-cc"
+                          name="invoice_additional_cc"
+                          type="email"
+                          multiple
+                          autoComplete="off"
                           value={additionalCcText}
                           onChange={(event) => setAdditionalCcText(event.target.value)}
                           placeholder={t('recipient_additional_placeholder')}
@@ -972,6 +1071,10 @@ export default function SendInvoiceDialog({
                         <Label htmlFor="invoice-additional-bcc">{t('recipient_additional_bcc_label')}</Label>
                         <Input
                           id="invoice-additional-bcc"
+                          name="invoice_additional_bcc"
+                          type="email"
+                          multiple
+                          autoComplete="off"
                           value={additionalBccText}
                           onChange={(event) => setAdditionalBccText(event.target.value)}
                           placeholder={t('recipient_additional_placeholder')}
@@ -1018,7 +1121,8 @@ export default function SendInvoiceDialog({
               !isInitialized ||
               (editable && (!isBalanced || hasOrphanAmounts)) ||
               (mode === 'email' && (isSandbox || !canEmail || !!recipientError || attachmentsBusy)) ||
-              !!foreignPayee ||
+              payeeGap ||
+              payeeRefused ||
               partiesRefused ||
               (needsSwedishVatAcknowledgement && !swedishVatAcknowledged)
             }

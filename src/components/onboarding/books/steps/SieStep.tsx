@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { useLocale, useTranslations } from 'next-intl'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatCurrency } from '@/lib/utils'
-import { SIEJobFailedError, waitForSIEJob } from '@/lib/import/sie-job-client'
+import { SIEJobFailedError, uploadSIEFile, waitForSIEJob } from '@/lib/import/sie-job-client'
 import { formatImportFailure } from '@/lib/import/import-failure'
 import { jobProgress, type JobPhase } from '../lib/job-progress'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
@@ -27,6 +27,7 @@ import {
   openProviderWindow, pointWindow, providerAccept, providerConnect, providerImportRegisters, providerSubmitToken, useProviderMessage,
 } from '../lib/provider'
 import type { BooksCtx } from '../context'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 
@@ -45,6 +46,8 @@ interface FileEntry {
   file: File
   status: 'parsing' | 'ready' | 'dup' | 'error'
   parsed?: ParsedFile
+  /** Where the upload put the file: parse and execute read it from there. */
+  storagePath?: string
   error?: string
   dupImportId?: string
 }
@@ -117,14 +120,35 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
     const list = timers.current
     return () => list.forEach((id) => window.clearTimeout(id))
   }, [])
+  // The register job is followed while this step is on screen: leaving it
+  // ends the polling (the job runs on, and the Import page shows it).
+  const onScreen = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    onScreen.current = controller
+    return () => controller.abort()
+  }, [])
 
   const provName = useMemo(() => BRANCH_PROVIDERS.find((p) => p.id === regProvider)?.name ?? null, [regProvider])
   const sieFirst = SIE_FIRST_PROVIDERS.has(state.provider ?? '')
 
   /* ── parse ───────────────────────────────────────────────────────── */
   const parseOne = useCallback(async (file: File, id: string) => {
+    // The file goes to storage first and the server reads it by path, as on
+    // the Import page: posted as the request body, a file over the hosting
+    // gateway's 4.5 MB limit was refused before it reached the parse and the
+    // step said the server could not be reached.
+    let storagePath: string
+    try {
+      storagePath = await uploadSIEFile(file)
+    } catch (err) {
+      const error = err instanceof TypeError ? t('sie_network') : getErrorMessage(err, { locale })
+      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'error', error } : f)))
+      return
+    }
     const fd = new FormData()
-    fd.append('file', file)
+    fd.append('storagePath', storagePath)
+    fd.append('filename', file.name)
     try {
       const res = await fetch('/api/import/sie/parse', { method: 'POST', body: fd })
       const data = await res.json()
@@ -136,11 +160,11 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
         return
       }
       const parsed: ParsedFile = { header: data.parsed.header, stats: data.parsed.stats, accounts: data.parsed.accounts, mappings: data.mappings, preview: data.preview }
-      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'ready', parsed } : f)))
+      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'ready', parsed, storagePath } : f)))
     } catch {
       setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'error', error: t('sie_network') } : f)))
     }
-  }, [t])
+  }, [t, locale])
 
   // The name rule is the one every SIE surface applies (sie-file-extensions.ts):
   // a file outside it gets its row and the reason at once instead of a parse
@@ -300,7 +324,8 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
         const p = f.parsed!
         const mappings = resolveOnboardingMappings(p.mappings, p.accounts).mappings
         const fd = new FormData()
-        fd.append('file', f.file)
+        fd.append('storagePath', f.storagePath!)
+        fd.append('filename', f.file.name)
         fd.append('mappings', JSON.stringify(mappings))
         fd.append('options', JSON.stringify({
           createFiscalPeriod: true,
@@ -327,6 +352,9 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
               apiRef.current?.setFeedCap(Math.min(totalVouchers, writtenSoFar + written))
             })
           : (res.ok ? data.result : data?.error?.details?.result)) as { success?: boolean; journalEntriesCreated?: number; openingBalanceEntryId?: string | null; errors?: string[] } | undefined
+        // A company switch in another tab stopped the import before it
+        // started: the tab guard checks which company is active.
+        if (!res.ok) noteActiveCompanyChanged(data?.error?.code)
         if (!res.ok && !result) throw new Error(getErrorMessage(data))
         if (!result?.success) throw new Error(result?.errors?.length ? result.errors.join(' ') : getErrorMessage(data))
         writtenSoFar += result.journalEntriesCreated ?? 0
@@ -386,7 +414,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
       const results = await providerImportRegisters(cId, ['customers', 'suppliers', 'salesInvoices', 'supplierInvoices'], (imported, total) => {
         const progress = total > 0 ? (imported / total) * 100 : 0
         setRegShown(progress < 20 ? 2 : progress < 40 ? 3 : progress < 90 ? 4 : 5)
-      })
+      }, onScreen.current?.signal)
       const counts = {
         customers: results.customers?.imported ?? 0,
         suppliers: results.suppliers?.imported ?? 0,
@@ -559,6 +587,9 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
                 <Button variant="ghost" className="text-muted-foreground" onClick={() => { setFiles([]); setOptsOpen(false) }}>{t('sie_other_file')}</Button>
                 <Button variant="ghost" className="text-muted-foreground" onClick={() => inputRef.current?.click()}>{t('sie_add_file')}</Button>
               </>
+            ) : flags.hasBanking && !ctx.findings?.bank.connected ? (
+              // The file is not at hand: the bank need not wait for it, and the act comes back here after.
+              <Button variant="ghost" className="text-muted-foreground" onClick={() => dispatch({ type: 'BANK_FIRST', flags })}>{t('bank_first')}</Button>
             ) : null}
             {ready.length > 0 && !parsing ? (
               <Button size="lg" disabled={!orgConfirmed} onClick={() => void runImport()}>{t('sie_import', { count: nYears })}</Button>
