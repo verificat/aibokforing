@@ -1,14 +1,18 @@
 import { getTemplateById, type BookingTemplate, type TemplateGroup } from './booking-templates'
 import { PINNED_JURISDICTION, resolveAccountRole } from './account-roles'
 import { isCashLedger } from './bank-leg'
+import { clearingLedger } from './invoice-clearing'
 import { isLibraryTemplateId } from './template-library'
 import { resolveTemplateAccountsForEntity } from './proposal-lines'
 import type { SkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-account'
 import { accountHue, templateGroupHue, type TemplateHue } from './template-group-colors'
 import { getDefaultAccountForCategory, getDefaultVatTreatmentForCategory } from './category-mapping'
 import { groupForAccount } from './template-groups'
+import { formatCurrency } from '@/lib/utils'
 import {
   DEFAULT_REVERSE_CHARGE_KIND,
+  getVatRate,
+  inputVatAtShare,
   isBasisOffsetAccount,
   REVERSE_CHARGE_TREATMENT_KINDS,
   reverseChargeKindForBasisAccount,
@@ -16,6 +20,8 @@ import {
   reverseChargeKindRuta,
   type ReverseChargeKind,
 } from './vat-entries'
+import { grossVat } from './gross-split'
+import { isNotVatRegistered, type VatRegistration } from './vat-registration'
 import type {
   CategorizationTemplate,
   EntityType,
@@ -42,18 +48,70 @@ import type {
  * bank, with seen_count the earlier bookings that agree. It is no rule, and
  * never books without a review.
  *
+ * 'memory' is the account a fact the company saved for its agents names for
+ * the row's counterparty (lib/transactions/memory-account.ts), with
+ * memory_fact_ids the facts. It books through the one catalog template on
+ * that account, else as the account with the underlag's moms (vat_unknown),
+ * and never books without a review.
+ *
+ * 'transfer' is a move between two of the company's own accounts, read from
+ * its two open bank rows (lib/transactions/own-transfer.ts): the other
+ * account against the bank, with transfer_pair the other row. It never books
+ * without a review.
+ *
  * Client-safe: pure data and pure functions over the static catalog.
  */
-export type ProposalSource = 'rule' | 'recent' | 'catalog' | 'counterparty' | 'assistant' | 'manual' | 'clearing' | 'precedent'
+export type ProposalSource = 'rule' | 'recent' | 'catalog' | 'counterparty' | 'assistant' | 'manual' | 'clearing' | 'precedent' | 'memory' | 'transfer'
+
+/** What a 'transfer' proposal rests on: the bank row on the other account. */
+export interface OwnTransferPair {
+  transaction_id: string
+  date: string
+  /** The other account's 19xx ledger, the proposal's transfer_account. */
+  account: string
+  /** What the company's bank account is called, when it has a name. */
+  account_name: string | null
+  /** Whether this row's money went to that account, or came from it. */
+  way: 'to' | 'from'
+}
 
 /**
  * What a clearing proposal (source 'clearing') rests on: another block's own
  * record that this money was already booked onto a clearing account, so the
  * bank row clears that account instead of being booked as revenue again
- * (lib/transactions/clearing-proposals.ts). Today the till: card and Swish
- * on the day voucher (lib/pos-sales/payout-match.ts).
+ * (lib/transactions/clearing-proposals.ts). The till: card and Swish on the
+ * day voucher (lib/pos-sales/payout-match.ts); a webshop's payment provider:
+ * one payout of the orders it collected (WebshopPayoutEvidence).
  */
-export interface ClearingEvidence {
+export type ClearingEvidence = PosClearingEvidence | WebshopPayoutEvidence
+
+/**
+ * A payment provider's payout (Kustom, Shopify Payments): the orders booked
+ * the sales on the clearing account, and the payout settles them net of the
+ * provider's fees (lib/webshop-orders/payout-proposals.ts).
+ */
+export interface WebshopPayoutEvidence {
+  channel: 'webshop'
+  kind: 'payout'
+  fit: 'payout'
+  /** The provider as people know it: Kustom, Shopify Payments. */
+  provider: string
+  /** The payout reference the provider prints, when it gives one. */
+  reference: string | null
+  /** The clearing account the verifikat credits. */
+  account: string
+  /** The payout day. */
+  business_dates: string[]
+  /** The net payout: the bank row's amount. */
+  expected_amount: number
+  /** The provider's fees and the VAT on them, as the verifikat books them. */
+  fees: number
+  fee_vat: number
+  /** The clearing account's credit: net + fees + fee VAT. */
+  clearing_amount: number
+}
+
+export interface PosClearingEvidence {
   /** The block whose record it is. */
   channel: 'pos'
   /** How the money was paid. */
@@ -89,6 +147,12 @@ export type ProposalBooking =
       vat_treatment: VatTreatment
       category: TransactionCategory
       reverse_charge_kind?: ReverseChargeKind
+      /**
+       * A clearing proposal whose record states the whole verifikat (a
+       * payout: the bank net, the provider's fees, `account` gross): the
+       * booking sends it back and the proposer books those lines.
+       */
+      clearing_ref?: { proposer: string; ref: string }
     }
 
 export interface BookingProposal {
@@ -102,6 +166,12 @@ export interface BookingProposal {
   /** The two legs as the source states them: the chip's hue and the simple preview read these. */
   debit_account: string
   credit_account: string
+  /**
+   * A transfer between two of the company's own cash ledgers (19xx): the one
+   * the row's money moved to or from, never the row's own. Both legs are a
+   * bank's, so they do not say which is which (businessAccount reads this).
+   */
+  transfer_account?: string
   confidence: number
   description_sv: string
   risk_level: string
@@ -163,20 +233,41 @@ export interface BookingProposal {
    * replays by default (ruta 21, an EU service), which neither its cost
    * account nor the company's posted bookings of the counterparty confirm
    * (lib/transactions/reverse-charge-box-evidence.ts). Ruta 22 is a seller
-   * outside the EU, and the pair never learned where the seller is, so it is
+   * outside the EU, and the pair does not know where the seller is, so it is
    * never booked without a review.
    */
   reverse_charge_box_unconfirmed?: boolean
+  /**
+   * The box a learned counterpart of one pair was last booked in, when it is
+   * another than the default one (rememberedReverseChargeKind in
+   * learned-reverse-charge-box.ts): the proposal books that box. It repeats
+   * the person's own choice, and the box still follows the company that
+   * invoices, so it is never booked without a review, however many times it
+   * was booked.
+   */
+  remembered_reverse_charge_kind?: ReverseChargeKind
   /**
    * A learned counterpart whose bookings carried moms that is no one Swedish
    * rate of the net, such as a mixed invoice's (hasUnknownVat in
    * counterparty-templates.ts). It books no moms of its own, so the
    * underlag's moms is stated in a review: it is never booked without one,
-   * and never offered as momsfri.
+   * and never offered as momsfri. Also set on a 'memory' proposal no single
+   * catalog template books: the saved fact names the account, not the moms.
    */
   vat_unknown?: boolean
+  /**
+   * A learned counterpart whose pair is its invoices' own verifikat
+   * (invoicePairLedger in invoice-clearing.ts): the row is proposed on the
+   * receivable or payable those invoices are booked on, not on their cost or
+   * revenue, and never books without a review.
+   */
+  clears_invoices?: boolean
   /** Source 'clearing': the record behind it. Never booked without a review. */
   clearing?: ClearingEvidence
+  /** Source 'memory': the saved facts (agent_memory ids) that name the account. */
+  memory_fact_ids?: string[]
+  /** Source 'transfer': the other bank row of the same transfer. */
+  transfer_pair?: OwnTransferPair
   /**
    * Set on the assistant's proposal for a row that one of the company's
    * auto-learned mapping rows would have proposed for, where those rows are
@@ -187,9 +278,32 @@ export interface BookingProposal {
   replaces_learned_rule?: boolean
 }
 
-/** The leg that is not the bank: what the chip, the assistant and Claude call "the account". */
-export function businessAccount(p: Pick<BookingProposal, 'debit_account' | 'credit_account'>): string {
+/**
+ * The leg that is not the bank: what the chip, the assistant and Claude call
+ * "the account". In a transfer between two own accounts both legs are a
+ * bank's, and the account is the other one (transfer_account).
+ */
+export function businessAccount(p: Pick<BookingProposal, 'debit_account' | 'credit_account' | 'transfer_account'>): string {
+  if (p.transfer_account) return p.transfer_account
   return p.debit_account.startsWith('19') ? p.credit_account : p.debit_account
+}
+
+/**
+ * A proposal, or a learned counterpart, with a revenue account (class 3)
+ * among the lines it books besides the bank.
+ */
+export function booksRevenue(
+  p: Pick<BookingProposal, 'debit_account' | 'credit_account' | 'transfer_account' | 'line_pattern'>,
+): boolean {
+  const accounts = p.line_pattern?.some((l) => l.type === 'business')
+    ? p.line_pattern.filter((l) => l.type === 'business').map((l) => l.account)
+    : [businessAccount(p)]
+  return accounts.some((a) => groupForAccount(a) === 'revenue')
+}
+
+/** transfer_account of a booking on `account` against the bank: set when the account is itself one of the cash ledgers. */
+function transferTo(account: string): Pick<BookingProposal, 'transfer_account'> {
+  return isCashLedger(account) ? { transfer_account: account } : {}
 }
 
 /**
@@ -197,7 +311,7 @@ export function businessAccount(p: Pick<BookingProposal, 'debit_account' | 'cred
  * first business line of a learned pattern, otherwise the leg that is not the
  * bank.
  */
-export function slateAccount(p: Pick<BookingProposal, 'debit_account' | 'credit_account' | 'line_pattern'>): string {
+export function slateAccount(p: Pick<BookingProposal, 'debit_account' | 'credit_account' | 'transfer_account' | 'line_pattern'>): string {
   return p.line_pattern?.find((l) => l.type === 'business')?.account ?? businessAccount(p)
 }
 
@@ -266,6 +380,7 @@ export function accountProposal(input: {
     group: 'account',
     debit_account: input.amount < 0 ? input.account : '1930',
     credit_account: input.amount < 0 ? '1930' : input.account,
+    ...transferTo(input.account),
     confidence: input.confidence ?? 1,
     description_sv: input.description ?? '',
     risk_level: 'LOW',
@@ -339,12 +454,11 @@ export function reverseChargeKindOf(p: BookingProposal): ReverseChargeKind | und
  * its booking posts them: a learned pattern's basis accounts (4515, 4535,
  * 4531 and so on). Otherwise the cost account itself when it is a basis
  * account, else the box the booking names (an account booking's
- * reverse_charge_kind, a catalog template's supplier type), else EU
- * services, the engine's default: a counterpart learned as one pair stores
- * no supplier country, so its box was never learned. Empty when the proposal
- * books no reverse charge. A cost account whose own momskod is a
- * reverse-charge purchase settles its box at booking
- * (reconcileRcBasisWithChart) and is not seen here.
+ * reverse_charge_kind, a catalog template's supplier type, the one a learned
+ * pair remembers), else EU services, the engine's default, which a pair that
+ * learned no box books. Empty when the proposal books no reverse charge. A
+ * cost account whose own momskod is a reverse-charge purchase settles its box
+ * at booking (reconcileRcBasisWithChart) and is not seen here.
  */
 export function reverseChargeBoxesOf(p: BookingProposal): ReverseChargeKind[] {
   if (p.booking.kind === 'counterparty' && p.line_pattern && p.line_pattern.length > 0) {
@@ -361,7 +475,18 @@ export function reverseChargeBoxesOf(p: BookingProposal): ReverseChargeKind[] {
   if (own) return [own.kind]
   if (p.booking.kind === 'account') return [p.booking.reverse_charge_kind ?? DEFAULT_REVERSE_CHARGE_KIND]
   if (template?.reverse_charge_supplier_type) return [reverseChargeKindForSupplierType(template.reverse_charge_supplier_type)]
-  return [DEFAULT_REVERSE_CHARGE_KIND]
+  return [p.remembered_reverse_charge_kind ?? DEFAULT_REVERSE_CHARGE_KIND]
+}
+
+/**
+ * Whether a purchase booked in `booked` fits a read that names `read`. The
+ * read answers where the seller is, not what was bought: its answer for
+ * another EU country covers goods and services alike and is stored as
+ * services (omvand_eu in lib/agent/categorize/select-account.ts), so it says
+ * nothing against ruta 20.
+ */
+export function readFitsBox(read: ReverseChargeKind, booked: ReverseChargeKind): boolean {
+  return read === booked || (read === 'eu_services' && booked === 'eu_goods')
 }
 
 /**
@@ -434,6 +559,8 @@ export function inReverseChargeBox(
     vat_treatment: 'reverse_charge',
     default_dimensions: dims && Object.keys(dims).length > 0 ? dims : null,
     read_reverse_charge_kind: undefined,
+    // Said only of the box it names.
+    remembered_reverse_charge_kind: p.remembered_reverse_charge_kind === kind ? kind : undefined,
   }
 }
 
@@ -520,6 +647,7 @@ function personsBooking(
     group: 'account',
     debit_account: amount < 0 ? account : '1930',
     credit_account: amount < 0 ? '1930' : account,
+    ...transferTo(account),
     confidence: 1,
     description_sv: '',
     risk_level: 'LOW',
@@ -566,6 +694,7 @@ export function categorizeBodyFor(
   dimensions?: Record<string, string>
   inbox_item_id?: string
   proposal_id?: string
+  clearing_ref?: { proposer: string; ref: string }
 } {
   const dims = extras.dimensions && Object.keys(extras.dimensions).length > 0 ? { dimensions: extras.dimensions } : {}
   const vatAmount = extras.vatAmount != null ? { vat_amount: extras.vatAmount } : {}
@@ -579,6 +708,10 @@ export function categorizeBodyFor(
     case 'counterparty':
       return { is_business: true, counterparty_template_id: p.booking.counterparty_template_id, ...dims, ...inbox, ...from }
     case 'account':
+      // A clearing record books its own lines: no override, no VAT treatment.
+      if (p.booking.clearing_ref) {
+        return { is_business: true, category: p.booking.category, clearing_ref: p.booking.clearing_ref, ...dims, ...inbox, ...from }
+      }
       return {
         is_business: true,
         category: p.booking.category,
@@ -606,6 +739,12 @@ export function whyKeyFor(p: BookingProposal): { key: string; values?: Record<st
     case 'rule':
       return { key: 'rec_why_rule' }
     case 'counterparty':
+      if (p.clears_invoices) {
+        return {
+          key: p.direction_mismatch ? 'rec_why_counterparty_invoiced_refund' : 'rec_why_counterparty_invoiced',
+          values: { account: businessAccount(p) },
+        }
+      }
       return { key: p.direction_mismatch ? 'rec_why_counterparty_refund' : 'rec_why_counterparty', values: { count: p.seen_count ?? 1 } }
     case 'catalog':
       return { key: 'rec_why_catalog' }
@@ -613,6 +752,15 @@ export function whyKeyFor(p: BookingProposal): { key: string; values?: Record<st
       return { key: 'rec_why_recent' }
     case 'precedent':
       return { key: 'rec_why_precedent', values: { count: p.seen_count ?? 1 } }
+    case 'memory':
+      return { key: 'rec_why_memory' }
+    case 'transfer':
+      return p.transfer_pair
+        ? {
+            key: p.transfer_pair.way === 'to' ? 'rec_why_transfer_to' : 'rec_why_transfer_from',
+            values: { account: transferPairAccount(p.transfer_pair), date: p.transfer_pair.date },
+          }
+        : { key: 'rec_why_manual' }
     case 'assistant':
       return { key: p.has_underlag ? 'rec_why_assistant_doc' : 'rec_why_assistant_row' }
     default:
@@ -663,6 +811,8 @@ export function agentBookingFor(
 ): { category: TransactionCategory; account_override: string; vat_treatment: VatTreatment } | null {
   if (p.vat_unknown) return null
   if (p.booking.kind === 'account') {
+    // A payout's verifikat is more than one account: booked from the app.
+    if (p.booking.clearing_ref) return null
     return { category: p.booking.category, account_override: p.booking.account, vat_treatment: p.booking.vat_treatment }
   }
   if (p.booking.kind === 'template') {
@@ -684,8 +834,12 @@ type CategorizeToolVatTreatment = VatTreatment | keyof typeof REVERSE_CHARGE_TRE
 function toolVatTreatment(p: BookingProposal, vat: VatTreatment): CategorizeToolVatTreatment {
   // The box the proposal names: an account booking's, or a catalog
   // template's supplier type (it_saas_non_eu is ruta 22), which otherwise
-  // reached the agent as plain reverse_charge and booked ruta 21.
-  const kind = vat === 'reverse_charge' ? reverseChargeKindOf(p) : undefined
+  // reached the agent as plain reverse_charge and booked ruta 21. A
+  // remembered box the read disputes is not named: plain reverse_charge has
+  // the categorize door read the box off the underlag or ask for it, as for a
+  // learned pair without a box.
+  const disputed = !!p.remembered_reverse_charge_kind && !!p.read_reverse_charge_kind
+  const kind = vat === 'reverse_charge' && !disputed ? reverseChargeKindOf(p) : undefined
   const spelled = (Object.keys(REVERSE_CHARGE_TREATMENT_KINDS) as Array<keyof typeof REVERSE_CHARGE_TREATMENT_KINDS>).find(
     (k) => REVERSE_CHARGE_TREATMENT_KINDS[k] === kind,
   )
@@ -699,21 +853,52 @@ function toolVatTreatment(p: BookingProposal, vat: VatTreatment): CategorizeTool
  * A reverse charge that names its basis box is spelled the way
  * categorize_transaction takes it, so the agent's booking lands in the box
  * the proposal shows.
+ *
+ * `row` is the bank row the arguments book. A catalog template that deducts
+ * part of a purchase's moms (input_vat_share: half on leasing or hiring a
+ * personbil) books that part; the tool's account_override and vat_treatment
+ * would book all of it, so the part rides along as vat_amount, in the row's
+ * currency as the tool takes it. A company that is not VAT-registered books
+ * no moms and gets none; one whose registration could not be read
+ * (vatRegistered undefined; null is a company that never said) gets no
+ * arguments for such a template.
  */
 export function categorizeArgsFor(
   p: BookingProposal,
   entityType?: EntityType,
   skattekontoAccount?: SkattekontoLedgerAccount,
-): { category: TransactionCategory; account_override: string; vat_treatment: CategorizeToolVatTreatment; proposal_id: string } | null {
+  row?: { amount: number; vatRegistered: VatRegistration },
+): { category: TransactionCategory; account_override: string; vat_treatment: CategorizeToolVatTreatment; vat_amount?: number; proposal_id: string } | null {
   const booking = agentBookingFor(p, entityType, skattekontoAccount)
-  return booking
-    ? { ...booking, vat_treatment: toolVatTreatment(p, booking.vat_treatment), proposal_id: p.template_id }
-    : null
+  if (!booking) return null
+  const share = templateBehind(p)?.input_vat_share
+  const rate = getVatRate(booking.vat_treatment)
+  const sharedPurchase = !!row && share !== undefined && share < 1 && row.amount < 0 && rate > 0
+  // Registration not read (undefined): whether any moms books is unknown, so
+  // no arguments rather than a share the booking may refuse or a whole rate.
+  if (row && sharedPurchase && row.vatRegistered === undefined) return null
+  const shares = !!row && sharedPurchase && !isNotVatRegistered(row.vatRegistered)
+  const sharedVat = shares ? inputVatAtShare(grossVat(Math.abs(row.amount), rate), share) : 0
+  return {
+    ...booking,
+    // A share that rounds to no öre deducts nothing: booked without moms,
+    // never at the whole rate the tool would fall back to.
+    vat_treatment: shares && sharedVat <= 0 ? 'exempt' : toolVatTreatment(p, booking.vat_treatment),
+    ...(sharedVat > 0 ? { vat_amount: sharedVat } : {}),
+    proposal_id: p.template_id,
+  }
 }
 
 function clearingWhyKey(p: BookingProposal): { key: string; values?: Record<string, string | number> } {
   const e = p.clearing
   if (!e) return { key: 'rec_why_manual' }
+  if (e.channel === 'webshop') {
+    const values = { provider: e.provider, date: e.business_dates[0] ?? '', fees: formatCurrency(e.fees), account: e.account }
+    // A fee without VAT (Shopify Payments' payment processing) names none.
+    return e.fee_vat > 0
+      ? { key: 'rec_why_clearing_payout', values: { ...values, vat: formatCurrency(e.fee_vat) } }
+      : { key: 'rec_why_clearing_payout_no_vat', values }
+  }
   const dates = e.business_dates
   const last = dates[dates.length - 1] ?? ''
   if (e.fit === 'receipt') {
@@ -731,6 +916,15 @@ function clearingWhyKey(p: BookingProposal): { key: string; values?: Record<stri
  * MCP tool's why and the assistant's candidate reason.
  */
 export function clearingReasonSv(e: ClearingEvidence): string {
+  if (e.channel === 'webshop') {
+    const reference = e.reference ? ` ${e.reference}` : ''
+    const vat = e.fee_vat > 0 ? ` och ${formatCurrency(e.fee_vat)} moms på avgifterna, som dras av mot ${e.provider}s faktura för dem` : ''
+    return (
+      `Utbetalning från ${e.provider}${reference} ${e.business_dates[0] ?? ''}, som stämmer på öret. ` +
+      `Försäljningen bokförs från ordrarna mot ${e.account}, så utbetalningen bokförs mot ${e.account} med ${formatCurrency(e.clearing_amount)}: ` +
+      `bankens ${formatCurrency(e.expected_amount)} plus ${formatCurrency(e.fees)} i avgifter${vat}.`
+    )
+  }
   const dates = e.business_dates
   const first = dates[0] ?? ''
   const last = dates[dates.length - 1] ?? ''
@@ -743,22 +937,52 @@ export function clearingReasonSv(e: ClearingEvidence): string {
   return `${what}. Försäljningen bokförs i dagskassan, så raden bokförs mot ${e.account} och inte som intäkt igen, annars räknas försäljningen två gånger.`
 }
 
+/** "1940 Sparkonto": the account the other row of a transfer is on, as the why names it. */
+function transferPairAccount(pair: OwnTransferPair): string {
+  return pair.account_name ? `${pair.account} ${pair.account_name}` : pair.account
+}
+
+/** A 'transfer' proposal's reason in Swedish: which account the same amount is on, and which day. */
+export function ownTransferReasonSv(pair: OwnTransferPair): string {
+  return pair.way === 'to'
+    ? `Samma belopp kom in på ${transferPairAccount(pair)} ${pair.date}`
+    : `Samma belopp gick ut från ${transferPairAccount(pair)} ${pair.date}`
+}
+
+/** What an agent is told beside a proposal that moves money between two own accounts (MCP, Swedish like `why`). */
+export const OWN_TRANSFER_HINT_SV =
+  'Överföring mellan egna konton: den bokförs en gång. Har det andra kontot en egen bankrad för överföringen kopplas den till samma verifikat (gnubok_link_transaction_to_journal_entry) och bokförs inte.'
+
 /** The why in Swedish, for surfaces without the UI's message catalog (the MCP tool). */
 export function whyTextSv(p: BookingProposal): string {
   // Unknown moms is said first; a box the read disputes is said after it.
-  const why = p.vat_unknown
-    ? `${sourceWhySv(p)}, men momsen på motpartens bokningar är inte 25, 12 eller 6 % av beloppet och går inte att föreslå: bokför momsen som underlaget anger (vat_amount), inte som momsfri`
-    : sourceWhySv(p)
+  const why = !p.vat_unknown
+    ? sourceWhySv(p)
+    : p.source === 'memory'
+      ? `${sourceWhySv(p)}, men minnet säger inte vilken moms: bokför momsen som underlaget anger (vat_amount), eller ingen om underlaget saknar moms`
+      : `${sourceWhySv(p)}, men momsen på motpartens bokningar är inte 25, 12 eller 6 % av beloppet och går inte att föreslå: bokför momsen som underlaget anger (vat_amount), inte som momsfri`
   const box = reverseChargeBoxDispute(p)
   if (!box) {
+    if (p.remembered_reverse_charge_kind) {
+      return `${why}, och förslaget bokför omvänd skattskyldighet i samma ruta som förra gången, ruta ${reverseChargeBoxNumber(p.remembered_reverse_charge_kind)}: rätt ruta beror på vilket bolag som fakturerar, se fakturan`
+    }
     return p.reverse_charge_box_unconfirmed
-      ? `${why}, men motpartens ruta för omvänd skattskyldighet är inte inlärd: förslaget bokför ruta 21 (tjänst från en säljare i ett annat EU-land), ruta 22 gäller en säljare utanför EU. Se fakturan`
+      ? `${why}, men motpartens ruta för omvänd skattskyldighet är inte bekräftad: förslaget bokför ruta 21 (tjänst från en säljare i ett annat EU-land), ruta 22 gäller en säljare utanför EU. Se fakturan`
       : why
   }
   if (box.proposal === 'swedish_vat') {
     return `${why}, men assistentens läsning säger att säljaren finns utomlands: omvänd skattskyldighet i ruta ${reverseChargeBoxNumber(box.read)}, inte svensk moms. Svensk moms gäller bara om fakturan visar svensk moms och säljarens svenska momsregistreringsnummer`
   }
   return `${why}, men assistentens läsning lägger köpet i ruta ${reverseChargeBoxNumber(box.read)}, inte ruta ${reverseChargeBoxNumber(box.proposal)}: rätt ruta beror på vilket bolag som fakturerar, se fakturan`
+}
+
+function invoicedCounterpartySv(p: BookingProposal): string {
+  const account = businessAccount(p)
+  const booked = clearingLedger(account) === 'receivables' ? 'intäkten' : 'kostnaden'
+  if (p.direction_mismatch) {
+    return `Motpartens fakturor bokförs på ${account}, men pengarna går åt andra hållet: troligen en återbetalning, som bokförs mot ${account} utan moms. ${booked[0].toUpperCase()}${booked.slice(1)} och eventuell moms minskas av kreditfakturans eget verifikat: registrera den först om den saknas`
+  }
+  return `Motpartens fakturor bokförs på ${account}, så raden bokförs mot ${account} utan moms: ${booked} och eventuell moms hör till fakturans eget verifikat. Matcha raden mot fakturan. Finns den inte i bokföringen, registrera den först: annars saknas ${booked}`
 }
 
 function sourceWhySv(p: BookingProposal): string {
@@ -768,6 +992,7 @@ function sourceWhySv(p: BookingProposal): string {
     case 'rule':
       return 'Enligt företagets regel'
     case 'counterparty': {
+      if (p.clears_invoices) return invoicedCounterpartySv(p)
       const times = `${p.seen_count ?? 1} ${(p.seen_count ?? 1) === 1 ? 'gång' : 'gånger'}`
       if (p.direction_mismatch) {
         return `Motparten är bokförd ${times} tidigare, men pengarna går åt andra hållet: troligen en återbetalning eller kreditering, som bokförs omvänt mot samma konto. Stäm av mot kreditnotan eller ursprungsköpet`
@@ -783,6 +1008,12 @@ function sourceWhySv(p: BookingProposal): string {
       const count = p.seen_count ?? 1
       return `Som förra gången: motparten är bokförd så ${count} ${count === 1 ? 'gång' : 'gånger'} tidigare. Ingen regel finns för motparten, så bokningen granskas`
     }
+    case 'memory':
+      return `Bolagets sparade minne säger konto ${businessAccount(p)} för motparten (memory_fact_ids). Det är ingen regel, så bokningen granskas`
+    case 'transfer':
+      return p.transfer_pair
+        ? `${ownTransferReasonSv(p.transfer_pair)}: pengarna ser ut att ha flyttats mellan egna konton. Det är ingen regel, så bokningen granskas`
+        : 'Överföring mellan egna konton'
     case 'assistant':
       return p.has_underlag ? 'Assistentens läsning av underlaget' : 'Assistentens läsning av raden'
     default:

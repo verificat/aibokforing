@@ -23,16 +23,20 @@ import type { Logger } from '@/lib/logger'
 import type { PendingOperation, PendingOperationActorType } from '@/types'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
 import { agentReasonColumn, writeWithAgentReason } from './agent-reason'
+import { emitProposalsCreated } from './events'
 import { stagedAdvisories } from './staged-advisories'
 import { getRiskLevel } from './risk-tiers'
 import { assertNoPlaintextPersonnummer } from './staging-pii-guard'
+import type { StagedTitle } from './staged-title'
+import { titleI18nColumn, writeWithTitleMessage } from './staged-title-column'
 
 export interface StagedOperationInsert {
   companyId: string
   userId: string
   /** pending_operations.operation_type. */
   operationType: string
-  title: string
+  /** The approver's title (./staged-title.ts): its Swedish text and its message. */
+  title: StagedTitle
   params: Record<string, unknown>
   previewData: Record<string, unknown>
   actor: { type: PendingOperationActorType; id?: string | null; label?: string | null }
@@ -94,14 +98,16 @@ export async function insertStagedOperation(
     }
   }
 
-  const { data, error } = await writeWithTraceId((traceId) => writeWithAgentReason(input.agentReason, (agentReason) =>
+  const { data, error } = await writeWithTraceId((traceId) => writeWithAgentReason(input.agentReason, (agentReason) => writeWithTitleMessage(input.title.message, (titleMessage) =>
     supabase
       .from('pending_operations')
       .insert({
         company_id: input.companyId,
         user_id: input.userId,
         operation_type: input.operationType,
-        title: input.title,
+        title: input.title.text,
+        // The title in the approver's language (./staged-title.ts).
+        ...titleI18nColumn(titleMessage),
         params: input.params,
         preview_data: previewData,
         actor_type: input.actor.type,
@@ -114,8 +120,10 @@ export async function insertStagedOperation(
       })
       .select('*')
       .single(),
-  ))
+  )))
 
   if (error || !data) throw new Error(`Failed to stage operation: ${error?.message ?? 'no row returned'}`)
-  return { row: data as PendingOperation, ...(periodStatus ? { periodStatus } : {}) }
+  const row = data as PendingOperation
+  await emitProposalsCreated([row])
+  return { row, ...(periodStatus ? { periodStatus } : {}) }
 }

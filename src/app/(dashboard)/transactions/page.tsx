@@ -1,7 +1,7 @@
 'use client'
 
 import { UUID_RE } from '@/lib/invariants/uuid'
-import { useState, useEffect, useMemo, useRef, useCallback, type ComponentProps } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore, type ComponentProps } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -12,26 +12,38 @@ import { PAGE_BOTTOM_BAR_PROPS } from '@/components/ui/fab-clearance'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogVeil, useDashShellInert } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { ToastAction } from '@/components/ui/toast'
-import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
 import { CreateDrawer } from '@/components/ui/create-drawer'
 import { OpenOnParam } from '@/components/ui/open-on-param'
 import { useViewerLock } from '@/components/ui/viewer-lock'
-import { TH_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
+import { TH_CLASS, QUIET_LINK_CLASS, SHOW_MORE_STEP, ShowMoreFooter, SortableTh } from '@/components/ui/dry-table'
 import { AdjustmentsHorizontalIcon, CheckIcon, CreditCardIcon, SpinnerIcon } from '@/components/icons'
 import { useUiState } from '@/lib/hooks/use-ui-state'
 import { persistUiState } from '@/lib/ui-state/client'
 import { TX_COLUMNS, resolveTxColumns, type TxColumnId } from '@/lib/transactions/columns-v2'
+import { useUrlSort } from '@/lib/hooks/use-url-sort'
+import {
+  TX_SORT_COLUMNS,
+  TX_SORT_DEFAULT_COLUMN,
+  TX_SORT_DEFAULT_DIRECTION,
+  compareTxRows,
+  isInsideTxWindow,
+  txSortOrder,
+  type TxSort,
+  type TxWindowEdge,
+} from '@/lib/transactions/list-sort'
 import {
   SKATTEKONTO_ACCOUNT_DEFAULT,
   isSkattekontoLedgerAccount,
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
 import { isOpenSkattekontoRow, skattekontoRowsInBooks } from '@/lib/skatteverket/skattekonto-open-rows'
+import { bookSkattekontoRows, splitSkattekontoBulk } from '@/lib/skatteverket/skattekonto-bulk-book'
 import { CategoryPopover } from '@/components/transactions/CategoryPopover'
 import { cashAccountKontoLabel, cashAccountLogoUrl } from '@/lib/cash-accounts/labels'
 import type { RowProposal } from '@/components/transactions/TransactionInboxCard'
@@ -48,9 +60,12 @@ import TransactionInboxCard from '@/components/transactions/TransactionInboxCard
 import TransactionHistoryList from '@/components/transactions/TransactionHistoryList'
 import InboxZeroState from '@/components/transactions/InboxZeroState'
 import SkattekontoInboxCard from '@/components/transactions/SkattekontoInboxCard'
+import SkattekontoBulkBookDialog from '@/components/skattekonto/SkattekontoBulkBookDialog'
 import { useSkattekontoLedgerProposalCount } from '@/components/skattekonto/use-ledger-proposal-count'
+import { useSkattekontoBulkOutcome } from '@/components/skattekonto/use-skattekonto-bulk-outcome'
 import type { BookedDuplicateCandidate } from '@/lib/transactions/booking-duplicate-detection'
 import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
+import { voucherWarningsOfRefusal } from '@/lib/bookkeeping/voucher-warnings-refusal'
 import { mapWithConcurrency } from '@/lib/concurrency'
 import {
   foldDeferredRetries,
@@ -85,7 +100,7 @@ import {
   fetchPotentialMatches,
   suggestedMatchDialog,
 } from '@/components/transactions/potential-matches'
-import type { SalaryRunPayout } from '@/lib/transactions/salary-run-payouts'
+import { mergeSalaryRunPayouts, salaryRunHref, type SalaryRunPayout, type SalaryRunToBook } from '@/lib/transactions/salary-run-payouts'
 import { SuggestionReviewList } from '@/components/transactions/SuggestionReviewList'
 import {
   isSourceFilter,
@@ -99,7 +114,6 @@ import {
   writeStoredViewMode,
 } from '@/components/transactions/view-mode-storage'
 import type {
-  SkattekontoBatchResult,
   SkattekontoBatchRowResult,
   SkattekontoTransactionWithSuggestion,
   StoredSkattekontoTransaction,
@@ -110,6 +124,7 @@ import { skvStatusNeedsReconnect, type SkvStatusLike } from '@/lib/notices/predi
 import { useAssistantReadsAvailable, useBookingScreenEnabled, useCompany } from '@/contexts/CompanyContext'
 import { bookingScreenHref } from '@/lib/bookkeeping/booking-screen'
 import { stagePickedProposal } from '@/lib/bookkeeping/booking-screen-pick'
+import { forgetToBookRows } from '@/components/bookkeeping/to-book-cache'
 import { useCashAccounts } from '@/lib/reference-data/hooks'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { collectPages } from '@/lib/lists/collect-pages'
@@ -118,6 +133,7 @@ import { refreshWorklistBadges } from '@/lib/hooks/use-worklist-badges'
 import { subscribeAsUser } from '@/lib/supabase/realtime-subscribe'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { ACTIVE_COMPANY_CHANGED, noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { getCountryName } from '@/lib/vat/country-codes'
 import { resolveDetachErrorMessage } from '@/components/transactions/detach-underlag'
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
@@ -128,6 +144,13 @@ import { mutate as globalMutate } from 'swr'
 import { rowProposal, type SuggestedTemplate } from '@/lib/transactions/category-suggestions'
 import { readIsFresh, type AssistantRead } from '@/lib/agent/categorize/read-shape'
 import { reviewRequired, type DirectBookingSettings } from '@/lib/transactions/direct-booking'
+import {
+  advanceSuggestionReach,
+  forgetNearSuggestions,
+  nextSuggestionBatch,
+  suggestionReachMarker,
+  SUGGESTION_FIRST_REACH,
+} from '@/lib/transactions/suggestion-batches'
 import { activationFor, isPersonChoice, rememberReviewChoice, reviewChoiceFor, type ReviewChoice, type ReviewChoices } from '@/lib/transactions/review-choice'
 
 /**
@@ -142,12 +165,31 @@ function revalidateUnderlag(transactionId: string): Promise<unknown> {
 /** Rows warmed per pass, taken from the top of the list only: a screenful, never the backlog. */
 const ASSISTANT_WARM_LIMIT = 8
 const ASSISTANT_WARM_WINDOW = 30
+
+/** Whether the tab is in front (useSyncExternalStore): background reads wait while it is not. */
+function subscribeTabVisibility(onChange: () => void): () => void {
+  document.addEventListener('visibilitychange', onChange)
+  return () => document.removeEventListener('visibilitychange', onChange)
+}
+const tabIsVisible = () => document.visibilityState === 'visible'
+const tabVisibleOnServer = () => true
+
+/** What POST /api/transactions/suggest-categories answers for a batch of rows. */
+interface SuggestCategoriesAnswer {
+  template_suggestions?: Record<string, SuggestedTemplate[]>
+  assistant_reads?: Record<string, AssistantRead>
+  direct_booking?: DirectBookingSettings
+  salary_payouts?: Record<string, SalaryRunPayout>
+  salary_runs_to_book?: Record<string, SalaryRunToBook>
+}
 import { isImportedTransaction } from '@/lib/transactions/origin'
+import { HISTORY_FILTER_PARAM, historyFilterFromParam } from '@/lib/transactions/history-filter'
 import { computeJeUnderlagStatus, type JeUnderlagStatus } from '@/lib/transactions/underlag-status'
-import { getInvoiceReferencesForJournalEntries } from '@/lib/core/bookkeeping/journal-entry-references'
+import { countUnderlagForJournalEntries } from '@/lib/core/documents/underlag-counts'
 import { withLivePointer } from '@/lib/transactions/is-booked'
 import { isWithinBounds, resolvePeriodBounds } from '@/lib/transactions/period-filter'
-import { bankRowInSource, countInboxScope, skattekontoInSource } from '@/lib/transactions/inbox-scope'
+import { bankRowMatchesSearch, readSearchPages, rowSearchQuery, skattekontoRowMatchesSearch } from '@/lib/transactions/row-search'
+import { bankRowInSource, countInboxScope, inboxRowsOnScreen, skattekontoInSource } from '@/lib/transactions/inbox-scope'
 
 // Every list fetch embeds the junction so a row split over several verifikat
 // (journal_entry_id NULL, #1553) renders as booked with its verifikat instead
@@ -246,23 +288,10 @@ const TemplatePicker = dynamic(
 // (DB-sourced), but this guard keeps the interpolated list UUID-only, matching
 // /api/documents/counts.
 
-// A skattekonto row qualifies for bulk booking when the outcome is fully
-// deterministic: a rule matched (booking_suggestion), it is not a likely
-// duplicate (match_suggestion), it is unbooked, and it has actually happened
-// (kommande rows have nothing to book yet).
-function isSkvBulkEligible(row: SkattekontoTransactionWithSuggestion): boolean {
-  return (
-    row.booking_suggestion != null &&
-    row.match_suggestion == null &&
-    !row.journal_entry_id &&
-    row.status !== 'upcoming'
-  )
-}
-
 /**
  * Every unbooked skattekonto row in the inbox can be selected: bulk Ignorera
  * applies to all of them, and bulk Bokför re-filters the selection through
- * isSkvBulkEligible at both the button and submit time. Before #2127 only
+ * splitSkattekontoBulk at both the button and submit time. Before #2127 only
  * rows with a deterministic suggestion got a checkbox, so a migration
  * backlog on the skattekonto (pre-first-fiscal-year rows, already-booked
  * history) could only be ignored one row at a time.
@@ -346,6 +375,12 @@ export default function TransactionsPage() {
     [companyId],
   )
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all')
+  // A link to Alla on one chip (?view=history&filter=ignored: Att bokföra's
+  // "Visa ignorerade" after rows were marked) opens on that chip.
+  const urlHistoryFilter = searchParams.get('view') === 'history' ? historyFilterFromParam(searchParams.get(HISTORY_FILTER_PARAM)) : null
+  useEffect(() => {
+    if (urlHistoryFilter) setHistoryFilter(urlHistoryFilter)
+  }, [urlHistoryFilter])
   const [isDialogOpen, setIsDialogOpen] = useState(false)
   const [isCreating, setIsCreating] = useState(false)
   const [templateSuggestions, setTemplateSuggestions] = useState<Record<string, SuggestedTemplate[]>>({})
@@ -354,6 +389,13 @@ export default function TransactionsPage() {
   const [salaryPayouts, setSalaryPayouts] = useState<Record<string, SalaryRunPayout>>({})
   const salaryPayoutFor = (tx: TransactionWithInvoice): SalaryRunPayout | undefined =>
     tx.journal_entry_id ? undefined : salaryPayouts[tx.id]
+  // The rows that pay a salary run nobody has booked yet: the run is booked
+  // first, then the row is matched to its verifikat. Not a row a verifikat is
+  // suggested for: that may be the salary, booked by hand.
+  const [salaryRunsToBook, setSalaryRunsToBook] = useState<Record<string, SalaryRunToBook>>({})
+  const salaryRunToBookFor = (tx: TransactionWithInvoice): SalaryRunToBook | undefined =>
+    tx.journal_entry_id || tx.potential_voucher ? undefined : salaryRunsToBook[tx.id]
+  const openSalaryRun = (run: SalaryRunToBook) => router.push(salaryRunHref(run))
   // The company's one-click switch, read with the proposals. Until it has
   // arrived no row books without its review.
   const [directBooking, setDirectBooking] = useState<DirectBookingSettings | null>(null)
@@ -364,6 +406,16 @@ export default function TransactionsPage() {
   // Rows already sent to the assistant this session (per company), so a
   // landing read never re-triggers the sweep below.
   const warmedReadsRef = useRef<{ companyId: string | null; ids: Set<string> }>({ companyId: null, ids: new Set() })
+  // The proposals above are asked for a batch at a time (the batch effect
+  // further down): the rows already answered, so each is asked for once; how
+  // far down the shown list the asking reaches; the scope whose asking
+  // stopped on a failed batch; and the batch in flight. All of it belongs to
+  // one company: the company switch drops it with the answers.
+  const [suggestionsAsked, setSuggestionsAsked] = useState<ReadonlySet<string>>(() => new Set())
+  const [suggestionReach, setSuggestionReach] = useState(SUGGESTION_FIRST_REACH)
+  const [suggestionsStoppedIn, setSuggestionsStoppedIn] = useState<string | null>(null)
+  const suggestionRunRef = useRef<{ scope: string; controller: AbortController } | null>(null)
+  const suggestionForgetsRef = useRef(0)
   const [processingId, setProcessingId] = useState<string | null>(null)
   const [searchTerm, setSearchTerm] = useState('')
 
@@ -401,6 +453,8 @@ export default function TransactionsPage() {
   // "Andra rader" hand-off: the computed proposal lines from QuickReviewDialog,
   // prefilled into TransactionBookingDialog for per-line editing.
   const [bookingDialogProposalLines, setBookingDialogProposalLines] = useState<ProposalLine[] | null>(null)
+  // The payout record handed over with a proposal's lines; read only beside them.
+  const [bookingDialogClearingRef, setBookingDialogClearingRef] = useState<{ proposer: string; ref: string } | null>(null)
   // Radtext for the business lines when the review hands its proposal over.
   const [bookingDialogLineDescription, setBookingDialogLineDescription] = useState<string | null>(null)
   // Account picked from the template picker's "Konton" search results:
@@ -514,14 +568,15 @@ export default function TransactionsPage() {
   const [duplicateProcessing, setDuplicateProcessing] = useState(false)
   // TX_CATEGORIZE_VAT_PERIOD_FILED: the row is dated in a filed momsperiod and
   // its booking changes the underlag for that declaration. The person reads
-  // the warning and books anyway (retry sends confirm_filed_vat_period) or
-  // leaves the row. A row of a selection is not asked here: the batch names
-  // the reason once for the rows it holds back.
-  const [filedVatConfirm, setFiledVatConfirm] = useState<{
-    warnings: VoucherWarning[]
-    retry: () => Promise<unknown>
-  } | null>(null)
-  const [filedVatProcessing, setFiledVatProcessing] = useState(false)
+  // the warning and books anyway (the resend carries confirm_filed_vat_period)
+  // or leaves the row. A row of a selection is not asked here: the batch names
+  // the reason once for the rows it holds back. The same slot asks
+  // VOUCHER_NEEDS_CONFIRMATION, a row dated after today (the resend carries
+  // acknowledged_warnings), which a selection is never asked. The booking that
+  // asked waits for the answer (askBookingQuestion), so its caller gets the
+  // verifikat the resend booked: the review links its underlag to it.
+  const [filedVatConfirm, setFiledVatConfirm] = useState<{ warnings: VoucherWarning[] } | null>(null)
+  const filedVatAnswerRef = useRef<((confirmed: boolean) => void) | null>(null)
   // The same question for a selection, asked once after the pool settles
   // (as the duplicate guard does, #2488): each held row parks its retry.
   const batchFiledVatRef = useRef<Array<{ transactionId: string; warning: VoucherWarning; retry: () => Promise<BatchCategorizeOutcome> }>>([])
@@ -553,16 +608,29 @@ export default function TransactionsPage() {
   // turns into the retry, instead of a spinner that just stops.
   const [loadMoreFailed, setLoadMoreFailed] = useState(false)
 
-  // The history view pages through ALL transactions newest-first, while the
+  // The history view pages through ALL transactions in the list's sort
+  // (newest first unless a Datum or Belopp head says otherwise), while the
   // inbox needs every pending row regardless of age. Both live in the single
   // `transactions` array (so row mutations stay one code path), which means
-  // the array holds a contiguous newest-first window PLUS older pending rows
-  // merged in. These two track the contiguous window: `pagedCountRef` is the
-  // offset for the next history page (state length would overcount the merged
-  // extras), and `pagedThroughDate` is the window's oldest date so the history
-  // view can hide the sparse older pending rows (null = everything fetched).
+  // the array holds a contiguous sorted window PLUS older pending rows merged
+  // in. These two track the contiguous window: `pagedCountRef` is the offset
+  // for the next history page (state length would overcount the merged
+  // extras), and `windowEdge` is the window's last row so the history view
+  // can hide the sparse pending rows beyond it (null = everything fetched).
   const pagedCountRef = useRef(0)
-  const [pagedThroughDate, setPagedThroughDate] = useState<string | null>(null)
+  const [windowEdge, setWindowEdge] = useState<TxWindowEdge | null>(null)
+  // The sort the loaded window was paged in: "Visa fler" pressed before a
+  // sort change's refetch lands must not page the new order at the old
+  // window's offset.
+  const windowSortRef = useRef<TxSort | null>(null)
+  // The Datum and Belopp heads (both views), kept in ?sort=&dir=.
+  const { column: sortColumn, direction: sortDirection, toggle: toggleSort } = useUrlSort(
+    TX_SORT_COLUMNS,
+    TX_SORT_DEFAULT_COLUMN,
+    undefined,
+    TX_SORT_DEFAULT_DIRECTION,
+  )
+  const txSort = useMemo<TxSort>(() => ({ column: sortColumn, direction: sortDirection }), [sortColumn, sortDirection])
 
   // Monotonic token for list fetches: a response applies only if no newer
   // fetch (scope change, realtime refresh, load-more) started after it.
@@ -597,6 +665,7 @@ export default function TransactionsPage() {
   // /api/transactions/* and would 404 on skattekonto ids.
   const [skvBulkConfirmOpen, setSkvBulkConfirmOpen] = useState(false)
   const [skvBulkSubmitting, setSkvBulkSubmitting] = useState(false)
+  const { toastOutcome: toastSkvBulkOutcome } = useSkattekontoBulkOutcome()
   // True when an SKV connection exists but is dead (needs_reconsent, or
   // expired with no refresh left). Drives the reconnect banner: without it
   // a user whose token died sees an empty skattekonto and has no reason to
@@ -609,13 +678,15 @@ export default function TransactionsPage() {
   // source's items are still loading or when the source went stale.
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
 
+  // A valid ?source= deep link overrides the remembered choice for this
+  // visit only: it is applied to state, never written to storage. Keyed on
+  // the param's value, not the whole query: a sort click rewrites the query
+  // and must not reset a source the user picked since.
+  const urlSource = searchParams.get('source')
   useEffect(() => {
     if (!companyId) return
-    // A valid ?source= deep link overrides the remembered choice for this
-    // visit only: it is applied to state, never written to storage.
-    const urlSource = searchParams.get('source')
     setSourceFilter(isSourceFilter(urlSource) ? urlSource : readStoredSourceFilter(companyId))
-  }, [companyId, searchParams])
+  }, [companyId, urlSource])
 
   const handleSourceFilterChange = useCallback(
     (next: SourceFilter) => {
@@ -666,16 +737,21 @@ export default function TransactionsPage() {
   // The top suggestion (counterparty template, then keyword/MCC)
   // stands in the Kategori cell so the person sees what Bokför will do
   // before clicking anything. Suggestions arrive with the list
-  // (fetchCategorySuggestions), so nothing is computed on click.
+  // (the suggestion batches), so nothing is computed on click.
   // The booking the person set in the review, while it stands, comes before
   // every proposal: the row wears it and Bokför opens the review on it.
   const rowProposalFor = (tx: TransactionWithInvoice): SuggestedTemplate | undefined =>
     reviewChoiceFor(reviewChoices, tx) ?? rowProposal(templateSuggestions[tx.id])
+  // A decision the company already made (a rule, a settled counterpart, a
+  // sure read of a receipt) books from the row; the company's switch and the
+  // rule's own say come first (lib/transactions/direct-booking.ts). The row's
+  // label and bookProposal both ask this.
+  const booksFromRow = (s: SuggestedTemplate): boolean => !!directBooking && !reviewRequired(s, directBooking)
   const proposalFor = (tx: TransactionWithInvoice): RowProposal | null => {
     if (tx.journal_entry_id || tx.is_business !== null) return null
     const s = rowProposalFor(tx)
     if (!s) return null
-    return { label: s.name_sv, hue: proposalHue(s), confidence: s.confidence, why: whyFor(s), own: isPersonChoice(s) }
+    return { label: s.name_sv, hue: proposalHue(s), confidence: s.confidence, why: whyFor(s), own: isPersonChoice(s), direct: booksFromRow(s) }
   }
   const categoryLabelFor = (tx: TransactionWithInvoice): string | null => {
     if (tx.potential_invoice && !tx.invoice_id)
@@ -683,7 +759,7 @@ export default function TransactionsPage() {
     if (tx.potential_supplier_invoice) return t('cat_hint_supplier_invoice')
     if (tx.potential_rot_rut_payout) return t('cat_hint_rot_rut')
     if (tx.potential_expense_payout) return t('cat_hint_expense')
-    const salaryPayout = salaryPayoutFor(tx)
+    const salaryPayout = salaryPayoutFor(tx) ?? salaryRunToBookFor(tx)
     if (salaryPayout) return t('cat_hint_salary_run', { period: salaryPayout.period })
     if (tx.potential_voucher) return t('cat_hint_voucher')
     return null
@@ -824,13 +900,13 @@ export default function TransactionsPage() {
     [exitingIds, transactions],
   )
 
-  // Merged inbox: bank tx + SKV rows interleaved by date. Source filter
-  // narrows to one side. SKV rows always go after bank rows on the same
-  // date: bank tx tend to have invoice-match suggestions and we'd rather
-  // surface those first.
+  // Merged inbox: bank tx + SKV rows interleaved in the list's sort (newest
+  // first by default). Source filter narrows to one side. SKV rows always go
+  // after bank rows on the same date: bank tx tend to have invoice-match
+  // suggestions and we'd rather surface those first.
   type InboxItem =
-    | { source: 'bank'; date: string; data: TransactionWithInvoice }
-    | { source: 'skatteverket'; date: string; data: SkattekontoTransactionWithSuggestion }
+    | { source: 'bank'; date: string; amount: number; data: TransactionWithInvoice }
+    | { source: 'skatteverket'; date: string; amount: number; data: SkattekontoTransactionWithSuggestion }
 
   const skvUnmatched = useMemo(
     () => skvRows.filter((row) => isOpenSkattekontoRow(row, skvOpeningDate)),
@@ -858,24 +934,25 @@ export default function TransactionsPage() {
     [skvUnmatched, uncategorizedTransactions],
   )
 
-  // History shows only the contiguous newest-first window: the older pending
-  // rows merged in for the inbox would otherwise render as sparse, gap-ridden
-  // months below the window and read as missing bookkeeping. Same-date rows at
-  // the boundary may slip in; they are real rows of that date, so harmless.
+  // History shows only the contiguous sorted window: the pending rows merged
+  // in for the inbox would otherwise render as sparse, gap-ridden months past
+  // the window and read as missing bookkeeping. Rows tied with the edge may
+  // slip in; they are real rows of that date (or amount), so harmless. The
+  // edge carries the sort it was paged in, so right after a sort change the
+  // old window still shows (re-sorted) until the new one lands.
   // Under Ignorerade every ignored row in state shows, window or not: that
   // list is sparse by nature and reads as nothing missing.
   const historyTransactions = useMemo(
     () =>
       transactions.filter(
         (t) =>
-          (!pagedThroughDate ||
-            t.date >= pagedThroughDate ||
+          (isInsideTxWindow(t, windowEdge) ||
             (historyFilter === 'ignored' && t.is_ignored)) &&
           // Server-side scope catches up on refetch; this keeps the view
           // correct in the transition frame after a filter change.
           isWithinBounds(t.date, periodBounds),
       ),
-    [transactions, pagedThroughDate, periodBounds, historyFilter],
+    [transactions, windowEdge, periodBounds, historyFilter],
   )
 
   // SKV rows shown in the history view, narrowed to the active period. The
@@ -999,22 +1076,15 @@ export default function TransactionsPage() {
   // filter by the EFFECTIVE source, never the raw wanted one.
   const inboxItems = useMemo<InboxItem[]>(() => {
     const items: InboxItem[] = []
-    const query = searchTerm.trim().toLowerCase()
+    const query = rowSearchQuery(searchTerm)
     if (effectiveSourceFilter !== 'skatteverket') {
       for (const tx of uncategorizedTransactions) {
         // The refetch already narrows state server-side; this check makes the
         // filter correct immediately on change, before the refetch lands.
         if (!isWithinBounds(tx.date, periodBounds)) continue
         if (!bankRowInSource(tx.cash_account_id, effectiveSourceFilter)) continue
-        if (
-          query &&
-          !tx.description?.toLowerCase().includes(query) &&
-          !tx.date.includes(query) &&
-          !String(tx.amount).includes(query)
-        ) {
-          continue
-        }
-        items.push({ source: 'bank', date: tx.date, data: tx })
+        if (!bankRowMatchesSearch(tx, query)) continue
+        items.push({ source: 'bank', date: tx.date, amount: tx.amount, data: tx })
       }
     }
     if (skattekontoInSource(effectiveSourceFilter)) {
@@ -1027,24 +1097,29 @@ export default function TransactionsPage() {
         if (!isOpenSkattekontoRow(r, skvOpeningDate) && !exitingIds.has(r.id)) continue
         // SKV rows live client-side only, so the period filter applies here.
         if (!isWithinBounds(r.transaktionsdatum, periodBounds)) continue
-        if (
-          query &&
-          !r.transaktionstext?.toLowerCase().includes(query) &&
-          !r.transaktionsdatum.includes(query) &&
-          !String(r.belopp_skatteverket).includes(query)
-        ) {
-          continue
-        }
-        items.push({ source: 'skatteverket', date: r.transaktionsdatum, data: r })
+        if (!skattekontoRowMatchesSearch(r, query)) continue
+        items.push({ source: 'skatteverket', date: r.transaktionsdatum, amount: r.belopp_skatteverket, data: r })
       }
     }
     return items.sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date)
+      const bySort = compareTxRows(a, b, txSort)
+      if (bySort !== 0) return bySort
       // Same date → bank first so invoice-match cards lead.
       if (a.source !== b.source) return a.source === 'bank' ? -1 : 1
       return 0
     })
-  }, [effectiveSourceFilter, exitingIds, periodBounds, searchTerm, skvOpeningDate, skvRows, uncategorizedTransactions])
+  }, [effectiveSourceFilter, exitingIds, periodBounds, searchTerm, skvOpeningDate, skvRows, txSort, uncategorizedTransactions])
+
+  // The list mounts its first SHOW_MORE_STEP rows and more on request, as the
+  // invoice lists do. It mounted every pending row, each a full card with its
+  // menus and suggestions, and a backlog of thousands of unbooked rows froze
+  // the tab. The view above stays whole: the counts, the badge and select-all
+  // still cover every pending row (BFL 5 kap: none may silently drop out).
+  const [inboxShown, setInboxShown] = useState(SHOW_MORE_STEP)
+  const inboxOnScreen = useMemo(
+    () => inboxRowsOnScreen(inboxItems, inboxShown, highlightId),
+    [highlightId, inboxItems, inboxShown],
+  )
 
   // Rows the bulkbar's "Markera alla" can select: the visible bank rows
   // (they feed the /api/transactions/* batch handlers) ...
@@ -1081,8 +1156,20 @@ export default function TransactionsPage() {
   // Each selection holds only its own selectable rows of the current view:
   // a search, source, period or exit animation that hides a ticked row drops
   // it, so the bar never counts or acts on a row the user cannot see.
-  const bankSelection = useBulkSelection(selectableInboxIds)
-  const skvSelection = useBulkSelection(selectableSkvIds)
+  // Ranges walk the rows on screen in rendered order; select-all takes the
+  // whole view (useBulkSelection's rangeIds, as on the invoice lists).
+  const bankSelection = useBulkSelection(selectableInboxIds, {
+    rangeIds: inboxOnScreen.flatMap((item) =>
+      item.source === 'bank' && !exitingIds.has(item.data.id) ? [item.data.id] : [],
+    ),
+  })
+  const skvSelection = useBulkSelection(selectableSkvIds, {
+    rangeIds: inboxOnScreen.flatMap((item) =>
+      item.source === 'skatteverket' && isSkvSelectable(item.data) && !exitingIds.has(item.data.id)
+        ? [item.data.id]
+        : [],
+    ),
+  })
   const selectedIds = bankSelection.selectedIds
   const skvSelectedIds = skvSelection.selectedIds
 
@@ -1094,42 +1181,9 @@ export default function TransactionsPage() {
   // The subset of the selection that bulk Bokför can take: the button, the
   // confirmation summary and the submit all read this one list.
   const skvBookableSelectedRows = useMemo(
-    () => skvSelectedRows.filter(isSkvBulkEligible),
-    [skvSelectedRows],
+    () => splitSkattekontoBulk(skvSelectedRows, skvOpeningDate).bookable,
+    [skvOpeningDate, skvSelectedRows],
   )
-
-  // Bulk confirmation summary: selected rows grouped by their deterministic
-  // suggestion ("3 × Intäktsränta skattekonto → 8314") with per-group sums.
-  // Count-based on purpose: voucher numbers are assigned atomically at
-  // commit, so predicting them here would lie under concurrency.
-  const skvBulkGroups = useMemo(() => {
-    const groups = new Map<
-      string,
-      { label: string; account: string; count: number; sum: number }
-    >()
-    for (const row of skvBookableSelectedRows) {
-      const suggestion = row.booking_suggestion
-      if (!suggestion) continue
-      const label = suggestion.label ?? suggestion.account_name ?? row.transaktionstext
-      const key = `${suggestion.account}|${label}`
-      const group = groups.get(key) ?? {
-        label,
-        account: suggestion.account,
-        count: 0,
-        sum: 0,
-      }
-      group.count += 1
-      group.sum = roundOre(group.sum + Number(row.belopp_skatteverket))
-      groups.set(key, group)
-    }
-    return Array.from(groups.values())
-  }, [skvBookableSelectedRows])
-
-  const skvBulkTotal = useMemo(
-    () => roundOre(skvBulkGroups.reduce((sum, g) => sum + g.sum, 0)),
-    [skvBulkGroups],
-  )
-
 
   const PAGE_SIZE = 200
 
@@ -1226,13 +1280,13 @@ export default function TransactionsPage() {
         if (periodBounds) {
           windowQuery = windowQuery.gte('date', periodBounds.start).lte('date', periodBounds.end)
         }
-        // The id tie-breaker keeps offset paging deterministic when many
-        // rows share a date; without it .range() pages can skip or repeat
-        // same-date rows.
-        const { data, error } = await windowQuery
-          .order('date', { ascending: false })
-          .order('id', { ascending: true })
-          .range(offset, offset + limit - 1)
+        // The list's sort, then the id tie-breaker that keeps offset paging
+        // deterministic when many rows share a date (or amount); without it
+        // .range() pages can skip or repeat tied rows.
+        for (const { column, ascending } of txSortOrder(txSort)) {
+          windowQuery = windowQuery.order(column, { ascending })
+        }
+        const { data, error } = await windowQuery.range(offset, offset + limit - 1)
         if (error) throw error
         return { data: ((data ?? []) as TransactionWithInvoice[]).map(withLivePointer) }
       }
@@ -1338,7 +1392,8 @@ export default function TransactionsPage() {
 
       setTransactions(transactionsWithInvoices)
       pagedCountRef.current = rows.length
-      setPagedThroughDate(rows.length >= windowSize ? rows[rows.length - 1].date : null)
+      windowSortRef.current = txSort
+      setWindowEdge(rows.length >= windowSize ? { date: rows[rows.length - 1].date, amount: rows[rows.length - 1].amount, sort: txSort } : null)
       setHasMore(rows.length >= windowSize)
       setLoadMoreFailed(false)
 
@@ -1349,7 +1404,15 @@ export default function TransactionsPage() {
       // predecessor may have left it up).
       if (fetchGenerationRef.current === generation) setIsLoading(false)
     }
-  }, [companyId, loadSkvRows, periodBounds, supabase])
+  }, [companyId, loadSkvRows, periodBounds, supabase, txSort])
+  // The refresh loop below reads the newest fetchTransactions through this
+  // ref: a queued pass after a sort click must fetch in the new sort, and
+  // refreshTransactions stays stable so the realtime channel is not torn
+  // down on every click.
+  const fetchTransactionsRef = useRef(fetchTransactions)
+  useEffect(() => {
+    fetchTransactionsRef.current = fetchTransactions
+  }, [fetchTransactions])
 
   const refreshTransactions = useCallback(async () => {
     if (!companyId) return
@@ -1362,16 +1425,24 @@ export default function TransactionsPage() {
     try {
       do {
         refreshTransactionsQueuedRef.current = false
-        await fetchTransactions(false, false, true)
+        await fetchTransactionsRef.current(false, false, true)
       } while (refreshTransactionsQueuedRef.current)
     } finally {
       refreshTransactionsInFlightRef.current = false
       refreshTransactionsQueuedRef.current = false
     }
-  }, [companyId, fetchTransactions])
+  }, [companyId])
 
-  async function loadMoreTransactions() {
-    if (!companyId) return
+  // True when a page landed and more remain: "Sök i alla" pages on while it is.
+  async function loadMoreTransactions(): Promise<boolean> {
+    if (!companyId) return false
+    // The window in state was paged in another sort (its refetch has not
+    // landed): load the first window of the new sort instead of appending.
+    const windowSort = windowSortRef.current
+    if (windowSort && (windowSort.column !== txSort.column || windowSort.direction !== txSort.direction)) {
+      await fetchTransactions(false)
+      return false
+    }
     // Claims the generation: a scope change mid-request discards this page
     // instead of appending old-scope rows and corrupting the paging offsets.
     const generation = ++fetchGenerationRef.current
@@ -1390,17 +1461,17 @@ export default function TransactionsPage() {
       if (periodBounds) {
         pageQuery = pageQuery.gte('date', periodBounds.start).lte('date', periodBounds.end)
       }
-      const { data: txData, error: txError } = await pageQuery
-        // Same stable order as the initial window fetch: offset paging over a
-        // date-only order can skip or repeat same-date rows between pages.
-        .order('date', { ascending: false })
-        .order('id', { ascending: true })
-        .range(offset, offset + PAGE_SIZE - 1)
+      // Same stable order as the initial window fetch: offset paging over a
+      // date-only order can skip or repeat same-date rows between pages.
+      for (const { column, ascending } of txSortOrder(txSort)) {
+        pageQuery = pageQuery.order(column, { ascending })
+      }
+      const { data: txData, error: txError } = await pageQuery.range(offset, offset + PAGE_SIZE - 1)
 
-      if (fetchGenerationRef.current !== generation) return
+      if (fetchGenerationRef.current !== generation) return false
       if (txError || !txData) {
         setLoadMoreFailed(true)
-        return
+        return false
       }
 
       const pageRows = (txData as TransactionWithInvoice[]).map(withLivePointer)
@@ -1413,12 +1484,12 @@ export default function TransactionsPage() {
 
       // Same staleness rule after the enrichment await: a newer fetch has
       // already reset the offsets.
-      if (fetchGenerationRef.current !== generation) return
+      if (fetchGenerationRef.current !== generation) return false
 
       // The offsets move only once the page is sure to land, so a failed
       // read or enrichment leaves "Ladda fler" asking for the same page.
       pagedCountRef.current += txData.length
-      setPagedThroughDate(txData.length >= PAGE_SIZE ? txData[txData.length - 1].date : null)
+      setWindowEdge(txData.length >= PAGE_SIZE ? { date: txData[txData.length - 1].date, amount: txData[txData.length - 1].amount, sort: txSort } : null)
       setHasMore(txData.length >= PAGE_SIZE)
 
       const newTransactions: TransactionWithInvoice[] = pageRows.map((t) => ({
@@ -1440,21 +1511,49 @@ export default function TransactionsPage() {
         const prevIds = new Set(prev.map((t) => t.id))
         return [...prev, ...newTransactions.filter((t) => !prevIds.has(t.id))]
       })
+      return txData.length >= PAGE_SIZE
     } catch {
       if (fetchGenerationRef.current === generation) setLoadMoreFailed(true)
+      return false
     } finally {
       setIsLoadingMore(false)
     }
   }
 
-  // Underlag-status enrichment for booked rows. Five RLS-scoped reads per
-  // 150-id chunk (PostgREST .in() URL-length convention, see
-  // lib/worklist/categories.ts): the JEs' source types, which JEs have a
-  // current-version document, which are covered by a supplier invoice's
-  // retained document (BFL 5 kap 7 § hänvisning: registration/payment FK or a
-  // supplier_invoice_payments row: mirrors the verifikat_without_documents
-  // RPC), and which are exempted via journal_entry_no_doc_required; then the
-  // customer-invoice hänvisning (getInvoiceReferencesForJournalEntries, #2298).
+  // "Sök i alla": a search in Alla reads only the rows loaded so far, so this
+  // reads the next pages, one after the other, at most SEARCH_ALL_PAGE_LIMIT
+  // a press (readSearchPages). When older rows remain after them the list
+  // says again how many rows the search covers and offers the button again,
+  // so the person decides to go on. A failed page, a newer fetch (company,
+  // year or sort change, a refresh), a change to the search, leaving Alla or
+  // leaving the page ends the run at once: no further page is read, the
+  // button is free again, and what landed stays. Nothing else waits on it.
+  const [loadingAll, setLoadingAll] = useState<{ run: number; term: string } | null>(null)
+  const isLoadingAll = loadingAll !== null && loadingAll.term === searchTerm && mode === 'history'
+  const loadAllRunRef = useRef(0)
+  useEffect(() => {
+    const runs = loadAllRunRef
+    return () => {
+      runs.current++
+      setLoadingAll(null)
+    }
+  }, [searchTerm, mode])
+  async function loadAllTransactions() {
+    const run = ++loadAllRunRef.current
+    setLoadingAll({ run, term: searchTerm })
+    try {
+      await readSearchPages(loadMoreTransactions, () => run === loadAllRunRef.current)
+    } finally {
+      setLoadingAll((current) => (current?.run === run ? null : current))
+    }
+  }
+
+  // Underlag-status enrichment for booked rows. Per 150-id chunk
+  // (PostgREST .in() URL-length convention, see lib/worklist/categories.ts):
+  // the JEs' source types, then the verifikat list's own underlag verdict
+  // (countUnderlagForJournalEntries: a current document, a supplier or
+  // customer invoice's hänvisning under BFL 5 kap 7 §, or an "Inget underlag
+  // krävs" waiver), the TS mirror of the verifikat_without_documents RPC.
   // Incremental: only fetches JE ids not yet requested, so
   // loadMoreTransactions pages are covered without refetching.
   // Soft-fails to "no badges" on error.
@@ -1480,10 +1579,11 @@ export default function TransactionsPage() {
       const merged: Record<string, JeUnderlagStatus> = {}
       for (let i = 0; i < newIds.length; i += IN_CLAUSE_CHUNK) {
         const chunk = newIds.slice(i, i + IN_CLAUSE_CHUNK)
-        // Only UUIDs reach the interpolated .or() string (the .in() array
-        // filters are already injection-safe).
-        const chunkInList = `(${chunk.filter((id) => UUID_RE.test(id)).join(',')})`
-        const [entriesRes, docsRes, siRefRes, sipRefRes, exemptRes] = await Promise.all([
+        // A failed counts read leaves this chunk's verdict UNKNOWN: 'missing'
+        // would be a false warning and 'has' a false pass, so the chunk gets
+        // no badges while the remaining chunks still get theirs. Only UUIDs
+        // reach the counts, which interpolate them into an .or() string.
+        const [entriesRes, counted] = await Promise.all([
           supabase
             .from('journal_entries')
             .select('id, source_type')
@@ -1494,78 +1594,16 @@ export default function TransactionsPage() {
             .eq('status', 'posted')
             .in('id', chunk)
             .eq('company_id', companyId),
-          supabase
-            .from('document_attachments')
-            .select('journal_entry_id')
-            .in('journal_entry_id', chunk)
-            .eq('company_id', companyId)
-            .eq('is_current_version', true)
-            // A struck link is not the verifikat's underlag (lib/documents/strike-link.ts).
-            .is('link_struck_at', null),
-          supabase
-            .from('supplier_invoices')
-            .select(
-              'registration_journal_entry_id, payment_journal_entry_id, document:document_attachments(journal_entry_id)',
-            )
-            .eq('company_id', companyId)
-            .not('document_id', 'is', null)
-            .or(
-              `registration_journal_entry_id.in.${chunkInList},payment_journal_entry_id.in.${chunkInList}`,
-            ),
-          supabase
-            .from('supplier_invoice_payments')
-            .select(
-              'journal_entry_id, supplier_invoice:supplier_invoices(document_id, document:document_attachments(journal_entry_id))',
-            )
-            .eq('company_id', companyId)
-            .in('journal_entry_id', chunk),
-          supabase
-            .from('journal_entry_no_doc_required')
-            .select('journal_entry_id')
-            .in('journal_entry_id', chunk)
-            .eq('company_id', companyId),
+          countUnderlagForJournalEntries(supabase, companyId, chunk.filter((id) => UUID_RE.test(id))).catch(() => null),
         ])
         // Soft-fail: keep the chunks that already succeeded.
-        if (entriesRes.error || docsRes.error || siRefRes.error || sipRefRes.error || exemptRes.error) break
-        const jeIdsWithDocs = new Set(
-          (docsRes.data ?? []).map((d) => d.journal_entry_id as string),
-        )
-        for (const si of (siRefRes.data ?? []) as unknown as {
-          registration_journal_entry_id: string | null
-          payment_journal_entry_id: string | null
-          document: { journal_entry_id: string | null } | null
-        }[]) {
-          if (!si.document?.journal_entry_id) continue // unanchored: not underlag
-          if (si.registration_journal_entry_id) jeIdsWithDocs.add(si.registration_journal_entry_id)
-          if (si.payment_journal_entry_id) jeIdsWithDocs.add(si.payment_journal_entry_id)
-        }
-        for (const sip of (sipRefRes.data ?? []) as unknown as {
-          journal_entry_id: string | null
-          supplier_invoice: {
-            document_id: string | null
-            document: { journal_entry_id: string | null } | null
-          } | null
-        }[]) {
-          if (sip.journal_entry_id && sip.supplier_invoice?.document?.journal_entry_id) {
-            jeIdsWithDocs.add(sip.journal_entry_id)
-          }
-        }
-        // Customer invoices pointing at the JE (registration link or payment
-        // row) back it under BFL 5 kap 7 §. On a failed lookup this chunk's
-        // verdict is UNKNOWN: without the references, 'missing' would be a
-        // false warning and 'has' a false pass, so the chunk gets no badges
-        // (the same degrade the reads above use) while the remaining chunks
-        // still get theirs.
-        let invoiceRefs: Map<string, string[]>
-        try {
-          invoiceRefs = await getInvoiceReferencesForJournalEntries(supabase, companyId, chunk)
-        } catch {
-          continue
-        }
-        for (const journalEntryId of invoiceRefs.keys()) jeIdsWithDocs.add(journalEntryId)
-        const exemptIds = new Set(
-          (exemptRes.data ?? []).map((e) => e.journal_entry_id as string),
-        )
+        if (entriesRes.error) break
+        if (!counted) continue
+        const jeIdsWithDocs = new Set([
+          ...Object.keys(counted.counts),
+          ...Object.keys(counted.invoice_references),
+        ])
+        const exemptIds = new Set(Object.keys(counted.no_doc_required))
         Object.assign(
           merged,
           computeJeUnderlagStatus(entriesRes.data ?? [], jeIdsWithDocs, exemptIds),
@@ -1655,27 +1693,6 @@ export default function TransactionsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companyId, warmKey, canAskAssistant])
 
-  async function fetchCategorySuggestions(txIds: string[]) {
-    if (txIds.length === 0) return
-    try {
-      const response = await fetch('/api/transactions/suggest-categories', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transaction_ids: txIds }),
-      })
-      if (!response.ok) throw new Error('Failed to fetch suggestions')
-      const data = await response.json()
-      if (data.template_suggestions) {
-        setTemplateSuggestions(data.template_suggestions)
-      }
-      if (data.salary_payouts) setSalaryPayouts(data.salary_payouts as Record<string, SalaryRunPayout>)
-      if (data.direct_booking) setDirectBooking(data.direct_booking as DirectBookingSettings)
-      if (data.assistant_reads) Object.assign(assistantReadsRef.current, data.assistant_reads)
-    } catch {
-      // Non-critical
-    }
-  }
-
   // The initial fetch waits for the app-wide year to restore. Fetching at
   // mount used to race the restore: an unscoped fetch painted the list, the
   // restore re-created fetchTransactions and re-ran this effect with a second
@@ -1714,11 +1731,24 @@ export default function TransactionsPage() {
     // they reset with them.
     setTransactions([])
     setSkvRows([])
-    setPagedThroughDate(null)
+    setWindowEdge(null)
+    windowSortRef.current = null
     setHasMore(false)
     pagedCountRef.current = 0
     fetchGenerationRef.current++
     skvFetchSeqRef.current++
+    // The same boundary for the suggestions: the batch in flight is cancelled
+    // here, before its answer can land, and the answers, the company's
+    // one-click switch and the asking start over for the new company.
+    suggestionRunRef.current?.controller.abort()
+    suggestionRunRef.current = null
+    setTemplateSuggestions({})
+    setSalaryPayouts({})
+    setSalaryRunsToBook({})
+    setDirectBooking(null)
+    setSuggestionsAsked(new Set())
+    setSuggestionReach(SUGGESTION_FIRST_REACH)
+    setSuggestionsStoppedIn(null)
   }
 
   // Fetch the page whenever the scope changes (mount, company switch, period
@@ -1845,17 +1875,130 @@ export default function TransactionsPage() {
     }
   }, [highlightId, mode, openMatchOnHighlight, skvRows, sourceFilter, transactions])
 
-  // Auto-fetch suggestions when transactions load
+  // Suggestions for the unbooked bank rows the list shows, in the order it
+  // shows them (lib/transactions/suggestion-batches.ts): one batch of the
+  // route's size at a time, each row once per company, only within the reach,
+  // never while the tab is hidden, and no further batch in a scope after a
+  // failed one (the rows answered so far keep their suggestions). Every
+  // answer is merged into what is there.
+  const suggestionShownIds = useMemo(
+    () => inboxOnScreen.flatMap((item) => (item.source === 'bank' && !exitingIds.has(item.data.id) ? [item.data.id] : [])),
+    [exitingIds, inboxOnScreen],
+  )
+  const suggestionBatchKey = useMemo(
+    () => nextSuggestionBatch(suggestionShownIds, suggestionsAsked, suggestionReach).join(','),
+    [suggestionReach, suggestionShownIds, suggestionsAsked],
+  )
+  // A batch belongs to the company, year and account the list showed when it
+  // was asked: a change of any of them cancels it, so its answer is never
+  // written under another. A search or a sort keeps the scope.
+  const suggestionScope = `${companyId ?? ''}|${periodBounds ? `${periodBounds.start}:${periodBounds.end}` : 'all'}|${effectiveSourceFilter}`
+  const tabVisible = useSyncExternalStore(subscribeTabVisibility, tabIsVisible, tabVisibleOnServer)
   useEffect(() => {
-    const uncatIds = transactions
-      .filter((t) => t.is_business === null)
-      .map((t) => t.id)
-      .slice(0, 50)
-    if (uncatIds.length > 0) {
-      fetchCategorySuggestions(uncatIds)
+    const running = suggestionRunRef.current
+    if (running && running.scope !== suggestionScope) {
+      running.controller.abort()
+      suggestionRunRef.current = null
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [transactions.length])
+    // One batch in flight: its answer changes the asked set, which runs this
+    // again for the next one, read from the list as it stands then. The set
+    // is a dependency of its own: when the reach moved while the batch was in
+    // flight, the next batch is already the one the key names, and the key
+    // stays the same string when the batch lands.
+    if (suggestionRunRef.current) return
+    if (!companyId || !tabVisible || !suggestionBatchKey || suggestionsStoppedIn === suggestionScope) return
+    const ids = suggestionBatchKey.split(',')
+    const scope = suggestionScope
+    const forgetsAtSend = suggestionForgetsRef.current
+    const controller = new AbortController()
+    suggestionRunRef.current = { scope, controller }
+    void (async () => {
+      let answer: SuggestCategoriesAnswer | null = null
+      try {
+        const response = await fetch('/api/transactions/suggest-categories', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transaction_ids: ids }),
+          signal: controller.signal,
+        })
+        if (response.ok) answer = (await response.json()) as SuggestCategoriesAnswer
+      } catch {
+        // Cancelled, or the network failed: told apart below.
+      }
+      if (controller.signal.aborted) return
+      suggestionRunRef.current = null
+      if (!answer) {
+        // Non-critical: the list books without a suggestion. Not asked again
+        // in this scope, so a failing route is never called in a loop.
+        setSuggestionsStoppedIn(scope)
+        return
+      }
+      const data = answer
+      if (data.template_suggestions) setTemplateSuggestions((prev) => ({ ...prev, ...data.template_suggestions }))
+      if (data.salary_payouts) {
+        // One leg, one row across batches too (mergeSalaryRunPayouts).
+        const rows = new Map(transactions.map((tx) => [tx.id, tx]))
+        setSalaryPayouts((prev) => mergeSalaryRunPayouts(prev, data.salary_payouts ?? {}, (id) => rows.get(id)))
+      }
+      if (data.salary_runs_to_book) setSalaryRunsToBook((prev) => ({ ...prev, ...data.salary_runs_to_book }))
+      if (data.direct_booking) setDirectBooking(data.direct_booking)
+      if (data.assistant_reads) Object.assign(assistantReadsRef.current, data.assistant_reads)
+      // A booking that made a verifikat while this batch was in flight may
+      // have changed its answers: they are shown, and its rows asked again.
+      const askedBeforeABooking = suggestionForgetsRef.current !== forgetsAtSend
+      setSuggestionsAsked((prev) => {
+        const next = new Set(prev)
+        if (!askedBeforeABooking) for (const id of ids) next.add(id)
+        return next
+      })
+    })()
+  }, [companyId, suggestionBatchKey, suggestionScope, suggestionsAsked, suggestionsStoppedIn, tabVisible, transactions])
+  // A booking that made a verifikat may teach a counterpart that changes
+  // what the rows near the person are offered: those rows (at most
+  // SUGGESTION_FIRST_REACH, forgetNearSuggestions) are asked for once more,
+  // through the same one-at-a-time batches. Called once per booking, and
+  // once for a whole batch booking. The count (suggestionForgetsRef) tells a
+  // batch in flight that it was asked before the booking.
+  function askNearSuggestionsAgain() {
+    suggestionForgetsRef.current++
+    setSuggestionsAsked((prev) => forgetNearSuggestions(prev, suggestionShownIds, suggestionReach))
+  }
+  // Leaving the page cancels the batch in flight.
+  useEffect(() => {
+    const run = suggestionRunRef
+    return () => {
+      run.current?.controller.abort()
+      run.current = null
+    }
+  }, [])
+  // The reach moves a batch further for each batch whose first row is on
+  // screen or above it (advanceSuggestionReach). Read on any scroll (the
+  // page panel scrolls, not the window), at most once a frame, and once when
+  // the list, the reach or the view changes.
+  useEffect(() => {
+    if (!suggestionReachMarker(suggestionShownIds, suggestionReach)) return
+    const reach = suggestionReach
+    const shown = suggestionShownIds
+    const reached = (rowId: string) => {
+      const row = document.querySelector(`[data-tx-id="${rowId}"]`)
+      return !!row && row.getBoundingClientRect().top < window.innerHeight
+    }
+    let frame = 0
+    const check = () => {
+      frame = 0
+      const next = advanceSuggestionReach(shown, reach, reached)
+      if (next !== reach) setSuggestionReach((current) => (current === reach ? next : current))
+    }
+    const onScroll = () => {
+      if (!frame) frame = window.requestAnimationFrame(check)
+    }
+    onScroll()
+    document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    return () => {
+      document.removeEventListener('scroll', onScroll, { capture: true })
+      if (frame) window.cancelAnimationFrame(frame)
+    }
+  }, [mode, suggestionReach, suggestionShownIds])
 
   const handleCategorize: CategorizeHandler = async (id, isBusiness, category, vatTreatment, accountOverride, templateId, inboxItemId, dimensions, vatAmount) => {
     const outcome = await runCategorize({ id, isBusiness, category, vatTreatment, accountOverride, templateId, inboxItemId, dimensions, vatAmount, confirmNoMatch: false })
@@ -1913,6 +2056,8 @@ export default function TransactionsPage() {
     undoneIdsRef.current.delete(id)
 
     setExitingIds((prev) => new Set(prev).add(id))
+    // A batch row leaves this to the batch, which asks once for all of them.
+    if (journalEntryCreated && !silent) askNearSuggestionsAgain()
 
     if (silent) {
       // No per-row toast: fall through to the delayed state patch below.
@@ -1989,6 +2134,22 @@ export default function TransactionsPage() {
     }, 350)
   }
 
+  // The question of one row's booking (filedVatConfirm), answered before the
+  // booking returns. A question still open is let go (answered no) first.
+  function askBookingQuestion(warnings: VoucherWarning[]): Promise<boolean> {
+    filedVatAnswerRef.current?.(false)
+    return new Promise((resolve) => {
+      filedVatAnswerRef.current = resolve
+      setFiledVatConfirm({ warnings })
+    })
+  }
+  function answerBookingQuestion(confirmed: boolean) {
+    const resolve = filedVatAnswerRef.current
+    filedVatAnswerRef.current = null
+    setFiledVatConfirm(null)
+    resolve?.(confirmed)
+  }
+
   async function runCategorize(args: {
     id: string
     isBusiness: boolean
@@ -2000,6 +2161,8 @@ export default function TransactionsPage() {
     templateId?: string
     /** A learned counterpart rule: the server books its stored lines. */
     counterpartyTemplateId?: string
+    /** A clearing record (a payout): the server books the record's own lines. */
+    clearingRef?: { proposer: string; ref: string }
     /** The suggestion the booking started from, recorded in suggestion_log. */
     proposalId?: string
     /** false: the row's one click; true: booked from Granska bokföring. Sent as review_shown. */
@@ -2017,6 +2180,8 @@ export default function TransactionsPage() {
     confirmForeignSellerVat?: boolean
     /** The person's answer to the filed-momsperiod warning: sent as confirm_filed_vat_period. */
     confirmFiledVatPeriod?: boolean
+    /** The warning codes the person confirmed (a row dated after today): sent as acknowledged_warnings. */
+    acknowledgedWarnings?: string[]
     // Set after the user confirms the booking-time duplicate warning. force
     // bypasses the guard; the bypass is bound to the reviewed candidate's
     // voucher (journal_entry_id), present on both a sibling-transaction and a
@@ -2039,7 +2204,7 @@ export default function TransactionsPage() {
     // state: a silent row the duplicate guard flagged, parked for the batch's
     // single confirmation and therefore neither booked nor failed.
   }): Promise<BatchCategorizeOutcome> {
-    const { id, isBusiness, category, vatTreatment, reverseChargeKind, accountOverride, templateId, counterpartyTemplateId, proposalId, reviewShown, inBulk, onReviewRequired, inboxItemId, dimensions, vatAmount, confirmNoMatch, confirmForeignSellerVat, confirmFiledVatPeriod, force, expectedDuplicateJournalEntryId, silent, narration } = args
+    const { id, isBusiness, category, vatTreatment, reverseChargeKind, accountOverride, templateId, counterpartyTemplateId, clearingRef, proposalId, reviewShown, inBulk, onReviewRequired, inboxItemId, dimensions, vatAmount, confirmNoMatch, confirmForeignSellerVat, confirmFiledVatPeriod, acknowledgedWarnings, force, expectedDuplicateJournalEntryId, silent, narration } = args
     try {
       setProcessingId(id)
       const response = await fetch(`/api/transactions/${id}/categorize`, {
@@ -2053,6 +2218,7 @@ export default function TransactionsPage() {
           account_override: accountOverride,
           template_id: templateId,
           ...(counterpartyTemplateId ? { counterparty_template_id: counterpartyTemplateId } : {}),
+          ...(clearingRef ? { clearing_ref: clearingRef } : {}),
           ...(proposalId ? { proposal_id: proposalId } : {}),
           ...(reviewShown !== undefined ? { review_shown: reviewShown } : {}),
           ...(inBulk ? { in_bulk: true } : {}),
@@ -2062,6 +2228,7 @@ export default function TransactionsPage() {
           ...(confirmNoMatch ? { confirm_no_match: true } : {}),
           ...(confirmForeignSellerVat ? { confirm_foreign_seller_vat: true } : {}),
           ...(confirmFiledVatPeriod ? { confirm_filed_vat_period: true } : {}),
+          ...(acknowledgedWarnings && acknowledgedWarnings.length > 0 ? { acknowledged_warnings: acknowledgedWarnings } : {}),
           ...(force && expectedDuplicateJournalEntryId
             ? { force: true, expected_duplicate_journal_entry_id: expectedDuplicateJournalEntryId }
             : {}),
@@ -2285,9 +2452,17 @@ export default function TransactionsPage() {
             setProcessingId(null)
             return { ok: false, journalEntryId: null, heldForFiledVat: true }
           }
-          setFiledVatConfirm({ warnings, retry })
           setProcessingId(null)
-          return { ok: false, journalEntryId: null }
+          if (!(await askBookingQuestion(warnings))) return { ok: false, journalEntryId: null }
+          return retry()
+        }
+        const voucherWarnings = silent ? null : voucherWarningsOfRefusal(result)
+        if (voucherWarnings) {
+          // A row dated after today: nothing was booked. "Bokför ändå" sends
+          // the same booking with the codes shown, and the server asks again.
+          setProcessingId(null)
+          if (!(await askBookingQuestion(voucherWarnings))) return { ok: false, journalEntryId: null }
+          return runCategorize({ ...args, acknowledgedWarnings: voucherWarnings.map((w) => w.code) })
         }
         if (
           !silent &&
@@ -2939,6 +3114,19 @@ export default function TransactionsPage() {
           }
           confirmed += (payload.data?.confirmed ?? []).length
           skipped += (payload.data?.skipped ?? []).length
+          // The server stopped part-way at a company switch in another tab:
+          // the rows it did not reach were not linked and the next chunk is
+          // not sent. The tab guard checks which company is active and
+          // raises its dialog.
+          if (payload.data?.stopped === ACTIVE_COMPANY_CHANGED) {
+            noteActiveCompanyChanged(payload.data.stopped)
+            toast({
+              title: t('review_confirm_failed'),
+              description: getErrorMessage({ error: { code: ACTIVE_COMPANY_CHANGED } }, { context: 'transaction' }),
+              variant: 'destructive',
+            })
+            return
+          }
         }
         toast({
           title: t('review_confirm_done_title', { count: confirmed }),
@@ -3051,7 +3239,20 @@ export default function TransactionsPage() {
     setHistoryFilter('ignored')
     setMode('history')
   }, [])
+  // The line is about the bank account the page is narrowed to, or names the accounts when none is.
+  const previousSystemAccountId = effectiveSourceFilter.startsWith('acct:') ? effectiveSourceFilter.slice(5) : null
+  // Every account, disabled ones too: the rows can sit on an account that is switched off.
+  const { cashAccounts: allCashAccounts } = useCashAccounts()
+  const previousSystemAccountNames = useMemo(
+    () => Object.fromEntries(allCashAccounts.map((a) => [a.id, `${a.name || t('source_account_fallback')} ${a.ledger_account}`])),
+    [allCashAccounts, t],
+  )
+  // A row moved to another bank account changes the per-account count, not the open-row count.
+  const [previousSystemRefresh, setPreviousSystemRefresh] = useState(0)
   const previousSystemNotice = usePreviousSystemRowsNotice({
+    cashAccountId: previousSystemAccountId,
+    accountNames: previousSystemAccountNames,
+    refreshKey: previousSystemRefresh,
     openRowCount: pendingRowCount,
     onMarked: handlePreviousSystemMarked,
     onShowIgnored: showIgnoredRows,
@@ -3132,6 +3333,16 @@ export default function TransactionsPage() {
     openSplitMatchDialog(tx, prefill)
   }
 
+  // The invoice in the match dialog is the wrong one: the picker, to search
+  // for the right one or tick several.
+  function handlePickAnotherFromMatchDialog() {
+    const tx = selectedTransaction
+    if (!tx) return
+    setMatchDialogOpen(false)
+    setMatchAlreadyBooked(null)
+    openInvoiceMatchPicker(tx)
+  }
+
   function openInvoiceMatchPicker(transaction: TransactionWithInvoice) {
     if (transaction.amount >= 0) {
       setInvoicePickerTransaction(transaction)
@@ -3176,6 +3387,7 @@ export default function TransactionsPage() {
     })
     await refreshTransactions()
     bankSelection.clear()
+    askNearSuggestionsAgain()
     setTimeout(() => {
       setExitingIds((prev) => {
         const next = new Set(prev)
@@ -3335,6 +3547,7 @@ export default function TransactionsPage() {
         ),
       )
       toast({ title: t('move_account_saved') })
+      setPreviousSystemRefresh((n) => n + 1)
       void refreshTransactions()
       return true
     } catch {
@@ -3540,36 +3753,9 @@ export default function TransactionsPage() {
     setSkvBulkSubmitting(true)
     setBatchProgress({ done: 0, total: ids.length })
 
-    const results: SkattekontoBatchRowResult[] = []
-    const CHUNK = 25
+    let results: SkattekontoBatchRowResult[] = []
     try {
-      for (let i = 0; i < ids.length; i += CHUNK) {
-        const chunk = ids.slice(i, i + CHUNK)
-        try {
-          const res = await fetch(
-            '/api/extensions/ext/skatteverket/skattekonto/transaktioner/bokfor-batch',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ ids: chunk }),
-            },
-          )
-          const json = await res.json()
-          if (res.ok) {
-            results.push(...(json.data as SkattekontoBatchResult).results)
-          } else {
-            const message = getErrorMessage(json, { statusCode: res.status })
-            for (const id of chunk) {
-              results.push({ id, ok: false, error_code: 'UNKNOWN', error_message: message })
-            }
-          }
-        } catch {
-          for (const id of chunk) {
-            results.push({ id, ok: false, error_code: 'UNKNOWN' })
-          }
-        }
-        setBatchProgress({ done: Math.min(i + CHUNK, ids.length), total: ids.length })
-      }
+      results = await bookSkattekontoRows(ids, (done) => setBatchProgress({ done, total: ids.length }))
     } finally {
       setBatchProgress(null)
       setSkvBulkSubmitting(false)
@@ -3601,46 +3787,7 @@ export default function TransactionsPage() {
       }, 350)
     }
     skvSelection.clear()
-
-    const succeeded = results.filter((r) => r.ok).length
-    const failures = results.filter((r) => !r.ok)
-    if (failures.length === 0) {
-      toast({
-        title: t('skv_bulk_done_title'),
-        description: t('skv_bulk_done_description', { count: succeeded }),
-      })
-    } else {
-      const codeCounts = new Map<string, number>()
-      for (const f of failures) {
-        const code = f.error_code ?? 'UNKNOWN'
-        codeCounts.set(code, (codeCounts.get(code) ?? 0) + 1)
-      }
-      const codeLabel = (code: string) =>
-        code === 'PERIOD_LOCKED'
-          ? t('skv_err_period_locked')
-          : code === 'NO_COUNTER_ACCOUNT'
-            ? t('skv_err_no_counter_account')
-            : code === 'ALREADY_BOOKED'
-              ? t('skv_err_already_booked')
-              : code === 'NOT_SETTLED'
-                ? t('skv_err_not_settled')
-                : code === 'COMMIT_FAILED'
-                  ? t('skv_err_commit_failed')
-                  : code === 'LEDGER_TWIN_EXISTS'
-                    ? t('skv_err_ledger_twin')
-                    : code === 'LEDGER_COVER_EXISTS'
-                      ? t('skv_err_ledger_cover')
-                      : code === 'LEDGER_DIRECT_EXISTS'
-                        ? t('skv_err_ledger_direct')
-                        : t('skv_err_other')
-      const parts = [t('skv_bulk_partial_ok', { count: succeeded })]
-      for (const [code, n] of codeCounts) parts.push(`${n} ${codeLabel(code)}`)
-      toast({
-        title: t('skv_bulk_partial_title'),
-        description: parts.join(', '),
-        variant: 'destructive',
-      })
-    }
+    toastSkvBulkOutcome(results)
   }
 
   function handleSkvMatched() {
@@ -3900,9 +4047,7 @@ export default function TransactionsPage() {
     // ignore stays allowed (a migrated backlog is exactly such rows, already
     // in the imported books), but the dialog says how many of them there
     // are so the choice is informed, not accidental.
-    const skvLikelyBusiness = skvIgnorable.filter(
-      (r) => r.booking_suggestion != null && r.match_suggestion == null,
-    ).length
+    const skvLikelyBusiness = skvBookableSelectedRows.length
     const body =
       bankIds.length > 0 && skvIds.length > 0
         ? t('batch_ignore_confirm_body_mixed')
@@ -4144,6 +4289,8 @@ export default function TransactionsPage() {
     // only rows that actually got one are undoable. A successful flag-flip
     // row (ok, null id) has no verifikat to reverse.
     const undoableIds = tally.undoableIds
+    // The rows that made a verifikat, once for the whole batch.
+    if (undoableIds.length > 0) askNearSuggestionsAgain()
     const undoAllAction =
       undoableIds.length > 0 ? (
         <ToastAction
@@ -4277,6 +4424,7 @@ export default function TransactionsPage() {
       setTemplatePickerOpen(false)
       setTemplatePickerUnderlag(null)
       stagePickedProposal(transaction.id, proposal)
+      forgetToBookRows()
       router.push(
         bookingScreenHref({ kind: 'transaction', transactionId: transaction.id, account: null, picked: true }, `/transactions${window.location.search}`),
       )
@@ -4299,8 +4447,11 @@ export default function TransactionsPage() {
   }
 
   // With the booking screen switched on, Bokför on a row opens the row there,
-  // as from Att bokföra and Hem: the screen offers the row's suggestion.
+  // as from Att bokföra and Hem: the screen offers the row's suggestion. Each
+  // door from here into the screen drops Att bokföra's cached rows first
+  // (forgetToBookRows): the screen steps through the rows open now.
   function openRowOnBookingScreen(transaction: TransactionWithInvoice) {
+    forgetToBookRows()
     router.push(bookingScreenHref({ kind: 'transaction', transactionId: transaction.id, account: null }, `/transactions${window.location.search}`))
   }
 
@@ -4309,11 +4460,9 @@ export default function TransactionsPage() {
   function bookProposal(transaction: TransactionWithInvoice) {
     const s = rowProposalFor(transaction)
     if (!s) return bookingScreen ? openRowOnBookingScreen(transaction) : openCategoryDialog(transaction)
-    // A decision the company already made (a rule, a settled counterpart, a
-    // sure read of a receipt) books from the row; Ångra sits on the toast.
-    // The company's switch and the rule's own say come first
-    // (lib/transactions/direct-booking.ts), and the server judges it again.
-    if (directBooking && !reviewRequired(s, directBooking)) return void bookDirect(transaction, s)
+    // Booked from the row (booksFromRow); Ångra sits on the toast, and the
+    // server judges it again.
+    if (booksFromRow(s)) return void bookDirect(transaction, s)
     if (bookingScreen) return openRowOnBookingScreen(transaction)
     openReview(transaction, s, false)
   }
@@ -4341,6 +4490,7 @@ export default function TransactionsPage() {
       accountOverride: body.account_override,
       templateId: body.template_id,
       counterpartyTemplateId: body.counterparty_template_id,
+      clearingRef: body.clearing_ref,
       proposalId: body.proposal_id,
       reviewShown: extras.reviewShown,
       onReviewRequired: extras.onReviewRequired,
@@ -4394,6 +4544,7 @@ export default function TransactionsPage() {
     // there (betalning, underlag and kontering on one page) instead of the
     // dialog.
     if (templatePickerTransaction && bookingScreen) {
+      forgetToBookRows()
       router.push(bookingScreenHref({ kind: 'transaction', transactionId: templatePickerTransaction.id, account: null }, `/transactions${window.location.search}`))
       return
     }
@@ -4413,12 +4564,17 @@ export default function TransactionsPage() {
   // from quickReview state: an in-dialog SEK-rate backfill lives only on the
   // enriched row, and the booking dialog stamps the settlement leg's FX
   // metadata from that row's exchange_rate.
-  function handleEditProposedLines(lines: ProposalLine[], transaction: TransactionWithInvoice) {
+  function handleEditProposedLines(
+    lines: ProposalLine[],
+    transaction: TransactionWithInvoice,
+    clearingRef: { proposer: string; ref: string } | null,
+  ) {
     setQuickReviewOpen(false)
     setBookingDialogTransaction(transaction)
     setBookingDialogTemplate(null)
     setBookingDialogAccount(null)
     setBookingDialogProposalLines(lines)
+    setBookingDialogClearingRef(clearingRef)
     // The review's own words for what this is: the edit view opens with the
     // business line already saying it, instead of an empty Radtext.
     setBookingDialogLineDescription(quickReview?.proposal.name_sv ?? null)
@@ -4432,6 +4588,7 @@ export default function TransactionsPage() {
     if (!templatePickerTransaction) return
     if (bookingScreen) {
       setTemplatePickerOpen(false)
+      forgetToBookRows()
       router.push(bookingScreenHref({ kind: 'transaction', transactionId: templatePickerTransaction.id, account: accountNumber }, `/transactions${window.location.search}`))
       return
     }
@@ -4490,6 +4647,7 @@ export default function TransactionsPage() {
     onSelectAccount: handlePickAccount,
   }
   const templatePickerSalaryPayout = templatePickerTransaction ? salaryPayoutFor(templatePickerTransaction) : undefined
+  const templatePickerSalaryToBook = templatePickerTransaction ? salaryRunToBookFor(templatePickerTransaction) : undefined
   // "Matcha mot befintlig verifikation" on a row a salary run pays out opens
   // with the run's verifikat picked, whichever door opened it.
   const matchVoucherSalaryPayout = matchVoucherTx ? salaryPayoutFor(matchVoucherTx) : undefined
@@ -4510,6 +4668,11 @@ export default function TransactionsPage() {
                 }}
               >
                 {t('dialog_match_salary_run', { period: templatePickerSalaryPayout.period })}
+              </button>
+            )}
+            {templatePickerSalaryToBook && (
+              <button type="button" className={QUIET_LINK_CLASS} onClick={() => openSalaryRun(templatePickerSalaryToBook)}>
+                {t('dialog_book_salary_run', { period: templatePickerSalaryToBook.period })}
               </button>
             )}
             <button type="button" className={QUIET_LINK_CLASS} onClick={handleManualBooking}>
@@ -4612,7 +4775,12 @@ export default function TransactionsPage() {
           onChange={handleModeChange}
           options={[
             // With Att bokföra in the menu the name means that list: this tab is the register's unbooked rows.
-            { value: 'inbox', label: t(bookingScreen ? 'mode_inbox_unbooked' : 'mode_inbox'), count: inboxScope.inScope },
+            // The count is not known until the rows are read: a 0 then would be a claim.
+            {
+              value: 'inbox',
+              label: t(bookingScreen ? 'mode_inbox_unbooked' : 'mode_inbox'),
+              count: isLoading || (loadFailure && transactions.length === 0) ? undefined : inboxScope.inScope,
+            },
             { value: 'history', label: t('mode_all') },
             // Review tab exists only while suggestions do (or while the user is
             // standing in it after emptying the list): a permanent third tab
@@ -4659,17 +4827,14 @@ export default function TransactionsPage() {
       {isLoading ? (
         // Same shape as loading.tsx and the list it resolves into: borderless
         // one-line 44px rows, not a boxed card with two-line rows.
-        <LateReveal>
-          {[1, 2, 3].map((i) => (
-            <div key={i} className="flex h-11 items-center justify-between gap-4 border-b-hairline">
-              <Skeleton className="h-3.5 w-48" />
-              <div className="flex items-center gap-6">
-                <Skeleton className="h-3.5 w-20" />
-                <Skeleton className="h-3.5 w-16" />
-              </div>
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={3}
+          columns={[
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-20', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailure && transactions.length === 0 ? (
         <LoadError title={t('load_failed_title')} onRetry={() => void fetchTransactions(true, true)} />
       ) : mode === 'review' ? (
@@ -4735,6 +4900,7 @@ export default function TransactionsPage() {
                     </span>
                     {selectedIds.size > 0 && (
                       <>
+                        {/* Opens the picker for the selection; nothing is booked on this click. */}
                         <Button onClick={() => setShowBatchSelector(true)} disabled={!canWrite} title={lockedTitle}>
                           {t('batch_book')}
                         </Button>
@@ -4802,13 +4968,19 @@ export default function TransactionsPage() {
                 On a phone (below sm) a row is its description, the amount and
                 Bokför: Datum, Kategori and Konto hide (the drawer shows them),
                 and so does the chooser that toggles them. */}
-            <div className="overflow-x-auto -mx-4 px-2 md:-mx-6 md:px-4">
+            {/* @container: a row's Bokför label fits itself to the table's width (TransactionInboxCard). */}
+            <div className="@container overflow-x-auto -mx-4 px-2 md:-mx-6 md:px-4">
               <table className="w-full border-collapse text-[13px]">
                 <thead>
                   <tr>
                     <th className={cn(TH_CLASS, 'w-7 !pl-0 !pr-2')} aria-hidden="true"></th>
                     {txColumns.has('date') && (
-                      <th className={cn(TH_CLASS, 'hidden !pl-0 sm:table-cell')}>{t('th_date')}</th>
+                      <SortableTh
+                        label={t('th_date')}
+                        direction={txSort.column === 'date' ? txSort.direction : null}
+                        onSort={() => toggleSort('date')}
+                        className="hidden !pl-0 sm:table-cell"
+                      />
                     )}
                     <th className={cn(TH_CLASS, 'w-full')}>{t('th_description')}</th>
                     {txColumns.has('category') && (
@@ -4818,7 +4990,13 @@ export default function TransactionsPage() {
                       <th className={cn(TH_CLASS, 'hidden sm:table-cell')}>{t('th_account')}</th>
                     )}
                     {txColumns.has('amount') && (
-                      <th className={cn(TH_CLASS, 'text-right')}>{t('th_amount')}</th>
+                      <SortableTh
+                        label={t('th_amount')}
+                        direction={txSort.column === 'amount' ? txSort.direction : null}
+                        onSort={() => toggleSort('amount')}
+                        className="text-right"
+                        align="right"
+                      />
                     )}
                     <th className={cn(TH_CLASS, 'text-right !pr-0')}>
                       {t('th_status')}
@@ -4858,7 +5036,7 @@ export default function TransactionsPage() {
                 {/* data-ph-mask: session replay masks every text node under it in one
                     lookup instead of walking up from each cell. */}
                 <tbody className="stagger-enter" data-ph-mask="">
-                  {inboxItems.map(item =>
+                  {inboxOnScreen.map(item =>
                     item.source === 'bank' ? (
                       <TransactionInboxCard
                         key={`bank-${item.data.id}`}
@@ -4896,6 +5074,8 @@ export default function TransactionsPage() {
                         onBookProposal={bookProposal}
                         onOpenBookingScreen={bookingScreen ? openRowOnBookingScreen : undefined}
                         salaryRunPeriod={salaryPayoutFor(item.data)?.period ?? null}
+                        salaryRunToBook={salaryRunToBookFor(item.data) ?? null}
+                        onOpenSalaryRun={openSalaryRun}
                         giroCounterparty={giroCounterpartyFor(item.data)}
                       />
                     ) : (
@@ -4914,18 +5094,26 @@ export default function TransactionsPage() {
                         onIgnore={handleSkvIgnore}
                         columns={txColumns}
                         accountLabel={tSkvCard('account_label', { account: skvAccount })}
+                        accountLogo="/logos/skatteverket_color.svg"
                       />
                     ),
                   )}
                 </tbody>
               </table>
             </div>
+            <ShowMoreFooter
+              shown={inboxShown}
+              total={inboxItems.length}
+              onMore={() => setInboxShown((count) => count + SHOW_MORE_STEP)}
+            />
           </div>
         )
       ) : (
         <TransactionHistoryList
           transactions={historyTransactions}
           skvRows={skvRowsInScope}
+          sort={txSort}
+          onSort={toggleSort}
           exitingIds={exitingIds}
           searchTerm={searchTerm}
           onClearSearch={() => setSearchTerm('')}
@@ -4947,6 +5135,8 @@ export default function TransactionsPage() {
           isLoadingMore={isLoadingMore}
           loadMoreFailed={loadMoreFailed}
           onLoadMore={loadMoreTransactions}
+          onLoadAll={loadAllTransactions}
+          isLoadingAll={isLoadingAll}
           giroCounterpartyFor={giroCounterpartyFor}
         />
       )}
@@ -5009,6 +5199,7 @@ export default function TransactionsPage() {
           onConfirm={handleConfirmInvoiceMatch}
           onLinkToExisting={handleLinkToExistingVoucher}
           onSplitAcrossInvoices={handleSplitFromMatchDialog}
+          onPickAnother={handlePickAnotherFromMatchDialog}
           alreadyBooked={matchAlreadyBooked && matchAlreadyBooked.transactionId === selectedTransaction?.id ? matchAlreadyBooked : null}
         />
       )}
@@ -5096,6 +5287,7 @@ export default function TransactionsPage() {
           preselectedTemplate={bookingDialogTemplate}
           proposalLines={bookingDialogProposalLines}
           proposalLineDescription={bookingDialogLineDescription}
+          proposalClearingRef={bookingDialogProposalLines ? bookingDialogClearingRef : null}
           preselectedAccount={bookingDialogAccount}
           onBooked={handleTransactionBooked}
           onUnderlagChange={handleUnderlagChanged}
@@ -5246,6 +5438,7 @@ export default function TransactionsPage() {
           onUnderlagChange={handleUnderlagChanged}
           onProposalChange={handleReviewProposalChange}
           activateOnBooking={quickReview ? activationFor(reviewChoices, quickReview.transaction.id, quickReview.proposal) : null}
+          paidOutSales={quickReview ? (templateSuggestions[quickReview.transaction.id] ?? []).some((p) => p.source === 'clearing') : false}
         />
       )}
 
@@ -5338,47 +5531,13 @@ export default function TransactionsPage() {
         />
       )}
 
-      {/* SKV bulk booking: one summary confirmation for the whole selection,
-          grouped by deterministic suggestion. Count-based: voucher numbers
-          are assigned atomically at commit. */}
       {skvBulkConfirmOpen && (
-        <ConfirmationDialog
-          open
-          onOpenChange={setSkvBulkConfirmOpen}
-          title={t('skv_bulk_title', { count: skvBookableSelectedRows.length })}
+        <SkattekontoBulkBookDialog
+          rows={skvBookableSelectedRows}
           isSubmitting={skvBulkSubmitting}
-          confirmLabel={t('skv_bulk_confirm')}
-          warningText={t('skv_bulk_warning', { count: skvBookableSelectedRows.length })}
+          onOpenChange={setSkvBulkConfirmOpen}
           onConfirm={handleSkvBulkConfirm}
-        >
-          <div className="space-y-2 py-2 text-sm">
-            {skvBulkGroups.map((group) => (
-              <div
-                key={`${group.account}|${group.label}`}
-                className="flex items-baseline justify-between gap-4"
-              >
-                <span className="min-w-0 truncate">
-                  {t('skv_bulk_group', {
-                    count: group.count,
-                    label: group.label,
-                    account: group.account,
-                  })}
-                </span>
-                <span className={cn('shrink-0 tabular-nums', group.sum > 0 && 'text-success')}>
-                  {group.sum > 0 ? '+' : ''}
-                  {formatCurrency(group.sum)}
-                </span>
-              </div>
-            ))}
-            <div className="flex items-baseline justify-between gap-4 border-t-hairline pt-2 font-medium">
-              <span>{t('skv_bulk_total', { count: skvBookableSelectedRows.length })}</span>
-              <span className="tabular-nums">
-                {skvBulkTotal > 0 ? '+' : ''}
-                {formatCurrency(skvBulkTotal)}
-              </span>
-            </div>
-          </div>
-        </ConfirmationDialog>
+        />
       )}
 
       {/* Prong B: match-against-supplier-invoice suggestion */}
@@ -5462,19 +5621,10 @@ export default function TransactionsPage() {
 
       {filedVatConfirm && <VoucherWarningsDialog
         warnings={filedVatConfirm.warnings}
-        processing={filedVatProcessing}
+        processing={false}
         cancelLabel={tCommon('cancel')}
-        onCancel={() => setFiledVatConfirm(null)}
-        onConfirm={async () => {
-          const retry = filedVatConfirm.retry
-          setFiledVatProcessing(true)
-          try {
-            await retry()
-          } finally {
-            setFiledVatProcessing(false)
-            setFiledVatConfirm(null)
-          }
-        }}
+        onCancel={() => answerBookingQuestion(false)}
+        onConfirm={() => answerBookingQuestion(true)}
       />}
 
       {batchFiledVatAsk && <VoucherWarningsDialog

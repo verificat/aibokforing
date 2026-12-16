@@ -19,6 +19,7 @@ import {
   operationLabel,
   registerBookedInvoiceBulkLine,
   registerBookedSupplierInvoiceBulkLine,
+  approvesInReview,
   rowConsentSentence,
   SINGLE_ACTION_WARNING_KEYS,
   singleActionWarning,
@@ -41,6 +42,13 @@ const tSv = pendingTranslator('sv')
 const svPending = sv.pending as unknown as Record<string, string>
 /** The Swedish sentence of a type's own key. */
 const svWarning = (type: string) => svPending[SINGLE_ACTION_WARNING_KEYS[type]]
+
+describe('singleActionWarning: an SIE import', () => {
+  it.each(['append', 'append_if_imported'])('says that %s only adds verifikat: no fiscal year and no ingående balans', (onExistingYear) => {
+    expect(singleActionWarning('import_sie', { on_existing_year: onExistingYear }, tSv)).toBe(svPending.warning_import_sie_append)
+    expect(singleActionWarning('import_sie', {}, tSv)).toBe(svPending.warning_import_sie)
+  })
+})
 
 describe('singleActionWarning: rules for automatic booking', () => {
   it("says what a supplier's rule lets through, and keeps the bank-line sentence for a bank-line rule", () => {
@@ -359,6 +367,17 @@ describe('complianceWarningOf', () => {
     ).toEqual({ kind: 'missing_underlag' })
   })
 
+  it("reads a salary payment's Swedish note on a paid or booked run as the warning the UI words in the viewer's language", () => {
+    // The staged note is this Swedish text (pinned in lib/operations/__tests__/salary-run-bank-payment.test.ts).
+    const note = sv.pending.warning_salary_unpaid
+    expect(
+      complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { compliance_warning: note } }),
+    ).toEqual({ kind: 'salary_unpaid' })
+    // An approved run stages no note, and the review says nothing.
+    expect(complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { total: 100 } })).toBeNull()
+    expect(looksSwedish(en.pending.warning_salary_unpaid)).toBe(false)
+  })
+
   it('reads invoice VAT explanations from the Swedish vat_warnings, never the English compliance_warning', () => {
     const preview = {
       compliance_warning: 'EU_CUSTOMER_SWEDISH_VAT: Swedish VAT on an EU customer.',
@@ -439,13 +458,15 @@ describe('keyed consequence sentences (crm#1367)', () => {
       pending: Record<string, string>
     }
 
-  it("reads the set-off's sentence from the user's language, in the dialog and the row", () => {
+  it("reads the set-off's sentence from the user's language; a booking is approved on its row", () => {
     const en = messages('en').pending
     const t = (key: string) => en[key] ?? key
     const sentence = singleActionWarning('book_counterparty_setoff', {}, t)
     expect(sentence).toBe(en.warning_book_counterparty_setoff)
     expect(sentence).toMatch(/^By clicking approve/)
-    expect(rowConsentSentence({ operation_type: 'book_counterparty_setoff', status: 'pending', risk_level: 'high', params: {} }, t)).toBe(sentence)
+    // The set-off books a verifikat: its review states the sentence, and its
+    // row approves it without opening the review first.
+    expect(rowConsentSentence({ operation_type: 'book_counterparty_setoff', status: 'pending', risk_level: 'high', params: {} }, t)).toBe('')
   })
 
   it('has every keyed sentence in both languages', () => {
@@ -459,10 +480,12 @@ describe('keyed consequence sentences (crm#1367)', () => {
 })
 
 /**
- * A high-tier approval opens a dialog whose sentence is the consent: what the
+ * A high-tier approval states its consent sentence beside the button: what the
  * approval books, sends or files. Eight high types once had none, so the
- * dialog and the Granskning row showed nothing (accounted#22). The list comes
- * from the tier table, so a new high type fails here until it has one.
+ * review and the Granskning row showed nothing (accounted#22). The list comes
+ * from the tier table, so a new high type fails here until it has one. The
+ * row reads it before the approval only where the approval is made in the
+ * review (approvesInReview); a booking is approved on its row.
  */
 describe('a consent sentence for every high-tier operation (accounted#22)', () => {
   const messages = (lang: 'sv' | 'en') =>
@@ -475,16 +498,27 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
   }
   const highTypes = PENDING_OPERATION_TYPES.filter((type) => OPERATION_RISK_TIERS[type] === 'high')
 
-  it('shows a sentence on the pending row and in the dialog of every high type, in both languages', () => {
+  it('has a sentence for every high type in both languages, read on the row where the review approves it', () => {
     expect(highTypes.length).toBeGreaterThan(50)
     for (const lang of ['sv', 'en'] as const) {
       const t = translator(lang)
-      const missing = highTypes.filter((type) => {
-        const row = rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'high', params: {} }, t)
-        return !row.trim() || singleActionWarning(type, {}, t) !== row
-      })
+      const missing = highTypes.filter((type) => !singleActionWarning(type, {}, t).trim())
       expect(missing, lang).toEqual([])
+      const wrongRow = highTypes.filter((type) => {
+        const row = rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'high', params: {} }, t)
+        const inReview = approvesInReview({ operation_type: type, risk_level: 'high' })
+        return row !== (inReview ? singleActionWarning(type, {}, t) : '')
+      })
+      expect(wrongRow, lang).toEqual([])
     }
+  })
+
+  it('approves a booking on its row and reviews first what cannot be taken back or changes a setting', () => {
+    expect(approvesInReview({ operation_type: 'create_voucher', risk_level: 'high' })).toBe(false)
+    expect(approvesInReview({ operation_type: 'bulk_book_transactions', risk_level: 'high' })).toBe(false)
+    expect(approvesInReview({ operation_type: 'send_invoice', risk_level: 'high' })).toBe(true)
+    expect(approvesInReview({ operation_type: 'update_company_tax_profile', risk_level: 'high' })).toBe(true)
+    expect(approvesInReview({ operation_type: 'categorize_transaction', risk_level: 'medium' })).toBe(false)
   })
 
   it('says what the filings and payroll approvals do, without dashes', () => {
@@ -511,7 +545,7 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
     }
   })
 
-  it('warns that a recurring schedule with auto_send emails every run, exactly when that raises it to high', () => {
+  it('warns that a recurring schedule with auto_send sends every run, exactly when that raises it to high', () => {
     for (const lang of ['sv', 'en'] as const) {
       const t = translator(lang)
       const expected = messages(lang).pending.warning_recurring_schedule_auto_send
@@ -520,12 +554,31 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
         expect(getRiskLevel(type, { auto_send: true })).toBe('high')
         expect(singleActionWarning(type, { auto_send: true }, t)).toBe(expected)
         expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'high', params: { auto_send: true } }, t)).toBe(expected)
-        // Without auto_send the schedule stays medium and its row shows nothing.
+        // Without auto_send the schedule stays medium: its row shows nothing,
+        // and the approval says what the schedule does, drafts only.
         expect(getRiskLevel(type, { auto_send: false })).toBe('medium')
-        expect(singleActionWarning(type, { auto_send: false }, t)).toBe('')
+        expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'medium', params: { auto_send: false } }, t)).toBe('')
+        const own = messages(lang).pending[`warning_${type}`]
+        expect(own).toBeTruthy()
+        expect(singleActionWarning(type, { auto_send: false }, t)).toBe(own)
       }
     }
-    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('mejlas till kunden')
+    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('utfärdas och skickas till kunden')
+  })
+
+  it("says that a change of a schedule's one-off lines alone is for its next invoice alone", () => {
+    for (const lang of ['sv', 'en'] as const) {
+      const { pending } = messages(lang)
+      const sentence = (params: Record<string, unknown>) => singleActionWarning('update_recurring_schedule', params, translator(lang))
+      expect(pending.warning_recurring_schedule_one_off).toBeTruthy()
+      expect(sentence({ schedule_id: 's-1', one_off_items: [], expected_generated_count: 4, expected_one_off_revision: 'a1' })).toBe(pending.warning_recurring_schedule_one_off)
+      // Beside other changes, both are said.
+      const too = pending.warning_recurring_schedule_one_off_too
+      expect(too).toBeTruthy()
+      expect(sentence({ schedule_id: 's-1', one_off_items: [], name: 'Hyra' })).toBe(`${pending.warning_update_recurring_schedule} ${too}`)
+      expect(sentence({ schedule_id: 's-1', one_off_items: [], auto_send: true })).toBe(`${pending.warning_recurring_schedule_auto_send} ${too}`)
+      expect(sentence({ schedule_id: 's-1', name: 'Hyra' })).toBe(pending.warning_update_recurring_schedule)
+    }
   })
 })
 

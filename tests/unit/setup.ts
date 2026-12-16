@@ -1,5 +1,26 @@
+import net from 'node:net'
 import { vi } from 'vitest'
 import { registerInitLoader } from '@/lib/initialized'
+
+// No unit test reaches the network: two read the live exchange rate, and timed
+// out whenever Riksbanken made the CI runner wait. A connection to any other
+// machine is refused at once, so the test that tries it stubs the call; a
+// server a test starts itself is on this one. This file runs before every test
+// file of a worker, and wraps the method once.
+type Connect = typeof net.Socket.prototype.connect
+const connect: Connect & { localOnly?: true } = net.Socket.prototype.connect
+if (!connect.localOnly) {
+  const localOnly = function (this: net.Socket, ...args: unknown[]) {
+    // (options) or (port, host); net.connect() hands either over as one array.
+    const [target, second] = (Array.isArray(args[0]) ? args[0] : args) as [unknown, unknown]
+    const host = typeof target === 'object' ? (target as { host?: unknown } | null)?.host : second
+    if (typeof host === 'string' && !['localhost', '127.0.0.1', '::1'].includes(host)) {
+      throw new Error(`No unit test reaches the network, and this one tried ${host}: stub the call (tests/unit/setup.ts)`)
+    }
+    return Reflect.apply(connect, this, args)
+  }
+  net.Socket.prototype.connect = Object.assign(localOnly as Connect, { localOnly: true as const })
+}
 
 // lib/init wires the core event handlers (event_log, webhooks, supplier
 // invoices) and loads every enabled extension. Under Next.js
@@ -32,3 +53,16 @@ vi.mock('@/lib/modules/package-gate', async (importOriginal) => {
 vi.mock('@/lib/permissions/shadow-writer', () => ({
   insertShadowRow: vi.fn(async () => {}),
 }))
+
+// The recipient-domain check (lib/email/recipient-domain.ts) asks DNS whether
+// an address's domain takes mail, from the invoice send staging and its
+// route. No unit test reaches the network: the check answers "unknown" (no
+// warning) unless a test sets vi.mocked(checkRecipientDomain); a test of the
+// check itself uses vi.importActual.
+vi.mock('@/lib/email/recipient-domain', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/email/recipient-domain')>()
+  return {
+    ...actual,
+    checkRecipientDomain: vi.fn(async (domain: string) => ({ domain, status: 'unknown' as const })),
+  }
+})

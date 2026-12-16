@@ -21,6 +21,7 @@ import type { PeriodStatusForDate } from '@/lib/core/bookkeeping/period-status'
 import { AGENT_REASON_ARG, splitAgentReason } from '@/lib/pending-operations/agent-reason'
 import { stagedAdvisories } from '@/lib/pending-operations/staged-advisories'
 import { insertStagedOperation, stagedRiskLevel } from '@/lib/pending-operations/stage'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 import {
   checkTransactionClaims,
   supersedeTransactionClaims,
@@ -38,9 +39,17 @@ import type {
 
 export type OperationStageBinding = NonNullable<OperationMcpBinding['stage']>
 
+/**
+ * The binding a write stages under: its MCP tool's, else its v1 door's own
+ * (types.ts v1Stage). Undefined for a read or a write that never stages.
+ */
+export function operationStageBinding(op: AnyOperation): OperationStageBinding | undefined {
+  return op.kind === 'write' ? (op.mcp?.stage ?? op.v1Stage) : undefined
+}
+
 export interface StagePlan {
   pendingType: PendingOperationType
-  title: string
+  title: StagedTitle
   params: Record<string, unknown>
   preview: Record<string, unknown>
   extras: OperationStageExtras
@@ -126,10 +135,10 @@ export async function stageOperation(
   actor: { type: PendingOperationActorType; id?: string | null; label?: string | null },
   options: { dryRun: boolean; previewToken?: string | null; agentReason?: string | null },
 ): Promise<StageOperationResult> {
-  const stage = op.mcp?.stage
-  if (op.kind !== 'write' || !stage) throw new Error(`operation ${op.id} has no staging binding`)
+  const stage = operationStageBinding(op)
+  if (!stage) throw new Error(`operation ${op.id} has no staging binding`)
 
-  const preview = await op.run(ctx, input, { dryRun: true })
+  const preview = await op.run({ ...ctx, forApproval: true }, input, { dryRun: true })
   if (!preview.ok) return { ok: false, outcome: preview }
   const previewData = preview.dryRun ? preview.preview : {}
   const plan = planStagedOperation(stage, input, previewData)

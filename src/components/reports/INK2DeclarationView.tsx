@@ -1,7 +1,8 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { useLocale } from 'next-intl'
+import Link from 'next/link'
+import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
 import { LoadError } from '@/components/ui/empty-state'
@@ -9,32 +10,38 @@ import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components
 import {
   ArrowDownTrayIcon,
   ExclamationCircleIcon,
-  ExclamationTriangleIcon,
 } from '@/components/icons'
 import {
   DeclarationRutaRow,
   formatWholeKronor,
 } from '@/components/reports/DeclarationRutaRow'
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
+import { Ink2ConfirmedFigures } from '@/components/reports/Ink2ConfirmedFigures'
+import { Ink2ShareSales } from '@/components/reports/Ink2ShareSales'
 import {
   ink2PensionTaxRows,
   ink2ResultRows,
   ink2sBuildingRows,
   ink2sDeficitRows,
   ink2sSchablonintaktRows,
+  ink2sShareSaleRows,
   ink2sSplitAdjustmentRows,
   type INK2Declaration,
 } from '@/lib/reports/ink2/types'
 import {
-  INK2R_RUTA_LABELS,
+  ink2rRutaLabel,
   INK2R_ASSET_CODES,
   INK2R_EQUITY_LIABILITY_CODES,
   INK2R_INCOME_CODES,
 } from '@/lib/reports/ink2/types'
 import { downloadFile, RENDERED_DOWNLOAD_TIMEOUT_MS } from '@/lib/browser/download-file'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { DeclarationWarnings } from '@/components/reports/DeclarationWarnings'
+import { Ink2OutsideFileNotice } from '@/components/reports/Ink2OutsideFileNotice'
+import { IncomeTaxSkatteverketStatus } from '@/components/reports/IncomeTaxSkatteverketStatus'
 
-export function INK2DeclarationView({ periodId }: { periodId: string }) {
+export function INK2DeclarationView({ periodId, ownerTaxHref = null }: { periodId: string; ownerTaxHref?: string | null }) {
+  const t = useTranslations('reports')
   const errorLocale = useLocale() as ErrorLocale
   // Fetch outcome tagged with the key it was requested under: switching
   // fiscal year discards stale responses instead of leaving last year's
@@ -125,8 +132,15 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
           "?" with the filing steps (Ink2FilingHelp) live in the top bar, so
           no second title block here; company and org.nr print on paper via
           ReportPrintHeader. A declaration that does not tie to the books has
-          no file: the reasons are the first warnings below. */}
+          no file: the reasons are the first warnings below. The owner's
+          K10 belongs with this declaration, so its underlag is one click
+          away in the same row where the company has it. */}
       <ReportExportMenu>
+        {ownerTaxHref && (
+          <Button variant="ghost" asChild>
+            <Link href={ownerTaxHref}>{t('ink2_k10_link')}</Link>
+          </Button>
+        )}
         <Button
           variant="outline"
           onClick={downloadSRU}
@@ -145,20 +159,11 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
       )}
 
       {/* Warnings */}
-      {data.warnings.length > 0 && (
-        <div className="flex items-start gap-2 px-1">
-          <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-attn" aria-hidden="true" />
-          <div className="space-y-1">
-            <p className="text-xs font-medium leading-5 text-attn">
-              {data.warnings.length}{' '}
-              {data.warnings.length === 1 ? 'varning' : 'varningar'}
-            </p>
-            {data.warnings.map((warning, i) => (
-              <p key={i} className="text-xs leading-5 text-muted-foreground">{warning}</p>
-            ))}
-          </div>
-        </div>
-      )}
+      <DeclarationWarnings warnings={data.warnings} companyInfo={data.companyInfo} />
+
+      {/* What Skatteverket has registered for the year (Inkomstdeklaration
+          2-4 API): nothing renders while that API is off here. */}
+      <IncomeTaxSkatteverketStatus periodId={periodId} />
 
       {/* Assets section */}
       <section>
@@ -179,7 +184,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -216,7 +221,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -253,7 +258,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -296,18 +301,23 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
             Här fylls bara de punkter som visas nedan i: årets resultat, de
             justeringar som sparats i bokslutet (nedskrivningar av finansiella
             tillgångar på 4.3b och utdelningar på 4.5b), schablonintäkten på
-            periodiseringsfonder (punkt 4.6a) och uppräkningen av återförda
-            fonder som sattes av före 2021 (punkt 4.6d). Schablonintäkten räknas
+            periodiseringsfonder (punkt 4.6a), uppräkningen av återförda
+            fonder som sattes av före 2021 (punkt 4.6d) och försäljningar av
+            aktier och andelar (punkt 4.7 a, b, e och f samt 4.8 a och c för en
+            handelsbolagsandel) efter vad företaget angett att det sålde.
+            Schablonintäkten räknas
             på fonderna vid årets ingång, även för brutet, förkortat och förlängt
             räkenskapsår. När en av dem inte kan räknas ut står det som en
             varning ovan. Punkt 4.14a är det underskott som angetts i
             bokslutet eller i underskottsregistret, det hämtas inte från förra
             årets deklaration. Med underskottsregistret står hela underskottet
             på 4.14a och de spärrade delarna på 4.14b och 4.14c; 4.14c tas
-            också upp i punkt 1.2. Övriga
-            punkter på INK2S och upplysningarna om årsredovisningen (biträde av
-            uppdragstagare, revision) ingår inte i SRU-filen: fyll i dem i
-            Skatteverkets e-tjänst.
+            också upp i punkt 1.2. Upplysningarna om årsredovisningen (biträde
+            av uppdragstagare, revision) tas med i SRU-filen när de är besvarade
+            i bokslutets skattesteg. Övriga punkter på INK2S ingår inte i
+            SRU-filen. Vid filöverföring ska hela deklarationen finnas i filen:
+            behöver deklarationen någon av dem lämnar du den i stället i
+            Skatteverkets e-tjänst Inkomstdeklaration 2, 3 och 4.
           </p>
           <Table>
             <TableHeader>
@@ -359,6 +369,9 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
               {ink2sSplitAdjustmentRows(data.ink2s).filter((row) => row.code === '4.6d').map((row) => (
                 <DeclarationRutaRow key={row.field} code={row.code} label={row.label} amount={row.amount} />
               ))}
+              {ink2sShareSaleRows(data.ink2s).map((row) => (
+                <DeclarationRutaRow key={row.field} code={row.code} label={row.label} amount={row.amount} />
+              ))}
               {ink2sBuildingRows(data.ink2s).map((row) => (
                 <DeclarationRutaRow key={row.field} code="4.9" label={row.label} amount={row.amount} />
               ))}
@@ -379,6 +392,22 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
               ))}
             </tfoot>
           </Table>
+          {(data.shareSales?.sales.length ?? 0) > 0 && (
+            <div className="mt-6 text-sm text-muted-foreground">
+              <Ink2ShareSales
+                periodId={data.fiscalYear.id}
+                shareSales={data.shareSales}
+                onSaved={() => setRetryKey((key) => key + 1)}
+              />
+            </div>
+          )}
+          <div className="mt-6 text-sm text-muted-foreground">
+            <Ink2ConfirmedFigures
+              periodId={data.fiscalYear.id}
+              figures={data.confirmedFigures}
+              onSaved={() => setRetryKey((key) => key + 1)}
+            />
+          </div>
           {ink2PensionTaxRows(data.ink2).length > 0 && (
             <Table className="mt-4">
               <TableBody>
@@ -389,6 +418,11 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
             </Table>
           )}
         </div>
+      </section>
+
+      {/* What the declaration can need that the file does not hold. */}
+      <section className="px-1 text-sm text-muted-foreground">
+        <Ink2OutsideFileNotice />
       </section>
     </div>
   )

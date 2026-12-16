@@ -19,10 +19,11 @@ import {
   readClientCredentials,
   type PresentedClient,
 } from '@/lib/auth/oauth-client-auth'
-import { partnerClientValue } from '@/lib/auth/oauth-partner-clients'
+import { partnerByraRateLimit, partnerClientValue } from '@/lib/auth/oauth-partner-clients'
 import { getActiveCompanyId } from '@/lib/company/context'
 import { isUuid } from '@/lib/invariants/uuid'
 import { createLogger } from '@/lib/logger'
+import { getByraMembership } from '@/lib/clients/fetch-client-overview'
 
 const ACCESS_TOKEN_TTL_SECONDS = 3600
 
@@ -47,8 +48,10 @@ const AGENT_PAUSED_DESCRIPTION =
  *   - authorization_code: exchange a PKCE-protected auth code for a fresh
  *     api_key (access_token) plus a refresh_token.
  *   - refresh_token: rotate both the refresh_token and the api_key. The
- *     api_key does not expire server-side until a refresh supersedes it;
- *     expires_in is a hint so clients refresh on a cadence.
+ *     api_key does not expire server-side until a refresh supersedes it or
+ *     the grant is revoked (in Settings, or by the client at
+ *     app/api/mcp-oauth/revoke); expires_in is a hint so clients refresh on
+ *     a cadence.
  *
  * A partner client that holds a secret authenticates on both grants
  * (lib/auth/oauth-client-auth.ts); every other client is public and sends
@@ -340,6 +343,23 @@ async function handleAuthorizationCodeGrant(params: URLSearchParams, presented: 
       { error: 'server_error', error_description: 'Failed to create API key' },
       { status: 500 }
     )
+  }
+
+  // A partner client may give the keys of its byrå users a per-minute limit of its own. Set once the key
+  // exists; a failed read or write leaves the column default, never a higher limit than the row says.
+  const rpm = await partnerByraRateLimit(supabase, storedClient).catch((e: unknown) => {
+    log.warn('partner rate limit lookup failed, default kept', { keyPrefix: prefix, message: e instanceof Error ? e.message : String(e) })
+    return null
+  })
+  const byra = rpm
+    ? await getByraMembership(supabase, payload.userId).catch((e: unknown) => {
+        log.warn('byrå membership read failed, partner limit not applied', { keyPrefix: prefix, message: e instanceof Error ? e.message : String(e) })
+        return null
+      })
+    : null
+  if (rpm && byra) {
+    const { error: rpmError } = await supabase.from('api_keys').update({ rate_limit_rpm: rpm }).eq('key_hash', hash)
+    if (rpmError) log.warn('partner rate limit not set on the new key', { keyPrefix: prefix, code: rpmError.code })
   }
 
   if (conflictingScope) {

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { AbsenceType } from './absence-types'
 import type { PayrollConfig } from './payroll-config'
 import { daysBetweenIso } from '@/lib/dates/iso'
 import { roundOre } from '@/lib/money'
@@ -9,6 +10,7 @@ import { scheduledHoursPerDay } from './work-schedule'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { isSwedishHolidayISO } from '@/lib/tax/swedish-holidays'
 import { CALENDAR_PRICED_ABSENCE_TYPES, FRANVARO_ABSENCE_TYPES } from './late-days'
+import { vacationWeekDates, type VacationWeekRow } from './register-vacation-days'
 
 /**
  * Derive payroll line items from per-day absence records.
@@ -113,16 +115,6 @@ import { CALENDAR_PRICED_ABSENCE_TYPES, FRANVARO_ABSENCE_TYPES } from './late-da
  * prices parental leave, unpaid leave and sick day 15+ per calendar day once
  * an episode exceeds five working days (lib/salary/calendar-leave.ts).
  */
-
-export type AbsenceType =
-  | 'sick'
-  | 'vab'
-  | 'parental'
-  | 'pregnancy'
-  | 'care_relative'
-  | 'study'
-  | 'unpaid_leave'
-  | 'other_leave'
 
 export interface AbsenceDay {
   absence_date: string // YYYY-MM-DD
@@ -449,8 +441,15 @@ export interface DeriveInput {
    *  how hourly sick pay differs. */
   salaryType?: 'monthly' | 'hourly'
   /** employees.hourly_rate. Required when salaryType is 'hourly' and the
-   *  period has sick rows. */
+   *  period has sick rows, unless amountsUnused. */
   hourlyRate?: number | null
+  /**
+   * The caller reads the counts, the flags, the qualifying hours and how the
+   * rows split at the 120-day cap, never the amounts: a run whose pay lines
+   * are given (external-pay-lines.ts) has its absence money sent. Hourly
+   * sick rows without a timlön then price 0 instead of refusing.
+   */
+  amountsUnused?: boolean
   payrollConfig: PayrollConfig
   /** Absence rows in the pay period being calculated. */
   periodDays: AbsenceDay[]
@@ -621,8 +620,9 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
 
     // Hourly pay prices each sick row by its own hours. Without a timlön or
     // without the hours the sjuklön would silently be 0 kr, so refuse.
-    const hourlyWage = hourlyPay ? Number(input.hourlyRate) : 0
-    if (hourlyPay && !(Number.isFinite(hourlyWage) && hourlyWage > 0)) {
+    const givenWage = hourlyPay ? Number(input.hourlyRate) : 0
+    const hourlyWage = Number.isFinite(givenWage) ? givenWage : 0
+    if (hourlyPay && !input.amountsUnused && !(hourlyWage > 0)) {
       throw new AbsenceInputError(
         'Timlön saknas: sjuklön för en timavlönad beräknas på timlönen. Ange timlön på den anställde och beräkna om.',
       )
@@ -1154,6 +1154,51 @@ export async function loadRunAbsence(
 }
 
 /**
+ * The other rows that counting vacation from the calendar needs, per employee
+ * (register-vacation-days.ts vacationWeekDates): the rest of a week two runs
+ * share, and what an earlier run read on the date of a late day. Which of
+ * them the run itself reads is loadRunAbsence's answer; these only complete
+ * the week. Nobody needs them, no read.
+ */
+export async function loadVacationWeekRows(
+  supabase: SupabaseClient,
+  args: {
+    companyId: string
+    employees: ReadonlyArray<{ id: string; workdaysPerWeek: number | null | undefined }>
+    absence: ReadonlyMap<string, Pick<EmployeeAbsenceRows, 'periodDays' | 'lateDays'>>
+  },
+): Promise<Map<string, VacationWeekRow[]>> {
+  const byEmployee = new Map<string, VacationWeekRow[]>()
+  const datesByEmployee = new Map<string, Set<string>>()
+  for (const employee of args.employees) {
+    const rows = args.absence.get(employee.id)
+    const dates = rows ? vacationWeekDates(rows, employee.workdaysPerWeek) : []
+    if (dates.length > 0) datesByEmployee.set(employee.id, new Set(dates))
+  }
+  if (datesByEmployee.size === 0) return byEmployee
+  const loaded = await fetchAllRows<VacationWeekRow & { employee_id: string }>(({ from, to }) =>
+    supabase
+      .from('salary_absence_days')
+      .select('employee_id, absence_date, absence_type, hours, carried_to_run_id, created_at')
+      .eq('company_id', args.companyId)
+      .in('employee_id', [...datesByEmployee.keys()])
+      .in('absence_date', [...new Set([...datesByEmployee.values()].flatMap((dates) => [...dates]))].sort())
+      // Unique together: a total order for paging.
+      .order('employee_id')
+      .order('absence_date')
+      .order('absence_type')
+      .range(from, to),
+  )
+  for (const { employee_id, ...row } of loaded) {
+    if (!datesByEmployee.get(employee_id)?.has(row.absence_date)) continue
+    const list = byEmployee.get(employee_id)
+    if (list) list.push(row)
+    else byEmployee.set(employee_id, [row])
+  }
+  return byEmployee
+}
+
+/**
  * Why the late days among `rows` cannot be priced as the run's own days, in
  * Swedish for the person running payroll, or null when they can. Two cases
  * the engine has no state for, refused by name rather than priced wrong:
@@ -1233,6 +1278,11 @@ export function deriveEmployeeAbsence(params: {
   salaryType?: 'monthly' | 'hourly'
   /** See DeriveInput.hourlyRate. */
   hourlyRate?: number | null
+  /**
+   * See DeriveInput.amountsUnused. A late day is then no refusal either:
+   * nothing is repriced, the other system sent the money.
+   */
+  amountsUnused?: boolean
   payrollConfig: PayrollConfig
   periodStart: string
   periodEnd: string
@@ -1250,7 +1300,7 @@ export function deriveEmployeeAbsence(params: {
   calculationPolicy?: SalaryCalculationPolicy
 }): DeriveResult {
   const rows = params.rows ?? NO_ABSENCE
-  const lateRefusal = lateAbsenceRefusal(rows, {
+  const lateRefusal = params.amountsUnused ? null : lateAbsenceRefusal(rows, {
     calendarLongLeave: params.calculationPolicy?.long_leave === 'calendar_after_five_workdays',
     workdaysPerWeek: params.workdaysPerWeek,
     noDeduction: params.salaryType === 'hourly' ? 'hourly' : params.monthlySalary > 0 ? null : 'no_salary',
@@ -1260,6 +1310,7 @@ export function deriveEmployeeAbsence(params: {
     monthlySalary: params.monthlySalary,
     salaryType: params.salaryType,
     hourlyRate: params.hourlyRate,
+    amountsUnused: params.amountsUnused,
     payrollConfig: params.payrollConfig,
     periodDays: rows.periodDays,
     lookbackSickDates: rows.lookbackSickDays.map(r => r.absence_date),

@@ -33,6 +33,8 @@ import {
 } from '@/components/icons'
 import type { VatPeriodType } from '@/types'
 import { formatRedovisare, formatRedovisningsperiod } from '@/lib/skatteverket/format'
+import { readVatFilings, vatFilingAfterLock, type VatFiling, type VatLock } from '@/lib/skatteverket/inlamnat'
+import { kontrollErrorCount, readKontrollResultat, type SkvKontroll } from '@/lib/skatteverket/kontroll'
 import { FilingIdentityError } from '@/lib/invariants/org-number'
 import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
@@ -64,13 +66,12 @@ const AUTH_RECONNECT_CODES = new Set([
   'MISSING_SCOPE',
 ])
 
-// Shape per Skatteverket Momsdeklaration v1.0.24 RAML
-// (kontrollResultat.resultat[].{kod, status, beskrivning})
-interface KontrollResult {
-  kod: string
-  status: 'ERROR' | 'WARNING'
-  beskrivning: string
-}
+/** When Skatteverket recorded the filing, in Swedish time: `2026-07-01 10:00`. */
+const FILED_AT_FORMAT = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm',
+  dateStyle: 'short',
+  timeStyle: 'short',
+})
 
 interface SkatteverketPanelProps {
   periodType: VatPeriodType
@@ -196,18 +197,16 @@ function SkatteverketPanelInner({
   const effectiveYear = periodType === 'yearly' && fiscalYearEnd ? fiscalYearEnd.year : year
   const hasSkvCapability = useCapability(CAPABILITY.skatteverket)
   const tSigning = useTranslations('skv_signing')
+  const tKontroll = useTranslations('skv_kontroll')
   const { canWrite, lockedTitle } = useViewerLock()
   const { dialogProps, confirm } = useDestructiveConfirm()
   const [status, setStatus] = useState<SkatteverketStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [actionLoading, setActionLoading] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
-  const [kontroller, setKontroller] = useState<KontrollResult[]>([])
+  const [kontroller, setKontroller] = useState<SkvKontroll[]>([])
   const [signeringslank, setSigneringslank] = useState<string | null>(null)
-  const [submitted, setSubmitted] = useState<{
-    kvittensnummer?: string
-    tidpunkt?: string
-  } | null>(null)
+  const [submitted, setSubmitted] = useState<VatFiling | null>(null)
 
   // Per-period SKV state resets when the picker changes (render-phase
   // adjustment): a signing link, kvittens, or kontrollresultat fetched for
@@ -337,9 +336,17 @@ function SkatteverketPanelInner({
       if (applyApiError(result)) {
         // surfaced + status updated; nothing more to do
       } else {
-        const controls: KontrollResult[] = result.data?.kontrollResultat?.resultat || []
+        const kontroll = readKontrollResultat(result.data)
+        const controls = kontroll?.resultat ?? []
         setKontroller(controls)
-        if (controls.length === 0) {
+        const errorCount = kontrollErrorCount(kontroll)
+        if (errorCount > 0) {
+          setNotice({ kind: 'error', text: `${errorCount} valideringsfel hittades` })
+        } else if (controls.length > 0) {
+          // Rimlighetskontroller only: shown in the list below, and the
+          // declaration can still be signed (Tjänstebeskrivning 4.1.1.6).
+          setNotice({ kind: 'info', text: tKontroll('warnings_only') })
+        } else {
           // SKV's OK only confirms arithmetic: it does NOT confirm that the
           // declaration is materially correct. We say so explicitly so the
           // user doesn't read this as a green light for actual filing.
@@ -349,16 +356,6 @@ function SkatteverketPanelInner({
               'Skatteverket har inga tekniska invändningar mot deklarationen. ' +
               'Kontrollera siffrorna i förhandsgranskningen innan du skickar in.',
           })
-        } else {
-          const errors = controls.filter(k => k.status === 'ERROR')
-          if (errors.length > 0) {
-            setNotice({ kind: 'error', text: `${errors.length} valideringsfel hittades` })
-          } else {
-            setNotice({
-              kind: 'success',
-              text: 'Skatteverket har inga tekniska invändningar (med varningar)',
-            })
-          }
         }
       }
     } catch {
@@ -390,15 +387,15 @@ function SkatteverketPanelInner({
       if (applyApiError(result)) {
         // surfaced + status updated; nothing more to do
       } else {
-        const controls: KontrollResult[] = result.data?.kontrollResultat?.resultat || []
-        setKontroller(controls)
-        const errors = controls.filter(k => k.status === 'ERROR')
-        if (errors.length === 0) {
+        const kontroll = readKontrollResultat(result.data)
+        setKontroller(kontroll?.resultat ?? [])
+        const errorCount = kontrollErrorCount(kontroll)
+        if (errorCount === 0) {
           setNotice({ kind: 'success', text: 'Utkast sparat i Eget utrymme hos Skatteverket' })
         } else {
           setNotice({
             kind: 'error',
-            text: `Utkastet sparades men har ${errors.length} valideringsfel`,
+            text: `Utkastet sparades men har ${errorCount} valideringsfel`,
           })
         }
       }
@@ -457,7 +454,9 @@ function SkatteverketPanelInner({
    * returns the signing link. Stage-aware failures come back with a `stage`
    * discriminator: `validation` stopped before anything was written at SKV,
    * `lock` with `draft_saved` means the draft survives in Eget utrymme and
-   * only the lock step needs a retry (available under Fler åtgärder).
+   * only the lock step needs a retry (available under Fler åtgärder), and
+   * `lock` with `locked_without_link` that the draft is locked at Skatteverket
+   * but no signing link came back.
    */
   const handleSubmit = async () => {
     if (localBlocked) {
@@ -481,8 +480,7 @@ function SkatteverketPanelInner({
       const result = await res.json()
 
       if (res.ok && result.data?.signeringsLank) {
-        const controls: KontrollResult[] = result.data?.kontrollResultat?.resultat || []
-        setKontroller(controls)
+        setKontroller(readKontrollResultat(result.data)?.resultat ?? [])
         setSigneringslank(result.data.signeringsLank)
         setNotice({
           kind: 'success',
@@ -494,13 +492,18 @@ function SkatteverketPanelInner({
       }
 
       if (result.stage) {
-        const controls: KontrollResult[] = result.kontrollResultat?.resultat || []
+        const controls = readKontrollResultat(result)?.resultat ?? []
         if (controls.length > 0) setKontroller(controls)
         if (result.stage === 'validation') {
           setNotice({
             kind: 'error',
             text: getErrorMessage(result, { fallback: 'Skatteverket hittade valideringsfel i deklarationen.' }),
           })
+        } else if (result.stage === 'lock' && result.locked_without_link) {
+          // Locked at Skatteverket without a signing link: the server's
+          // sentence says where to sign, or to unlock and send again. A retry
+          // of the lock alone would meet the lock.
+          setNotice({ kind: 'error', text: getErrorMessage(result, { fallback: tSigning('locked_without_link') }) })
         } else if (result.stage === 'lock' && result.draft_saved) {
           // The server's sentence says what Skatteverket answered to the
           // lock; how to retry the lock alone is this panel's own.
@@ -575,15 +578,27 @@ function SkatteverketPanelInner({
           await getRedovisare()
         )}&redovisningsperiod=${getRedovisningsperiod()}&periodType=${periodType}&year=${effectiveYear}&period=${period}`
       )
-      const result = await res.json()
-      if (applyApiError(result)) {
+      const result = (await res.json()) as { error?: unknown; code?: string; data?: unknown; lock?: VatLock }
+      // Skatteverket lists every filing of the period. With a declaration
+      // locked for signing, only one filed after the lock is its signature:
+      // the others are what a correction corrects (lib/skatteverket/inlamnat.ts).
+      const failed = applyApiError(result)
+      const filings = failed ? [] : readVatFilings(result.data ?? null)
+      const filed = result.lock ? vatFilingAfterLock(filings, result.lock) : (filings[0] ?? null)
+      if (failed) {
         // surfaced + status updated; nothing more to do
-      } else if (result.data) {
-        setSubmitted(result.data)
-        setNotice({ kind: 'success', text: 'Deklarationen har lämnats in' })
+      } else if (filed) {
+        setSubmitted(filed)
+        setSigneringslank(null)
+        setNotice({ kind: 'success', text: tSigning('filed_notice') })
+        onFilingConfirmed?.()
+      } else if (filings.length > 0) {
+        // The period is filed, but not the declaration waiting for its
+        // signature: its link stays, and so does the check on return.
+        if (!silent) setNotice({ kind: 'info', text: tSigning('earlier_filing_only') })
         onFilingConfirmed?.()
       } else if (!silent) {
-        setNotice({ kind: 'info', text: 'Ingen inlämnad deklaration hittades för denna period' })
+        setNotice({ kind: 'info', text: tSigning('not_found') })
       }
     } catch (err) {
       const notice = redovisareNotice(err)
@@ -595,7 +610,7 @@ function SkatteverketPanelInner({
     } finally {
       setActionLoading(null)
     }
-  }, [applyApiError, getRedovisare, getRedovisningsperiod, periodType, effectiveYear, period, onFilingConfirmed])
+  }, [applyApiError, getRedovisare, getRedovisningsperiod, periodType, effectiveYear, period, onFilingConfirmed, tSigning])
 
   // While a signing link is outstanding, re-check submission status when the
   // user returns to this tab: signing happens on Skatteverket's site, so the
@@ -621,9 +636,13 @@ function SkatteverketPanelInner({
     let ignore = false
     fetch(`/api/extensions/ext/skatteverket/declaration/signing?redovisningsperiod=${storedStatePeriod}`)
       .then((res) => (res.ok ? res.json() : null))
-      .then((json: { data?: { signeringsLank?: unknown } | null } | null) => {
+      .then((json: { data?: { signeringsLank?: unknown } | null; expired?: unknown } | null) => {
+        if (ignore) return
         const link = json?.data?.signeringsLank
-        if (!ignore && typeof link === 'string') setSigneringslank((current) => current ?? link)
+        if (typeof link === 'string') setSigneringslank((current) => current ?? link)
+        // Skatteverket deleted the locked draft unsigned after 30 days: its
+        // link leads nowhere, and the declaration is sent again from here.
+        else if (json?.expired) setNotice((current) => current ?? { kind: 'info', text: tSigning('draft_expired_notice') })
       })
       .catch(() => {
         // Best effort: without the stored state the panel shows what it did before.
@@ -631,7 +650,7 @@ function SkatteverketPanelInner({
     return () => {
       ignore = true
     }
-  }, [hasSkvCapability, storedStatePeriod])
+  }, [hasSkvCapability, storedStatePeriod, tSigning])
 
   const handleDeleteDraft = async () => {
     setActionLoading('delete')
@@ -1068,11 +1087,11 @@ function SkatteverketPanelInner({
             12), never a green box. */}
         {submitted && (
           <p role="status" className="text-[13px] leading-5 text-muted-foreground tabular-nums">
-            Inlämnad
-            {submitted.tidpunkt && ` ${new Date(submitted.tidpunkt).toLocaleString('sv-SE')}`}
+            {tSigning('filed')}
+            {submitted.filedAt && ` ${FILED_AT_FORMAT.format(new Date(submitted.filedAt))}`}
             {submitted.kvittensnummer && (
               <>
-                {' · kvittens '}
+                {` · ${tSigning('kvittens_label')} `}
                 <span className="font-mono">{submitted.kvittensnummer}</span>
               </>
             )}

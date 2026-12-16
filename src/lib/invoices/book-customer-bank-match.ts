@@ -46,7 +46,7 @@ import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
 import { cashPartialBlockReason } from '@/lib/bookkeeping/booking-mode'
 import { cancelOrphanedPaymentEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
 import { AccountsNotInChartError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { invoicePaymentBusinessEvent, type InvoicePaymentPostingContext } from '@/lib/bookkeeping/invoice-business-events'
 import { buildInvoiceCashLines, createInvoiceCashEntry } from '@/lib/bookkeeping/invoice-entries'
@@ -244,7 +244,7 @@ export async function bookCustomerBankMatch(
 
   const { data: invoiceRow, error: fetchInvError } = await supabase
     .from('invoices')
-    .select('*, customer:customers(*), items:invoice_items(*), credit_notes:invoices!credited_invoice_id(id, status, creation_complete)')
+    .select('*, customer:customers(*), items:invoice_items(*), credit_notes:invoices!credited_invoice_id(id, status, creation_complete, total)')
     .eq('id', invoiceId)
     .eq('company_id', companyId)
     .single()
@@ -389,7 +389,7 @@ export async function bookCustomerBankMatch(
 
   // One open period for every booking shape: the cash builder alone returns
   // null for a closed one, which could only be reported as a generic failure.
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, transaction.date)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, transaction.date)
   if (!fiscalPeriodId) {
     return { ok: false, code: 'INVOICE_PAID_NO_FISCAL_PERIOD', details: { payment_date: transaction.date } }
   }
@@ -687,14 +687,19 @@ export async function bookCustomerBankMatch(
     await cancelPaymentEntry(paymentEntryId, explanation)
   }
 
-  // Optimistic lock: the invoice must still be in a matchable state.
-  const { data: updatedRows, error: updateInvError } = await supabase
+  // Optimistic lock: the invoice must still be in a matchable state, and its
+  // remaining_amount still the one the plan read (a partial credit or another
+  // payment in between would otherwise be overwritten by a stale remainder).
+  let invoiceUpdate = supabase
     .from('invoices')
     .update({ status: newStatus, paid_at: paidAt, paid_amount: newPaidAmount, remaining_amount: newRemaining })
     .eq('id', invoiceId)
     .eq('company_id', companyId)
     .in('status', [...MATCHABLE_INVOICE_STATUSES])
-    .select('id')
+  if (typeof invoice.remaining_amount === 'number') {
+    invoiceUpdate = invoiceUpdate.eq('remaining_amount', invoice.remaining_amount)
+  }
+  const { data: updatedRows, error: updateInvError } = await invoiceUpdate.select('id')
 
   if (updateInvError) {
     log.error('failed to update invoice status', updateInvError)

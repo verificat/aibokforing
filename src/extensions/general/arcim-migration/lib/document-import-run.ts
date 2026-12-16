@@ -33,6 +33,10 @@
  * continues a run its tab left silent (document-import-continuation.ts), one
  * driver at a time: whoever answered the latest slice keeps driving, and the
  * other side takes over only once the run has stalled.
+ *
+ * The server also starts a run of its own when a register job finished and
+ * no run followed it (queuedDocumentImportRun): the first slice used to wait
+ * for a tab on the result step, and a closed tab meant no run at all.
  */
 
 import type { ExtensionSettings } from '@/lib/extensions/types'
@@ -42,6 +46,34 @@ import type { ImportDocumentsResult, UnreachableAttachmentSource } from './impor
 export const DOCUMENT_IMPORT_RUN_KEY = 'document_import_run'
 
 const MAX_UNMATCHED_SAMPLES = 20
+
+/** The most failed files a slice, a run or the page names; the count goes on past it. */
+export const MAX_FAILED_SAMPLES = 100
+
+/** One file counted in `failed`: what it belongs to, in the provider's own numbering. */
+export interface FailedUnderlagSample {
+  /** The provider attachment id. */
+  uploadId: string
+  /**
+   * voucher: a file on a verifikat (also a supplier invoice's file, by the
+   * verifikat that booked it). supplier_invoice: a supplier invoice's file
+   * whose verifikat could not be read. customer_invoice: a customer
+   * invoice's own PDF.
+   */
+  kind: 'voucher' | 'supplier_invoice' | 'customer_invoice'
+  /** The verifikat's series and number, or the invoice number, as the provider shows it. */
+  label: string
+  /** The verifikat's date (YYYY-MM-DD) when known, else ''. */
+  date: string
+  /** The verifikat here the file was meant for, when known. */
+  journalEntryId: string | null
+  /**
+   * A customer invoice copy the provider will not hand out
+   * (customer-invoice-copy-refusals.ts): asking again does not bring it, so
+   * the page says to keep it from the provider. Absent on every other file.
+   */
+  refused?: true
+}
 
 /** Who answered the latest slice: the tab's chain, or the server's continuation. */
 export type DocumentImportRunDriver = 'browser' | 'server'
@@ -70,6 +102,12 @@ export interface DocumentImportRunSummary {
   lockedPeriods: string[]
   /** The first unmatched files, for support to name the verifikat. */
   unmatchedSamples: ImportDocumentsResult['unmatchedSamples']
+  /**
+   * The files behind `failed`, up to MAX_FAILED_SAMPLES, so the page names
+   * which verifikat or invoice still lacks its file. Absent on summaries
+   * stored before it existed.
+   */
+  failedSamples?: FailedUnderlagSample[]
   unreachableSources: UnreachableAttachmentSource[]
   /** Where the next slice of an unfinished run continues; null once complete. */
   nextCursor: string | null
@@ -93,6 +131,12 @@ export interface DocumentImportRunSummary {
   serverFailures?: number
   /** The server tries again no earlier than this after a failed attempt. */
   serverRetryAt?: string
+  /**
+   * Imported verifikat without a file, counted once after a run that finished
+   * without access to them (vouchers-without-files.ts); negative when the
+   * count failed. A slice's fold leaves it out, so a new run starts without one.
+   */
+  vouchersWithoutFiles?: number
 }
 
 /** Who folds a slice in, against which connection, and for which run. */
@@ -211,6 +255,7 @@ export function foldDocumentImportSlice(
       0,
       MAX_UNMATCHED_SAMPLES,
     ),
+    failedSamples: [...(base?.failedSamples ?? []), ...slice.failedSamples].slice(0, MAX_FAILED_SAMPLES),
     unreachableSources: [...unreachableByScope.values()],
     nextCursor: slice.partial ? slice.nextCursor : null,
     // A slice that answered got through: the connection works again.
@@ -250,6 +295,7 @@ export function markDocumentImportNeedsReconnect(
     locked: 0,
     lockedPeriods: [],
     unmatchedSamples: [],
+    failedSamples: [],
     unreachableSources: [],
     nextCursor: null,
     needsReconnect: true,
@@ -278,6 +324,7 @@ function isDocumentImportRunSummary(value: unknown): value is DocumentImportRunS
     COUNT_FIELDS.every((field) => typeof summary[field] === 'number') &&
     Array.isArray(summary.lockedPeriods) &&
     Array.isArray(summary.unmatchedSamples) &&
+    (summary.failedSamples === undefined || Array.isArray(summary.failedSamples)) &&
     Array.isArray(summary.unreachableSources) &&
     (summary.nextCursor === null || typeof summary.nextCursor === 'string') &&
     optional(summary.needsReconnect, 'boolean') &&
@@ -285,7 +332,8 @@ function isDocumentImportRunSummary(value: unknown): value is DocumentImportRunS
     optional(summary.consentId, 'string') &&
     (summary.lease === undefined || isLease(summary.lease)) &&
     optional(summary.serverFailures, 'number') &&
-    optional(summary.serverRetryAt, 'string')
+    optional(summary.serverRetryAt, 'string') &&
+    optional(summary.vouchersWithoutFiles, 'number')
   )
 }
 
@@ -385,6 +433,45 @@ export function documentImportRunStillCurrent(
   )
 }
 
+/**
+ * A run the server queued after a register job (queuedDocumentImportRun) and
+ * no slice has answered yet: it starts at the top. Only the server's own
+ * queued run has neither a cursor nor a count while unfinished: a slice that
+ * answered stores its count, and its cursor unless it reached the end.
+ */
+function awaitingFirstSlice(summary: DocumentImportRunSummary): boolean {
+  return summary.driver === 'server' && !summary.complete && summary.nextCursor === null && summary.scanned === 0
+}
+
+/**
+ * The run the server starts on its own for a register job that finished with
+ * no underlag run after it (document-import-continuation.ts): nothing counted
+ * yet, no cursor, driven by the server, on the job's connection. The
+ * server's continuation takes it like any run it drives.
+ */
+export function queuedDocumentImportRun(provider: string, consentId: string, at: string): DocumentImportRunSummary {
+  return {
+    provider,
+    startedAt: at,
+    updatedAt: at,
+    complete: false,
+    total: 0,
+    scanned: 0,
+    linked: 0,
+    skipped: 0,
+    unmatched: 0,
+    failed: 0,
+    locked: 0,
+    lockedPeriods: [],
+    unmatchedSamples: [],
+    unreachableSources: [],
+    nextCursor: null,
+    needsReconnect: false,
+    driver: 'server',
+    consentId,
+  }
+}
+
 const leaseHeld = (summary: DocumentImportRunSummary, now: number) =>
   summary.lease !== undefined && Date.parse(summary.lease.until) > now
 
@@ -395,11 +482,33 @@ function serverMayContinue(summary: DocumentImportRunSummary, now: number): bool
   return (
     !summary.complete &&
     summary.needsReconnect !== true &&
-    typeof summary.nextCursor === 'string' &&
-    summary.nextCursor.length > 0 &&
+    ((typeof summary.nextCursor === 'string' && summary.nextCursor.length > 0) || awaitingFirstSlice(summary)) &&
     silentFor(summary, now) <= DOCUMENT_IMPORT_SERVER_WINDOW_MS &&
     (summary.serverFailures ?? 0) < DOCUMENT_IMPORT_SERVER_MAX_FAILURES
   )
+}
+
+/**
+ * Whether the server starts a run for a register job that finished, given the
+ * run the company keeps: none was ever kept, or the kept one started before
+ * the job did, so it could not see what the job brought in, and nobody
+ * carries it on. That is a finished run, and an unfinished one the server let
+ * go of for good: a ledger import after it started made it outdated, its
+ * connection was replaced, its attempts kept failing, or it was left past the
+ * window. Such a run used to hold every later start back, so a company that
+ * imported its years in several rounds kept the first round's few files.
+ *
+ * An unfinished run the server still carries on belongs to its driver or the
+ * continuation, and one that waits for a reconnect to a person.
+ */
+export function documentImportServerMayStart(
+  kept: DocumentImportRunSummary | null,
+  job: { created_at: string },
+  now: number,
+): boolean {
+  if (!kept) return true
+  if (kept.needsReconnect === true || serverMayContinue(kept, now)) return false
+  return Date.parse(kept.startedAt) < Date.parse(job.created_at)
 }
 
 /** The server carries the run on if it stops moving: the page can say so. */
@@ -450,6 +559,12 @@ export interface DocumentImportRunStatus extends DocumentImportRunSummary {
    * Always set by this server; a page served by an older one reads it absent.
    */
   continuesOnServer?: boolean
+  /**
+   * The run finished without the files on the verifikat, and a reconnect that
+   * asks for access to them brings them (underlagRunLacksVoucherFiles). Set by
+   * the status route only where the connect request can ask for that access.
+   */
+  voucherFilesNeedReconnect?: true
 }
 
 /**

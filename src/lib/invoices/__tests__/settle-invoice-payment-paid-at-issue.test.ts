@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Whether a credit note is active: mocked so it takes no slot in the Supabase
 // mock; the read is pinned by lib/invoices/__tests__/active-credit-note.test.ts.
 const { mockHasActiveCreditNote } = vi.hoisted(() => ({ mockHasActiveCreditNote: vi.fn(async (..._args: unknown[]) => false) }))
-vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceHasActiveCreditNote: mockHasActiveCreditNote }))
+vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceCreditedInFull: mockHasActiveCreditNote }))
 import { createQueuedMockSupabase, makeInvoice } from '@/tests/helpers'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CreateJournalEntryInput, Invoice, InvoiceItem } from '@/types'
@@ -155,6 +155,32 @@ describe('settleInvoicePayment: the kontantfaktura (paid at issue, crm#1281)', (
       { account: '2611', debit: 0, credit: 250 },
       { account: '3001', debit: 0, credit: 1000 },
     ])
+  })
+
+  it('numbers the cash verifikat in the series it is given, else leaves the series to the company', async () => {
+    const result = await settleInvoicePayment(
+      createQueuedMockSupabaseWithRows().supabase as unknown as SupabaseClient,
+      'company-1',
+      'user-1',
+      {
+        invoice: issuedUnbooked(),
+        paymentAmountInInvoiceCurrency: 1250,
+        paymentDate: '2026-10-17',
+        accountingMethod: 'accrual',
+        entityType: 'enskild_firma',
+        settlementAccountNumber: '1517',
+        paymentSource: 'manual',
+        recognizeSaleAtPayment: true,
+        voucherSeries: 'T',
+      },
+    )
+
+    expect(result).toMatchObject({ ok: true })
+    expect(postedInput()).toMatchObject({ source_type: 'invoice_cash_payment', voucher_series: 'T' })
+
+    vi.mocked(createJournalEntry).mockClear()
+    await settle('accrual')
+    expect(postedInput()).not.toHaveProperty('voucher_series')
   })
 
   it('regression: without the flag a faktureringsmetoden payment still clears 1510', async () => {

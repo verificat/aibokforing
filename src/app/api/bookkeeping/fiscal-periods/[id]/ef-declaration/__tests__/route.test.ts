@@ -49,13 +49,19 @@ const PREVIEW: EfDeclarationPreview = {
     R35: 130_000,
     R36: 0,
     R37: 0,
+    R38: 0,
+    R39: 0,
     R40: 0,
     R41: 0,
     R42: 130_000,
     R43: 32_500,
+    R47: 97_500,
+    R48: 0,
   },
   ovrigaUppgifter: [],
   warnings: [],
+  egenavgiftCategory: { category: 'full', source: 'birth_year', birthYear: 1980 },
+  ink1: [{ ruta: 'R47', punkt: '10.1', label: 'Överskott av aktiv näringsverksamhet', amount: 97_500 }],
 }
 
 function mkReq(query = '') {
@@ -95,6 +101,7 @@ describe('GET /api/bookkeeping/fiscal-periods/[id]/ef-declaration', () => {
     ['a negative sparat fördelningsbelopp', '?sparatFordelningsbelopp=-1'],
     ['earlier funds not written as år:belopp', '?pfondExistingFonder=2019-50000'],
     ['the same avsättningsår twice', '?pfondExistingFonder=2019:1000,2019:2000'],
+    ['negative own pension savings (R38)', '?pensionPremiums=-1'],
   ])('returns 400 for %s', async (_label, query) => {
     signedIn()
 
@@ -192,6 +199,26 @@ describe('GET /api/bookkeeping/fiscal-periods/[id]/ef-declaration', () => {
     })
   })
 
+  it('passes the 0 % category on, and no category when none is chosen (the birth year decides)', async () => {
+    const { enqueue } = signedIn()
+    enqueue({ data: { id: 'period-1' } })
+    enqueue({ count: 4 })
+    enqueue({ data: { id: 'period-1' } })
+    enqueue({ count: 4 })
+    vi.mocked(computeEfDeclarationPreview).mockResolvedValue(PREVIEW)
+
+    expect((await GET(mkReq('?category=none&kapitalunderlag=0'), mkParams())).status).toBe(200)
+    expect(computeEfDeclarationPreview).toHaveBeenLastCalledWith(expect.anything(), 'company-1', 'period-1', {
+      category: 'none',
+      kapitalunderlag: 0,
+    })
+
+    expect((await GET(mkReq('?kapitalunderlag=0'), mkParams())).status).toBe(200)
+    expect(computeEfDeclarationPreview).toHaveBeenLastCalledWith(expect.anything(), 'company-1', 'period-1', {
+      kapitalunderlag: 0,
+    })
+  })
+
   it('warns when an expansionsfond avsättning has no closing kapitalunderlag', async () => {
     const { enqueue } = signedIn()
     enqueue({ data: { id: 'period-1' } })
@@ -239,6 +266,20 @@ describe('GET /api/bookkeeping/fiscal-periods/[id]/ef-declaration', () => {
     expect(computeEfDeclarationPreview).toHaveBeenCalledWith(expect.anything(), 'company-1', 'period-1', {
       kapitalunderlag: 110_000,
       sparatFordelningsbelopp: 10_000,
+    })
+  })
+
+  it('passes own pension savings (R38) on', async () => {
+    const { enqueue } = signedIn()
+    enqueue({ data: { id: 'period-1' } })
+    enqueue({ count: 4 })
+    vi.mocked(computeEfDeclarationPreview).mockResolvedValue(PREVIEW)
+
+    const res = await GET(mkReq('?kapitalunderlag=0&pensionPremiums=50000'), mkParams())
+    expect(res.status).toBe(200)
+    expect(computeEfDeclarationPreview).toHaveBeenCalledWith(expect.anything(), 'company-1', 'period-1', {
+      kapitalunderlag: 0,
+      pensionPremiums: 50_000,
     })
   })
 

@@ -8,10 +8,12 @@ import {
   UnknownEntityTypeError,
   booksCurrentTax,
   cashFlowStatementRequirement,
+  companyLaw,
   creationFlagReader,
   filesIncomeReturn,
   hasK3ArsredovisningDocument,
   hasOwners,
+  incomeReturnDependsOnIncome,
   isEntityTypeCreatable,
   legalFormGlossary,
   legalFormProfile,
@@ -31,6 +33,7 @@ const basNumbers = new Set(BAS_REFERENCE.map((a) => a.account_number))
 function leaves(profile: LegalFormProfile): Record<string, unknown> {
   return {
     'identity.orgId': profile.identity.orgId,
+    'identity.companyLaw': profile.identity.companyLaw,
     'fiscalYear.calendarOnly': profile.fiscalYear.calendarOnly,
     'bookkeeping.defaultMethod': profile.bookkeeping.defaultMethod,
     'bookkeeping.simplifiedRegelverk': profile.bookkeeping.simplifiedRegelverk,
@@ -46,6 +49,7 @@ function leaves(profile: LegalFormProfile): Record<string, unknown> {
     'equity.maintenanceFund': profile.equity.maintenanceFund,
     'equity.shareRegister': profile.equity.shareRegister,
     'filings.incomeReturn': profile.filings.incomeReturn,
+    'filings.incomeReturnDependsOnIncome': profile.filings.incomeReturnDependsOnIncome,
     'filings.booksCurrentTax': profile.filings.booksCurrentTax,
     'filings.corporateTaxDispositions': profile.filings.corporateTaxDispositions,
     'filings.arsredovisning': profile.filings.arsredovisning,
@@ -123,6 +127,12 @@ describe('legal forms: capability readers', () => {
     expect(filesIncomeReturn('aktiebolag')).toBe('INK2')
     expect(filesIncomeReturn('enskild_firma')).toBe('NE')
     expect(filesIncomeReturn('ideell_forening')).toBe('INK3')
+    // SFL 30 kap. 4 §: an ideell förening files only as its income says
+    // (2-4); an aktiebolag or ekonomisk förening whatever its income (1).
+    expect(incomeReturnDependsOnIncome('ideell_forening')).toBe(true)
+    for (const form of ['aktiebolag', 'ekonomisk_forening', 'bostadsrattsforening', 'enskild_firma'] as const) {
+      expect(incomeReturnDependsOnIncome(form), form).toBe(false)
+    }
     expect(booksCurrentTax('aktiebolag')).toBe(true)
     expect(booksCurrentTax('ideell_forening')).toBe(false)
     expect(supportsCorporateTaxDispositions('aktiebolag')).toBe(true)
@@ -152,6 +162,14 @@ describe('legal forms: capability readers', () => {
     expect(booksCurrentTax('bostadsrattsforening')).toBe(false)
     expect(supportsCorporateTaxDispositions('bostadsrattsforening')).toBe(false)
     expect(hasOwners('bostadsrattsforening')).toBe(false)
+  })
+
+  it('name the company-law act each form is registered under; a bostadsrättsförening is an ekonomisk förening (BRL 1 kap. 1 §)', () => {
+    expect(companyLaw('aktiebolag')).toBe('ABL')
+    expect(companyLaw('ekonomisk_forening')).toBe('EFL')
+    expect(companyLaw('bostadsrattsforening')).toBe('EFL')
+    expect(companyLaw('enskild_firma')).toBeNull()
+    expect(companyLaw('ideell_forening')).toBeNull()
   })
 
   it('prepare the förenklat årsbokslut only where an allmänt råd for it is modelled', () => {

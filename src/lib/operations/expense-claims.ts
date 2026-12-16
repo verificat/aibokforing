@@ -17,7 +17,9 @@ import {
   removeExpenseClaim,
   toPublicClaim,
 } from '@/lib/expenses/expense-claim-actions'
+import { friskvardSentences, type FriskvardAllowanceAfter } from '@/lib/expenses/friskvard-allowance'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -47,6 +49,13 @@ const ExpenseClaimOut = z.object({
     .describe(
       'The salary run whose payslip repays the claim, while its status is registered: it is paid with that salary, and a separate payout is refused. null: a registered claim still waits for a payout.',
     ),
+  payment_order_id: z
+    .string()
+    .uuid()
+    .nullable()
+    .describe(
+      'The bank payment (Betalningar) that pays the claim, while its status is registered: the claim is booked paid against that payment\'s debit, and a separate payout is refused. null: in no bank payment.',
+    ),
   created_at: z.string(),
 })
 
@@ -70,6 +79,7 @@ const EXAMPLE_CLAIM = {
   journal_entry_id: '9c1e…',
   payout_batch_id: null,
   salary_run_id: null,
+  payment_order_id: null,
   created_at: '2026-09-01T09:12:00Z',
 }
 
@@ -88,7 +98,7 @@ export const expenseClaimsList = defineOperation({
     doNotUseFor:
       'Supplier invoices (GET /supplier-invoices) or salary (the payroll endpoints).',
     pitfalls: [
-      'A registered claim waits for a payout only while salary_run_id is null. One put on a payslip stays registered until the salary run is booked, with salary_run_id naming the run: it is paid with that salary, so never pay it out or match a bank transfer to it (409 EXPENSE_PAYOUT_ON_PAYSLIP).',
+      'A registered claim waits for a payout only while salary_run_id and payment_order_id are both null. One put on a payslip stays registered until the salary run is booked, with salary_run_id naming the run: it is paid with that salary, so never pay it out or match a bank transfer to it (409 EXPENSE_PAYOUT_ON_PAYSLIP). One in a bank payment (payment_order_id) is booked paid against that payment\'s debit with the payment\'s other claims; any other payout is refused (409 EXPENSE_PAYOUT_IN_BANK_PAYMENT).',
       'amount_sek is gross incl. VAT: the amount owed, not the cost.',
       'A claim on 2018 (enskild firma owner) is an egen insättning, not a debt; it is listed but is not normally paid back.',
       'The page is in data.expense_claims with data.next_cursor; a cursor that no longer decodes starts from the first page.',
@@ -173,6 +183,7 @@ export const expenseClaimsCreate = defineOperation({
       'A date in a locked period or behind the company lock date returns 400 PERIOD_LOCKED; no open fiscal year returns EXPENSE_CLAIM_NO_FISCAL_PERIOD.',
       'expense_account is a STRING in class 4-8 ("5410"), never a number.',
       'A dry run answers the would-be verifikat in preview.verifikat.lines (account_number, debit_amount, credit_amount) and refuses what the commit refuses: a line account that is deactivated or not in BAS 2026 returns 400 ACCOUNTS_NOT_IN_CHART. A BAS account merely missing from the chart passes; the commit adds it.',
+      'On 7699 with employee_id, the preview\'s friskvard_allowance says what the employee\'s claims on 7699 with a receipt date in the year use of the tax-free friskvårdsbidrag (limit_sek, used_before_sek, used_after_sek, over_limit). Over the limit the preview and the answer carry the warning FRISKVARD_LIMIT_EXCEEDED: the claim is booked all the same, but if it is paid out as friskvårdsbidrag the whole amount for the year is taxable, not only the part above. Say the figures to the person. Not counted: purchases on the company\'s own card, and other proposals still waiting for approval, so add those when you stage several. The figures are left out when the year\'s limit is not loaded or they cannot be read, and they are part of what a preview token pins: another claim on 7699 registered in between answers PREVIEW_STALE with the new figures.',
     ],
     example: {
       request: {
@@ -211,7 +222,17 @@ export const expenseClaimsCreate = defineOperation({
     keywords: ['utlägg', 'registrera utlägg', 'privat betalt', 'betalade privat', 'eget kort', 'kvitto privat', 'vem betalade'],
     stage: {
       pendingType: 'create_expense_claim',
-      title: (input) => `Utlägg: ${String(input.description)}`,
+      title: (input) => stagedTitle('create_expense_claim')`Utlägg: ${String(input.description)}`,
+      // An employee's friskvård (7699): what they have used of the year is a
+      // fact on the card (preview.friskvard_allowance); over the limit it is
+      // a warning.
+      extras: (_input, preview) => {
+        const allowance = preview.friskvard_allowance as FriskvardAllowanceAfter | undefined
+        if (!allowance?.over_limit) return {}
+        return {
+          complianceNote: friskvardSentences(allowance, String(preview.claimant_name), String(preview.expense_date)).sv,
+        }
+      },
     },
   },
   run: async (ctx, input, { dryRun }) => {
@@ -261,7 +282,7 @@ export const expenseClaimsDelete = defineOperation({
     expense_claim_id: z.string().uuid(),
     reversal_entry_id: z.string().uuid().nullable().describe('The storno verifikat, or null when no verifikat remained.'),
   }),
-  errorCodes: ['EXPENSE_CLAIM_NOT_FOUND', 'EXPENSE_CLAIM_ALREADY_PAID', 'EXPENSE_CLAIM_ON_PAYSLIP'],
+  errorCodes: ['EXPENSE_CLAIM_NOT_FOUND', 'EXPENSE_CLAIM_ALREADY_PAID', 'EXPENSE_CLAIM_ON_PAYSLIP', 'EXPENSE_CLAIM_IN_BANK_PAYMENT'],
   http: {
     method: 'DELETE',
     path: '/api/v1/companies/:companyId/expense-claims/:id',
@@ -273,7 +294,7 @@ export const expenseClaimsDelete = defineOperation({
     description:
       'Stage deleting an unpaid utlägg. Approval reverses its verifikat with a storno (never deletes it) and removes the claim. Refused for a paid claim or one on a payslip past draft.',
     keywords: ['ta bort utlägg', 'radera utlägg', 'fel utlägg', 'makulera utlägg'],
-    stage: { pendingType: 'delete_expense_claim', title: () => 'Ta bort utlägg' },
+    stage: { pendingType: 'delete_expense_claim', title: () => stagedTitle('delete_expense_claim')`Ta bort utlägg` },
   },
   run: (ctx, { expense_claim_id }, { dryRun }) => removeExpenseClaim(ctx, expense_claim_id, { dryRun }),
 })
@@ -322,6 +343,7 @@ export const expenseClaimsRecordPayout = defineOperation({
     'EXPENSE_PAYOUT_MIXED_CLAIMANTS',
     'EXPENSE_PAYOUT_MIXED_LIABILITY',
     'EXPENSE_PAYOUT_ON_PAYSLIP',
+    'EXPENSE_PAYOUT_IN_BANK_PAYMENT',
     'EXPENSE_PAYOUT_NO_FISCAL_PERIOD',
     'EXPENSE_PAYOUT_ACCOUNT_NOT_IN_CHART',
     'PERIOD_LOCKED',
@@ -336,7 +358,7 @@ export const expenseClaimsRecordPayout = defineOperation({
     stage: {
       pendingType: 'record_expense_payout',
       title: (input) =>
-        `Utbetalning av ${Array.isArray(input.claim_ids) ? input.claim_ids.length : 0} utlägg`,
+        stagedTitle('record_expense_payout')`Utbetalning av ${Array.isArray(input.claim_ids) ? input.claim_ids.length : 0} utlägg`,
     },
   },
   run: (ctx, input, { dryRun }) => recordExpensePayout(ctx, input, { dryRun }),
@@ -390,6 +412,7 @@ export const transactionsMatchExpensePayout = defineOperation({
     'EXPENSE_PAYOUT_ALREADY_PAID',
     'EXPENSE_PAYOUT_MIXED_CLAIMANTS',
     'EXPENSE_PAYOUT_ON_PAYSLIP',
+    'EXPENSE_PAYOUT_IN_BANK_PAYMENT',
     'PERIOD_LOCKED',
   ],
   http: {
@@ -403,7 +426,7 @@ export const transactionsMatchExpensePayout = defineOperation({
     description:
       'Stage booking an outgoing bank transaction as the repayment of one person\'s utlägg (claim_ids from gnubok_list_expense_claims). The claims must sum to the outflow exactly; approval books and links the row.',
     keywords: ['matcha utlägg', 'utbetalning utlägg', 'återbetalning utlägg', 'överföring till ägare', 'överföring till anställd'],
-    stage: { pendingType: 'match_expense_payout', title: () => 'Matcha transaktion mot utlägg' },
+    stage: { pendingType: 'match_expense_payout', title: () => stagedTitle('match_expense_payout')`Matcha transaktion mot utlägg` },
   },
   run: (ctx, input, { dryRun }) => matchExpensePayout(ctx, input, { dryRun }),
 })

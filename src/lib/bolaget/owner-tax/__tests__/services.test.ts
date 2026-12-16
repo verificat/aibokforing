@@ -17,9 +17,12 @@ vi.mock('@/lib/bolaget/capital/ku31', () => ({
   companyIdentity: vi.fn(),
   kuRecipientIdentity: vi.fn(),
   unreadablePersonnummer: vi.fn(),
+  unreadableWithdrawal: vi.fn(),
+  carriedRecipients: () => [],
   stockholmTimestamp: () => '2027-01-10T09:30:00',
   KU31_PROGRAM_NAME: 'Accounted',
 }))
+vi.mock('@/lib/bolaget/capital/ku-file-identifiers', () => ({ loadKuWithdrawals: vi.fn(async () => []), loadKuBorttag: vi.fn(), recordKuFile: vi.fn() }))
 vi.mock('@/lib/bolaget/people', async (importOriginal) => ({
   checkPartyRef: (await importOriginal<typeof import('@/lib/bolaget/people')>()).checkPartyRef,
   PartyRefError: (await importOriginal<typeof import('@/lib/bolaget/people')>()).PartyRefError,
@@ -27,6 +30,7 @@ vi.mock('@/lib/bolaget/people', async (importOriginal) => ({
   ensureRegisterParty: vi.fn(),
   assertPartiesInCompany: vi.fn(),
   loadFullPersonnummer: vi.fn(),
+  loadSavedCountries: vi.fn(async () => new Map()),
 }))
 vi.mock('../payroll', async (importOriginal) => ({ ...(await importOriginal<typeof import('../payroll')>()), loadPayrollCashPay: vi.fn() }))
 vi.mock('../ledger', async (importOriginal) => ({
@@ -129,7 +133,7 @@ beforeEach(() => {
     year: 2025,
     total: 1_500_000,
     runs: 12,
-    payments: [], opening_balances: [], opening_balance_amount: 0,
+    payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [],
     employees: [
       { employee_id: 'emp-bo', name: 'Bo Ek', amount: 800_000 },
       { employee_id: 'emp-anna', name: 'Anna  ek', amount: 700_000 },
@@ -164,6 +168,19 @@ describe('loadK10Year', () => {
     expect(anna.result).toMatchObject({ capital_interest: 46_200, wage_space: 0, total_limit: 193_440 + 46_200 + 100_000 })
   })
 
+  it('names a minskning för återbetalning registered in the year: the underlag does not count it yet', async () => {
+    expect((await loadK10Year(ctx, 2026)).owners[0]!.warnings.map((w) => w.code)).not.toContain('K10_REPAYMENT_NOT_INCLUDED')
+    // With indragning of 100 shares: an inlösen, KU32, and the gain treated as utdelning (IL 57:2).
+    mock.setTable('capital_changes', { data: [{ id: 'cc-1', registered_on: '2026-09-15', share_count: 100, share_capital_amount: 2_500 }] })
+    const anna = (await loadK10Year(ctx, 2026)).owners[0]!
+    const w = anna.warnings.find((x) => x.code === 'K10_REPAYMENT_NOT_INCLUDED')!
+    expect(w.message_sv).toContain('Bolaget registrerade 2026-09-15 en minskning av aktiekapitalet för återbetalning med 2 500 kr.')
+    expect(w.message_sv).toContain('"Till avyttring räknas även inlösen av delägarrätter och fordringsrätter."')
+    expect(w.message_sv).toContain('57 kap. 2 § IL')
+    // The figures are unchanged: a warning only.
+    expect(anna.result).toMatchObject({ dividend: 60_000, saved_space_carried_forward: 261_040 })
+  })
+
   it('splits the grundbelopp by the holdings in other fåmansföretag, and asks for them after an old "used elsewhere"', async () => {
     mock.setTable('k10_owner_inputs', { data: [{ party_id: ANNA, saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, other_holdings_pct: 90, uses_basic_amount: true, note: null, updated_at: null }] })
     // 60 % here and 90 % elsewhere: 322 400 x 60 / 150.
@@ -175,7 +192,7 @@ describe('loadK10Year', () => {
   })
 
   it('warns when the owner is not on the payroll by name, and when a gift leaves the cost basis open', async () => {
-    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 800_000, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, employees: [{ employee_id: 'emp-bo', name: 'Bo Ek', amount: 800_000 }] })
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 800_000, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [], employees: [{ employee_id: 'emp-bo', name: 'Bo Ek', amount: 800_000 }] })
     vi.mocked(loadShareRegisterData).mockResolvedValue({
       ...registerAtStart(),
       events: [EVENTS[0], { ...EVENTS[1], transfer_reason: 'gava', price_total: null, to_party_id: HOLDING }, ev({ event_number: 3, event_date: '2025-02-01', kind: 'overlatelse', from_party_id: ANNA, to_party_id: ANNA, range_start: 1, range_end: 600, transfer_reason: 'arv', price_total: null })],
@@ -198,7 +215,7 @@ describe('loadK10Year', () => {
         ],
       },
     } as never)
-    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 1_500_000, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, employees: [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_500_000 }] })
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 1_500_000, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [], employees: [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_500_000 }] })
     mock.setTable('k10_owner_inputs', { data: [{ party_id: ANNA, saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, uses_basic_amount: true, spouse_party_id: BO, note: null, updated_at: '2026-10-01' }] })
     const view = await loadK10Year(ctx, 2026)
     const anna = view.owners.find((o) => o.party_id === ANNA)!
@@ -211,10 +228,115 @@ describe('loadK10Year', () => {
     expect(bo.warnings.map((w) => w.code)).not.toContain('K10_OWN_PAY_UNMATCHED')
   })
 
+  /** Anna and Bo, makar at the start of 2026, with the shares and the payroll given. */
+  function makar(shares: { anna: number; bo: number }, employees: Array<{ employee_id: string; name: string; amount: number }>) {
+    vi.mocked(loadShareRegisterData).mockResolvedValue({
+      ...registerAtStart(),
+      summary: {
+        total_shares: shares.anna + shares.bo,
+        total_votes: shares.anna + shares.bo,
+        classes: [],
+        holders: [
+          { party_id: ANNA, shares: shares.anna, votes: shares.anna, capital_pct: 0, votes_pct: 0, by_class: [], ranges: [{ share_class_id: CLASS_A, party_id: ANNA, range_start: 1, range_end: shares.anna }] },
+          { party_id: BO, shares: shares.bo, votes: shares.bo, capital_pct: 0, votes_pct: 0, by_class: [], ranges: [{ share_class_id: CLASS_A, party_id: BO, range_start: shares.anna + 1, range_end: shares.anna + shares.bo }] },
+        ],
+      },
+    } as never)
+    const total = employees.reduce((n, e) => n + e.amount, 0)
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [], employees })
+    mock.setTable('k10_owner_inputs', { data: [{ party_id: ANNA, saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, uses_basic_amount: true, spouse_party_id: BO, note: null, updated_at: '2026-10-01' }] })
+  }
+
+  it("caps makar at 50 times the higher of their pays, not the sum: Skatteverket's Amy and Gedion (IL 57:16 tredje stycket)", async () => {
+    // Beräkna ditt gränsbelopp, "Lönebaserat utrymme för makar": 4 000 000 kr paid in 2025, Amy (60 %)
+    // 500 000 and Gedion (40 %) 300 000; "Amy hade högst kontant ersättning (500 000 kronor)": at most
+    // 25 000 000 kr (50 x 500 000) each. Summed, the cap read 40 000 000.
+    makar({ anna: 600, bo: 400 }, [
+      { employee_id: 'emp-staff', name: 'Cia Berg', amount: 3_200_000 },
+      { employee_id: 'emp-anna', name: 'Anna Ek', amount: 500_000 },
+      { employee_id: 'emp-bo', name: 'Bo Ek', amount: 300_000 },
+    ])
+    const view = await loadK10Year(ctx, 2026)
+    const anna = view.owners.find((o) => o.party_id === ANNA)!
+    const bo = view.owners.find((o) => o.party_id === BO)!
+    const line = (o: typeof anna, key: string) => o.result!.lines.find((l) => l.key === key)!
+    for (const owner of [anna, bo]) {
+      expect(line(owner, 'own_pay').amount).toBe(500_000)
+      expect(line(owner, 'own_pay').detail_sv).toBe('Den högsta av makarnas löner 2025: Anna Ek 500 000 kr, Bo Ek 300 000 kr')
+      expect(line(owner, 'own_pay_cap').amount).toBe(25_000_000)
+      expect(owner.own_pay_employees.map((e) => e.employee_id)).toEqual(['emp-anna'])
+      expect(owner.warnings.map((w) => w.code)).not.toContain('K10_OWN_PAY_UNMATCHED')
+    }
+    // (4 000 000 - 644 800) x 0,5 = 1 677 600: 60 % and 40 %.
+    expect(anna.result!.wage_space).toBe(1_006_560)
+    expect(bo.result!.wage_space).toBe(671_040)
+  })
+
+  it('where the cap binds, makar get 50 times the higher pay, not 50 times the two pays together', async () => {
+    // 50/50, löneunderlag 4 000 000: 838 800 each before the cap. Pay 10 000 and 6 000: 50 x 10 000 = 500 000
+    // (the sum would allow 800 000).
+    makar({ anna: 500, bo: 500 }, [
+      { employee_id: 'emp-staff', name: 'Cia Berg', amount: 3_984_000 },
+      { employee_id: 'emp-anna', name: 'Anna Ek', amount: 10_000 },
+      { employee_id: 'emp-bo', name: 'Bo Ek', amount: 6_000 },
+    ])
+    const view = await loadK10Year(ctx, 2026)
+    expect(view.owners).toHaveLength(2)
+    for (const owner of view.owners) {
+      expect(owner.result!.lines.find((l) => l.key === 'wage_space_before_cap')!.amount).toBe(838_800)
+      expect(owner.result!.wage_space).toBe(500_000)
+      expect(owner.blankett!.fields.find((f) => f.code === '4521')!.value).toBe(500_000)
+    }
+  })
+
+  describe('the takbelopp is shared in the närståendekrets, per company and year (IL 57:20 a)', () => {
+    /** Makar 50/50 (gränsbelopp 375 000 each: 161 200 + 213 800) with the 2026 dividends given. */
+    async function makarWithDividends(anna: number, bo: number) {
+      makar({ anna: 500, bo: 500 }, [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_500_000 }])
+      vi.mocked(loadDistributions).mockResolvedValue(
+        new Map([['div-1', [{ party_id: ANNA, share_count: 500, amount: anna, by_class: [] }, { party_id: BO, share_count: 500, amount: bo, by_class: [] }]]]),
+      )
+      const view = await loadK10Year(ctx, 2026)
+      return { anna: view.owners.find((o) => o.party_id === ANNA)!, bo: view.owners.find((o) => o.party_id === BO)! }
+    }
+    const shared = (o: { warnings: Array<{ code: string; message_sv: string }> }) => o.warnings.find((w) => w.code === 'K10_SERVICE_CEILING_SHARED')
+
+    it('warns both makar when their dividend in tjänst together passes 90 IBB, without splitting it', async () => {
+      // 5 000 000 - 375 000 = 4 625 000 and 4 000 000 - 375 000 = 3 625 000 in tjänst: 8 250 000 > 7 506 000.
+      const { anna, bo } = await makarWithDividends(5_000_000, 4_000_000)
+      expect(anna.result!.dividend_service).toBe(4_625_000)
+      expect(bo.result!.dividend_service).toBe(3_625_000)
+      for (const [owner, other] of [[anna, 'Bo Ek'], [bo, 'Anna Ek']] as const) {
+        const w = shared(owner)!
+        expect(w.message_sv).toContain(`Du och ${other}`)
+        expect(w.message_sv).toContain('sammanlagt 8 250 000 kr')
+        expect(w.message_sv).toContain('7 506 000 kr för 2026')
+        expect(w.message_sv).toContain('per år och företag (57 kap. 20 a § IL)')
+      }
+      // Each underlag still states its own figures: the split is not guessed.
+      expect(anna.blankett!.fields.find((f) => f.code === '4526')!.value).toBe(4_625_000)
+    })
+
+    it('says nothing when both pass the gränsbelopp but stay under the takbelopp together', async () => {
+      const { anna, bo } = await makarWithDividends(1_000_000, 1_000_000)
+      expect(anna.result!.dividend_service).toBe(625_000)
+      expect(shared(anna)).toBeUndefined()
+      expect(shared(bo)).toBeUndefined()
+    })
+
+    it('says nothing when only one of them takes dividend in tjänst, even above the takbelopp', async () => {
+      const { anna, bo } = await makarWithDividends(9_000_000, 100_000)
+      expect(anna.result!.dividend_service).toBe(7_506_000)
+      expect(bo.result!.dividend_service).toBe(0)
+      expect(shared(anna)).toBeUndefined()
+      expect(shared(bo)).toBeUndefined()
+    })
+  })
+
   it('counts only the pay paid while a share was held in the year before (57:16 a)', async () => {
     // Audit case D: every share bought 2025-07-01, payroll 1 200 000 paid evenly.
     const monthly = Array.from({ length: 12 }, (_, i) => ({ date: `2025-${String(i + 1).padStart(2, '0')}-25`, amount: 100_000 }))
-    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 1_200_000, runs: 12, opening_balance_amount: 0, payments: monthly, opening_balances: [], employees: [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_200_000 }] })
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 1_200_000, runs: 12, opening_balance_amount: 0, payments: monthly, opening_balances: [], board_fees: [], employees: [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_200_000 }] })
     const holders = (ranges: Array<[number, number]>) => ({
       total_shares: 1_000,
       total_votes: 1_000,
@@ -294,8 +416,36 @@ describe('loadK10Year', () => {
     expect(mock.payloads('k10_owner_inputs', 'upsert')[0]).toMatchObject({ qualified: true, saved_dividend_space: 50_000 })
   })
 
+  it('styrelsearvode through the payroll is neither löneunderlag nor own pay: an owner paid only board fees is told so', async () => {
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 800_000, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 60_000 }], employees: [{ employee_id: 'emp-bo', name: 'Bo Ek', amount: 800_000 }] })
+    const anna = (await loadK10Year(ctx, 2026)).owners[0]!
+    const codes = anna.warnings.map((w) => w.code)
+    expect(codes).toContain('K10_OWN_PAY_BOARD_FEE')
+    expect(codes).not.toContain('K10_OWN_PAY_UNMATCHED')
+    expect(anna.warnings.find((w) => w.code === 'K10_OWN_PAY_BOARD_FEE')!.message_sv).toContain('60 000 kr')
+    expect(anna.own_pay_employees).toEqual([])
+    expect(anna.result!.lines.find((l) => l.key === 'payroll_base')).toMatchObject({ amount: 800_000, detail_sv: expect.stringContaining('utan styrelsearvode till styrelseledamöter (60 000 kr)') })
+  })
+
+  it('warns that pay covered by lönebidrag is no löneunderlag when 3988 has grants in the year before, until the löneunderlag is entered', async () => {
+    vi.mocked(accountRangeMovement).mockResolvedValue(-150_000)
+    const anna = (await loadK10Year(ctx, 2026)).owners[0]!
+    expect(vi.mocked(accountRangeMovement).mock.calls[0]!.slice(2)).toEqual([{ first: '3988', last: '3988' }, { from: '2025-01-01', to: '2025-12-31' }])
+    const warning = anna.warnings.find((w) => w.code === 'K10_PAYROLL_GRANTS')
+    expect(warning?.message_sv).toContain('150 000 kr')
+    expect(warning?.message_sv).toContain('57 kap. 18 § IL')
+
+    mock.setTable('k10_owner_inputs', { data: [{ party_id: ANNA, saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: 1_350_000, own_pay_override: null, uses_basic_amount: true, note: null, updated_at: null }] })
+    expect((await loadK10Year(ctx, 2026)).owners[0]!.warnings.map((w) => w.code)).not.toContain('K10_PAYROLL_GRANTS')
+
+    // Grants given back (a debit on 3988) are no grant.
+    mock.setTable('k10_owner_inputs', { data: [] })
+    vi.mocked(accountRangeMovement).mockResolvedValue(20_000)
+    expect((await loadK10Year(ctx, 2026)).owners[0]!.warnings.map((w) => w.code)).not.toContain('K10_PAYROLL_GRANTS')
+  })
+
   it('asks for the löneunderlag by hand when the ledger has salary costs but no payroll runs, or the company has subsidiaries', async () => {
-    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 0, runs: 0, opening_balance_amount: 0, payments: [], opening_balances: [], employees: [] })
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total: 0, runs: 0, opening_balance_amount: 0, payments: [], opening_balances: [], board_fees: [], employees: [] })
     vi.mocked(accountRangeMovement).mockResolvedValue(720_000)
     vi.mocked(accountRangeBalance).mockResolvedValue(100_000)
     const view = await loadK10Year(ctx, 2026)
@@ -314,9 +464,9 @@ describe('loadK10Year', () => {
     expect(entered.result!.lines.find((l) => l.key === 'payroll_base')).toMatchObject({ amount: 900_000, source: 'owner', detail_sv: expect.stringContaining('för hand') })
   })
 
-  it('reads no salary costs when the payroll here has runs', async () => {
+  it('reads no salary costs when the payroll here has runs, only the grants for personnel', async () => {
     await loadK10Year(ctx, 2026)
-    expect(accountRangeMovement).not.toHaveBeenCalled()
+    expect(vi.mocked(accountRangeMovement).mock.calls.map((c) => c[2])).toEqual([{ first: '3988', last: '3988' }])
   })
 
   it('has no underlag before the 2026 rules', async () => {

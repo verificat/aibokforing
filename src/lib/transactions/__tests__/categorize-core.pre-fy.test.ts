@@ -68,7 +68,8 @@ vi.mock('@/lib/api/v1/check-period-lock', () => ({
   checkPeriodLock: vi.fn().mockResolvedValue({ locked: false }),
 }))
 
-import { categorizeMatchedTransaction, ensureFiscalPeriod } from '../categorize-core'
+import { ensureFiscalPeriod } from '@/lib/bookkeeping/next-fiscal-year'
+import { categorizeMatchedTransaction } from '../categorize-core'
 
 const TX_ID = '00000000-0000-4000-8000-0000000000fe'
 
@@ -169,6 +170,7 @@ describe('categorizeMatchedTransaction: pre-FY transaction gets a journal entry'
     enqueue({
       data: [{ id: 'period-first', period_start: '2026-05-12', is_closed: false, locked_at: null }],
     })
+    enqueue({ data: { receipt_voucher_series: null } }) // the receipts series: blank, the type decides
     // guarded transactions update
     enqueue({
       data: [txRow({ is_business: false, category: 'private', journal_entry_id: 'je-prefy-1' })],

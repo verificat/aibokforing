@@ -41,10 +41,12 @@ import {
 import { defineOperation, type OperationContext, type OperationOutcome, type OperationWarning } from './types'
 import { filedVatPeriodsReopenedBy } from '@/lib/vat/filed-periods-reopened'
 import { parseEntityType, usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
-import { INVOICE_QR_MODES } from '@/types'
+import { INVOICE_LAYOUTS, INVOICE_QR_MODES } from '@/types'
 import { maskPersonnummer } from '@/lib/salary/personnummer-format'
 import { vacationYearAgreementWarnings } from '@/lib/salary/vacation-year'
+import { REGISTER_NOTES_PREVIEW_KEY } from '@/lib/company/registered-office-warning'
 import { resolveInboxAddress } from '@/lib/documents/inbox-address'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const S = UpdateSettingsSchema.shape
 
@@ -82,6 +84,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_payment_accounts',
   'invoice_prefix',
   'next_invoice_number',
+  'next_quote_number',
   'next_arrival_number',
   'invoice_default_days',
   'invoice_default_notes',
@@ -95,6 +98,8 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_qr_mode',
   'invoice_show_logo',
   'invoice_show_article_number',
+  'invoice_show_project',
+  'invoice_show_org_number',
   'invoice_show_company_name',
   'invoice_company_name_position',
   'invoice_late_fee_text',
@@ -104,6 +109,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_payment_links_enabled',
   'invoice_send_order',
   'invoice_email_texts',
+  'invoice_email_simple',
   'invoice_email_cc_addresses',
   'invoice_email_bcc_addresses',
   'invoice_email_reply_to',
@@ -112,6 +118,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_font_family',
   'invoice_header_text',
   'invoice_footer_text',
+  'invoice_layout',
   'send_invoice_reminders',
   'reminder_days_level_1',
   'reminder_days_level_2',
@@ -122,6 +129,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'reminder_interest_rate_override',
   'default_voucher_series',
   'default_voucher_series_per_source_type',
+  'receipt_voucher_series',
   'voucher_series_labels',
   'sector_slug',
   'dimensions_enabled',
@@ -141,6 +149,7 @@ export const GENERAL_SETTINGS_FIELDS = [
 export const TAX_PROFILE_FIELDS = [
   'f_skatt',
   'vat_registered',
+  'vat_small_business_exemption',
   'vat_number',
   'moms_period',
   'vat_taxable_base_over_40m',
@@ -159,6 +168,10 @@ export const TAX_PROFILE_FIELDS = [
   'fiscal_year_start_month',
   'preliminary_tax_monthly',
   'preliminary_tax_first_due_date',
+  'ink3_exempt_through',
+  'income_return_required',
+  'vat_byraanstand',
+  'vat_vmb_forenklad',
   'pays_salaries',
   'employer_registered',
   'employer_seasonal',
@@ -171,8 +184,12 @@ export const TAX_PROFILE_FIELDS = [
 /** settings.update-bookkeeping-lock: the company-wide lock. */
 export const BOOKKEEPING_LOCK_FIELDS = ['bookkeeping_locked_through', 'auto_lock_period_days'] as const
 
-/** Read-only in the resource: the legal identity and onboarding state. */
-const IDENTITY_FIELDS = ['entity_type', 'org_number', 'onboarding_complete'] as const
+/**
+ * Read-only in the resource: the legal identity and onboarding state, and the
+ * sole trader's GLN, which support sets once it has checked the GLN is the
+ * firm's (sending as a Peppol participant is an identity claim).
+ */
+const IDENTITY_FIELDS = ['entity_type', 'org_number', 'onboarding_complete', 'peppol_gln'] as const
 
 const RESOURCE_FIELDS = [
   ...IDENTITY_FIELDS,
@@ -229,10 +246,15 @@ const SettingsResource = z.object({
   org_number: nullableString.describe('The company org number. For an enskild firma it is the owner\'s personnummer and the last four digits are masked.'),
   onboarding_complete: nullableBoolean,
   contact_person: nullableString.describe('Default "Vår referens" on new invoices (column default_our_reference).'),
+  peppol_gln: nullableString.describe('The company\'s own GLN (13 digits). A company whose org number is the owner\'s personnummer (enskild firma) sends its Peppol e-invoices with it as its Peppol id (scheme 0088); null when none. Read-only: Accounted support sets it once it has checked that the GLN is the firm\'s.'),
   invoice_qr_mode: z
     .enum(INVOICE_QR_MODES)
     .nullable()
     .describe('The one payment QR code invoice PDFs print (auto, bank_app, swish, payment_link, none). invoice_show_payment_qr is superseded by it.'),
+  invoice_layout: z
+    .enum(INVOICE_LAYOUTS)
+    .nullable()
+    .describe('The invoice PDF layout: standard, letter or centered. Null on a database without the column yet, which renders as standard.'),
   ...Object.fromEntries(
     [
       'company_name', 'address_line1', 'address_line2', 'postal_code', 'city', 'registered_office', 'country', 'phone', 'email',
@@ -242,28 +264,28 @@ const SettingsResource = z.object({
       'invoice_company_name_position', 'invoice_late_fee_text', 'invoice_credit_terms_text',
       'invoice_late_fee_text_en', 'invoice_credit_terms_text_en',
       'invoice_email_reply_to', 'invoice_primary_color', 'invoice_accent_color', 'invoice_font_family',
-      'invoice_header_text', 'invoice_footer_text', 'default_voucher_series', 'sector_slug',
+      'invoice_header_text', 'invoice_footer_text', 'default_voucher_series', 'receipt_voucher_series', 'sector_slug',
       'self_billing_prefix', 'self_billing_acceptance_text',
       'salary_vacation_year_basis', 'vat_number', 'moms_period', 'vat_filing_method',
       'periodisk_sammanstallning_period', 'periodisk_sammanstallning_filing_method', 'accounting_method',
-      'bookkeeping_locked_through', 'preliminary_tax_first_due_date',
+      'bookkeeping_locked_through', 'preliminary_tax_first_due_date', 'ink3_exempt_through',
     ].map((key) => [key, nullableString]),
   ),
   ...Object.fromEntries(
     [
       'ore_rounding', 'invoice_show_ocr', 'invoice_ocr_length_digit', 'invoice_show_bankgiro', 'invoice_show_plusgiro', 'invoice_show_swish',
-      'invoice_show_payment_qr', 'invoice_show_logo', 'invoice_show_article_number', 'invoice_show_company_name', 'invoice_payment_links_enabled', 'send_invoice_reminders',
+      'invoice_show_payment_qr', 'invoice_show_logo', 'invoice_show_article_number', 'invoice_show_project', 'invoice_show_org_number', 'invoice_show_company_name', 'invoice_payment_links_enabled', 'invoice_email_simple', 'send_invoice_reminders',
       'reminder_fee_enabled', 'dimensions_enabled', 'mileage_enabled', 'sales_orders_enabled',
       'quotes_enabled', 'proforma_enabled', 'recurring_invoices_enabled', 'self_billing_enabled', 'f_skatt',
-      'vat_registered', 'vat_taxable_base_over_40m', 'vat_has_eu_trade', 'periodisk_sammanstallning_enabled',
+      'vat_registered', 'vat_small_business_exemption', 'vat_taxable_base_over_40m', 'vat_has_eu_trade', 'periodisk_sammanstallning_enabled',
       'kontrolluppgifter_enabled', 'rot_rut_enabled', 'oss_enabled', 'ioss_enabled', 'intrastat_enabled',
       'punktskatt_enabled', 'fyllnadsinbetalning_enabled', 'pays_salaries', 'employer_registered',
-      'employer_seasonal', 'defer_invoice_booking',
+      'employer_seasonal', 'defer_invoice_booking', 'income_return_required', 'vat_byraanstand', 'vat_vmb_forenklad',
     ].map((key) => [key, nullableBoolean]),
   ),
   ...Object.fromEntries(
     [
-      'next_invoice_number', 'next_arrival_number', 'invoice_default_days', 'reminder_days_level_1',
+      'next_invoice_number', 'next_quote_number', 'next_arrival_number', 'invoice_default_days', 'reminder_days_level_1',
       'reminder_days_level_2', 'reminder_days_level_3', 'reminder_fee_amount', 'reminder_interest_rate_override',
       'fiscal_year_start_month', 'preliminary_tax_monthly', 'aktiekapital', 'antal_aktier', 'auto_lock_period_days',
       'next_self_billing_number',
@@ -323,6 +345,10 @@ async function runSettingsWrite(
         deadlines_will_regenerate: preview.deadlines_will_regenerate,
         dimension_codes_will_import: preview.dimension_codes_will_import,
         warnings: [...((preview.warnings as OperationWarning[] | undefined) ?? []), ...agreementWarnings],
+        // What the register answered about the change, when it differs: only
+        // settings.update can carry it (the säte is its field), and its
+        // preview token leaves the key out (volatilePreviewKeys).
+        ...(preview[REGISTER_NOTES_PREVIEW_KEY] ? { [REGISTER_NOTES_PREVIEW_KEY]: preview[REGISTER_NOTES_PREVIEW_KEY] } : {}),
       },
     }
   }
@@ -402,6 +428,9 @@ const GeneralSettingsInput = z
   .object({
     ...pickShape(S, GENERAL_SETTINGS_FIELDS),
     contact_person: S.default_our_reference.describe('Default "Vår referens" on new invoices. Null clears it.'),
+    registered_office: S.registered_office.describe(
+      "The säte: the municipality the company is registered in, printed in the annual report and on invoices (not the postal town). Filled from SCB's register when the company is created; the preview of a change to another säte than the register answers says so in register_notes (REGISTERED_OFFICE_DIFFERS_FROM_REGISTER), and it is saved all the same. Null clears it.",
+    ),
     bankgiro: S.bankgiro.describe('7-8 digit Bankgiro with a valid Luhn check digit. Null or empty string clears it.'),
     plusgiro: S.plusgiro.describe('Plusgiro with hyphen and a valid Luhn check digit. Null or empty string clears it.'),
     swedbank_signer_id: S.swedbank_signer_id.describe(
@@ -449,8 +478,10 @@ export const settingsUpdate = defineOperation({
       'invoice_email_texts only accepts the placeholders {fakturanummer} {kundnamn} {förnamn} {företag} {förfallodatum} {belopp}.',
       'reminder_days_level_1 < _2 < _3 must hold after the change (stored values fill in the ones not sent).',
       'The booking engine reads default_voucher_series_per_source_type, not default_voucher_series: send the map to move bookings to another series.',
+      'receipt_voucher_series is the series of vouchers whose underlag is a receipt, whatever way they are booked; it is not a key of default_voucher_series_per_source_type. null or "" clears it.',
       'salary_vacation_year_basis cannot change while open vacation balances exist.',
       'Turning dimensions_enabled on also registers the dimension codes already on journal lines as archived registry values, as the settings page does; the warning DIMENSION_CODES_IMPORTED says how many.',
+      'registered_office (the säte) is filled from SCB\'s register (Säteskommun) when the company is created, so it is the company\'s own entry only if somebody changed it. The dry run of a change to another säte than the register answers (and so a staged change) carries preview.register_notes with REGISTERED_OFFICE_DIFFERS_FROM_REGISTER (registered_office, register_registered_office): the annual report must state the seat registered with Bolagsverket, so the bolagsordning is checked first. The note is advisory: the register is asked best effort, register_notes is outside what the preview token pins, and the commit asks nothing and is never refused or made stale by it. A commit without a dry run gets no note.',
     ],
     example: {
       request: { bankgiro: '991-2346', contact_person: 'Anna Andersson' },
@@ -482,10 +513,14 @@ export const settingsUpdate = defineOperation({
     keywords: ['inställningar', 'företagsinställningar', 'bankgiro', 'påminnelser', 'fakturainställningar'],
     stage: {
       pendingType: 'update_company_settings',
-      title: () => 'Uppdatera företagsinställningar',
+      title: () => stagedTitle('update_company_settings')`Uppdatera företagsinställningar`,
       upgradeParams: upgradeLegacyCompanySettingsParams,
     },
   },
+  // The register's answer about a changed säte is best effort: there at one
+  // dry run, absent at the next. It is no part of what the commit writes, so
+  // it is no part of the pin either (lib/company/registered-office-warning.ts).
+  volatilePreviewKeys: [REGISTER_NOTES_PREVIEW_KEY],
   run: async (ctx, { contact_person, ...fields }, { dryRun }) => {
     const outcome = await runSettingsWrite(ctx, { ...fields, default_our_reference: contact_person }, dryRun)
     if (!outcome.ok || outcome.dryRun) return outcome
@@ -498,6 +533,18 @@ const TaxProfileInput = z
     ...pickShape(S, TAX_PROFILE_FIELDS),
     preliminary_tax_first_due_date: S.preliminary_tax_first_due_date.describe(
       "The first förfallodag in Skatteverket's decision on debiterad preliminärskatt, YYYY-MM-DD: no F-skatt payment deadline is created for a month before it. Null clears it.",
+    ),
+    ink3_exempt_through: S.ink3_exempt_through.describe(
+      "An ideell förening's befrielse from särskild uppgift: the last day of the time Skatteverket's decision covers (SFL 33 kap. 4 §, applied for on SKV 2501), YYYY-MM-DD. No Inkomstdeklaration 3 deadline is created for a räkenskapsår that ends on or before it, unless income_return_required is true. Null clears it.",
+    ),
+    income_return_required: S.income_return_required.describe(
+      "An ideell förening's own answer whether it files an inkomstdeklaration (SFL 30 kap. 4 §: an allmännyttig förening when its income exceeds the grundavdrag, another förening from 200 kronor of taxable income, any förening with underlag for fastighetsskatt, fastighetsavgift, avkastningsskatt or särskild löneskatt; tax-free income is not counted, 5 §). false: helårsmoms is due the 26th of the second month after the räkenskapsår (26 kap. 33 §) and the Inkomstdeklaration 3 deadline becomes the särskild uppgift an allmännyttig förening still files that day (33 kap. 3 and 10 §§). Null: not answered, the deadlines stay as they were. Read only for a form whose duty depends on its income.",
+    ),
+    vat_byraanstand: S.vat_byraanstand.describe(
+      "An enskild firma's byråanstånd for its helårsmoms: the byrå that gives it deklarationshjälp has byråanstånd (SFL 36 kap. 6 §). Without EU trade the helårsmoms is then due 26 June instead of 12 May; kostnadsränta still runs from 13 May (Skatteverket). Read only for an enskild firma; null or false: none.",
+    ),
+    vat_vmb_forenklad: S.vat_vmb_forenklad.describe(
+      "The company's own answer whether it applies förenklad vinstmarginalbeskattning (ML 20 kap. 14 §: the margin of goods bought or sold together without each item's price known, computed for the whole redovisningsperiod) on its VMB accounts (3211 with 4211, and its own accounts with the vmb momskod). true: a period's VMB purchases above its sales are added to the next period's purchases, per momssats, until a later margin uses them (20 kap. 15 §), and ruta 07 is declared after that; the declaration's vmbForenklad shows what was carried. false, or null (not answered): a negative margin is declared as 0 in ruta 07 and carried nowhere, as under normal VMB (20 kap. 13 §). Set it only on the user's word.",
     ),
     accounting_method_correction_reason: S.accounting_method_correction_reason.describe(
       'Needed to change accounting_method in a fiscal year with posted verifikat: why the setting was wrong (a correction, recorded in the behandlingshistorik).',
@@ -527,8 +574,12 @@ export const settingsUpdateTaxProfile = defineOperation({
       'Only an owner or admin of the company may change settings: other members get 403 FORBIDDEN.',
       'Saving regenerates the system tax deadlines for this year and next; completed deadlines keep their status.',
       'preliminary_tax_first_due_date removes the open F-skatt deadlines due from today until its month; one already past due stays: remove it under Deadlines in the app or with gnubok_delete_deadline.',
+      'ink3_exempt_through removes the open Inkomstdeklaration 3 deadlines of the räkenskapsår it covers, unless income_return_required=true: the befrielse covers the särskild uppgift, not an inkomstdeklaration the förening must file under SFL 30 kap. 4 §.',
+      'vat_byraanstand=true moves an enskild firma\'s open helårsmoms deadline without EU trade from 12 May to 26 June. Changed after 12 May: taken back, a row already on 26 June stays there; switched on, an overdue 12 May row stays beside the new 26 June row (remove it with gnubok_delete_deadline).',
+      'income_return_required=false moves an open helårsmoms deadline to the 26th of the second month after the räkenskapsår; one already placed on the later date stays there once the earlier date has passed.',
+      'vat_vmb_forenklad=true is read by every momsdeklaration computed from then on, an earlier period\'s too: a period already filed can show a lower ruta 07 than it was filed with. Correcting that declaration is the company\'s call; nothing is sent by itself.',
       'vat_registered=true needs vat_number (SE + 12 digits) and moms_period, stored or sent.',
-      'vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled.',
+      'vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled; vat_registered=true turns off vat_small_business_exemption.',
       'vat_taxable_base_over_40m requires moms_period=monthly; periodisk sammanställning requires VAT registration and EU trade.',
       'An enskild firma must keep fiscal_year_start_month=1 (BFL 3 kap.).',
       'aktiekapital and antal_aktier are set or cleared together.',
@@ -573,7 +624,7 @@ export const settingsUpdateTaxProfile = defineOperation({
     description:
       'Stage a change to the tax profile: VAT registration and moms period, F-skatt, employer registration, fiscal year start, accounting method, share capital. Approval regenerates the tax deadlines. Owner/admin only.',
     keywords: ['momsperiod', 'momsregistrering', 'f-skatt', 'kontantmetoden', 'faktureringsmetoden', 'räkenskapsår', 'arbetsgivarregistrering', 'aktiekapital'],
-    stage: { pendingType: 'update_company_tax_profile', title: () => 'Ändra skatte- och momsuppgifter' },
+    stage: { pendingType: 'update_company_tax_profile', title: () => stagedTitle('update_company_tax_profile')`Ändra skatte- och momsuppgifter` },
   },
   run: async (ctx, input, { dryRun }) => {
     const outcome = await runSettingsWrite(ctx, input, dryRun)
@@ -652,10 +703,10 @@ export const settingsUpdateBookkeepingLock = defineOperation({
       pendingType: 'update_bookkeeping_lock',
       title: (input) =>
         input.bookkeeping_locked_through === null
-          ? 'Ta bort bokföringslåset'
+          ? stagedTitle('remove_bookkeeping_lock')`Ta bort bokföringslåset`
           : typeof input.bookkeeping_locked_through === 'string'
-            ? `Lås bokföringen till och med ${input.bookkeeping_locked_through}`
-            : 'Ändra automatisk låsning',
+            ? stagedTitle('update_bookkeeping_lock')`Lås bokföringen till och med ${input.bookkeeping_locked_through}`
+            : stagedTitle('update_bookkeeping_lock_auto')`Ändra automatisk låsning`,
     },
   },
   run: async (ctx, { acknowledge_filed_vat_periods: acknowledged, ...input }, { dryRun }) => {

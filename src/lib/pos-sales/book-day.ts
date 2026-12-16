@@ -1,7 +1,7 @@
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking, fiscalPeriodForPreview, withOpenedFiscalYear } from '@/lib/bookkeeping/booking-period'
 import { resolveSekAmountOrNull } from '@/lib/bookkeeping/currency-utils'
 import { toEntryPreview } from '@/lib/bookkeeping/entry-preview'
 import { BookkeepingDatabaseError, isBookkeepingError } from '@/lib/bookkeeping/errors'
@@ -15,6 +15,7 @@ import { resolvePosSalesSettings } from './settings'
 import { normalizeDaySummary, type PosConnectionRow, type PosSalesDayRow } from './types'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import type { LinkBasisColumns } from '@/lib/links/link-basis'
+import { postedDespiteCommitError } from '@/lib/posting/commit-recovery'
 import { postingPort } from '@/lib/posting/port'
 import { mappingVersion } from '@/lib/posting/mapping-version'
 import type { BusinessEventDraft } from '@/lib/posting/types'
@@ -186,8 +187,9 @@ export async function bookPosSalesDay(
   if (verdict.locked) {
     return { ok: false, code: 'PERIOD_LOCKED', details: { reason: verdict.reason, entry_date: day.business_date } }
   }
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, day.business_date)
-  if (!fiscalPeriodId) return { ok: false, code: 'POS_DAY_NO_FISCAL_PERIOD', details: { entry_date: day.business_date } }
+  const findPeriod = options.dryRun ? fiscalPeriodForPreview : fiscalPeriodForBooking
+  const fiscalPeriodId = await findPeriod(supabase, companyId, day.business_date)
+  if (fiscalPeriodId === null) return { ok: false, code: 'POS_DAY_NO_FISCAL_PERIOD', details: { entry_date: day.business_date } }
 
   const entryInput: CreateJournalEntryInput = {
     fiscal_period_id: fiscalPeriodId,
@@ -212,7 +214,7 @@ export async function bookPosSalesDay(
         provider_name: connection.provider_name,
         raw_sha256: day.raw_sha256,
         acknowledged_issues: evaluation.status === 'needs_review' ? evaluation.reasons : [],
-        journal_entry: toEntryPreview(entryInput),
+        journal_entry: await withOpenedFiscalYear(supabase, companyId, toEntryPreview(entryInput)),
       },
     }
   }
@@ -277,14 +279,10 @@ export async function bookPosSalesDay(
     // A commit whose answer was lost may still have posted: a posted voucher
     // keeps its link (the freeze trigger refuses the unlink anyway) and the
     // day is marked booked below.
-    const { data: landed } = await admin
-      .from('journal_entries')
-      .select('id, status, voucher_series, voucher_number')
-      .eq('id', draft.id)
-      .maybeSingle()
-    if ((landed as { status?: string } | null)?.status === 'posted') {
+    const landed = await postedDespiteCommitError(admin, draft.id)
+    if (landed) {
       log.warn('pos day commit answered an error but the voucher is posted', { dayId: day.id, entryId: draft.id })
-      committed = landed as JournalEntry
+      committed = landed
     } else {
       await admin.from('pos_sales_days').update({ journal_entry_id: null }).eq('id', day.id).eq('journal_entry_id', draft.id)
       await cancelDraft()

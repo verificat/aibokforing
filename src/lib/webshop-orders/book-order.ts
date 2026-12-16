@@ -10,11 +10,14 @@ import type { BusinessEventDraft } from '@/lib/posting/types'
 import { ensureWebshopPrefillAccounts } from '@/lib/webshop-orders/ensure-accounts'
 import { checkOrderBankRow, linkOrderBankRow, type OrderBankRowLink } from '@/lib/webshop-orders/order-bank-row'
 import { readReleasedWebshopBookings } from '@/lib/webshop-orders/released-booking'
+import { resolvePaymentAccount } from '@/lib/webshop-orders/booking-lines'
+import { sameOrderRefusalOf, type SameOrderRefusal } from '@/lib/webshop-orders/same-order'
 import type {
   CreateJournalEntryLineInput,
   Currency,
   JournalEntry,
   WebshopOrder,
+  WebshopStoreSettings,
 } from '@/types'
 
 /**
@@ -24,7 +27,8 @@ import type {
  * routes:
  *
  *   1. assertOrderBookable(): state guards (already booked/invoiced, unpaid,
- *      refund-of-invoiced-parent, legacy transactions-feed overlap).
+ *      refund-of-invoiced-parent, legacy transactions-feed overlap, the same
+ *      order from Kustom and from the shop's feed).
  *   2. resolveOrderFx(): booking-time retry for a missing SEK conversion on
  *      non-SEK rows.
  *   3. bookOrderThroughEngine(): chart repair for our own prefill accounts,
@@ -52,6 +56,7 @@ export interface OrderBookableFailure {
     | 'WEBSHOP_ORDER_NOT_PAID'
     | 'WEBSHOP_ORDER_LEGACY_TRANSACTION_BOOKED'
     | 'WEBSHOP_ORDER_LEGACY_TRANSACTION_OPEN'
+    | SameOrderRefusal
     | 'WEBSHOP_ORDER_REBOOK_OTHER_SERIES_OR_YEAR'
     | 'WEBSHOP_ORDER_READ_FAILED'
   details?: Record<string, unknown>
@@ -163,6 +168,16 @@ export async function assertOrderBookable(
       }
     }
   }
+
+  // The same order from Kustom's settlement report and from the shop's own
+  // feed books from one of them only (./same-order.ts).
+  let sameOrder: SameOrderRefusal | null
+  try {
+    sameOrder = await sameOrderRefusalOf(supabase, companyId, order)
+  } catch {
+    return { code: 'WEBSHOP_ORDER_READ_FAILED' }
+  }
+  if (sameOrder) return { code: sameOrder, details: { order_number: order.order_number } }
 
   return null
 }
@@ -276,23 +291,62 @@ export type OrderBookingPlacement =
   | { ok: false; failure: OrderBookableFailure }
 
 /**
+ * The series the order's store books its payment method in (the series on
+ * the method's row under Bokföring per betalsätt), or undefined to take the
+ * company's series for webshop orders. Reads the store's settings unless the
+ * caller already has them; throws when the read fails.
+ */
+async function storeSeriesOf(
+  supabase: SupabaseClient,
+  companyId: string,
+  order: Pick<WebshopOrder, 'platform' | 'store_scope' | 'payment_method'>,
+  settings: Pick<WebshopStoreSettings, 'payment_method_account_map'> | null | undefined,
+): Promise<string | undefined> {
+  if (!order.payment_method) return undefined
+  let storeSettings = settings
+  if (storeSettings === undefined) {
+    const { data, error } = await supabase
+      .from('webshop_store_settings')
+      .select('payment_method_account_map')
+      .eq('company_id', companyId)
+      .eq('platform', order.platform)
+      .eq('store_scope', order.store_scope)
+      .maybeSingle()
+    if (error) throw new Error(`webshop_store_settings read failed: ${error.message}`)
+    storeSettings = (data as Pick<WebshopStoreSettings, 'payment_method_account_map'> | null) ?? null
+  }
+  return resolvePaymentAccount(order, storeSettings).voucherSeries ?? undefined
+}
+
+/**
  * Where the order's verifikat may be booked. An order never booked takes the
- * caller's series and period. A released order books again in the series and
+ * caller's series, else the series its store books its payment method in,
+ * else the company's series for webshop orders, and the caller's period. A
+ * released order books again in the series and
  * fiscal year of the verifikat its storno reversed, which the storno shares:
  * the new verifikat is numbered after the storno, so Radera senaste verifikat
  * can never delete the storno and post the old verifikat again beside the new
  * one, and the new verifikat cannot be deleted while the order names it (the
  * pointer's foreign key has no delete action). A caller asking for another
- * series or year is refused. Throws when the verifikat cannot be read.
+ * series or year is refused; the store's series never is, since it is only
+ * a default. Throws when the verifikat or the store's settings cannot be
+ * read. `store_settings` saves the read when the caller holds the store's
+ * settings already.
  */
 export async function placeOrderBooking(
   supabase: SupabaseClient,
   companyId: string,
-  order: Pick<WebshopOrder, 'journal_entry_id'>,
-  placement: { fiscal_period_id: string; voucher_series?: string },
+  order: Pick<WebshopOrder, 'journal_entry_id' | 'platform' | 'store_scope' | 'payment_method'>,
+  placement: {
+    fiscal_period_id: string
+    voucher_series?: string
+    store_settings?: Pick<WebshopStoreSettings, 'payment_method_account_map'> | null
+  },
 ): Promise<OrderBookingPlacement> {
   if (!order.journal_entry_id) {
-    return { ok: true, claimFrom: null, voucherSeries: placement.voucher_series }
+    const voucherSeries =
+      placement.voucher_series ?? (await storeSeriesOf(supabase, companyId, order, placement.store_settings))
+    return { ok: true, claimFrom: null, voucherSeries }
   }
   const released = (await readReleasedWebshopBookings(supabase, companyId, [order.journal_entry_id])).get(
     order.journal_entry_id,
@@ -347,6 +401,8 @@ export async function bookOrderThroughEngine(
   order: WebshopOrder,
   input: BookOrderEngineInput,
   log: Logger,
+  /** The store's settings when the caller holds them (the bulk sweep): saves placeOrderBooking's read. */
+  options: { storeSettings?: Pick<WebshopStoreSettings, 'payment_method_account_map'> | null } = {},
 ): Promise<BookOrderEngineOutcome> {
   const orderId = order.id
   let placed: OrderBookingPlacement
@@ -354,6 +410,7 @@ export async function bookOrderThroughEngine(
     placed = await placeOrderBooking(supabase, companyId, order, {
       fiscal_period_id: input.fiscal_period_id,
       voucher_series: input.voucher_series,
+      store_settings: options.storeSettings,
     })
   } catch (err) {
     log.error('webshop order placement read failed', err as Error, { orderId })
@@ -443,15 +500,12 @@ export async function bookOrderThroughEngine(
     return { ok: false, kind: 'claimed_elsewhere' }
   }
 
-  let journalEntry: JournalEntry | null
-  try {
-    journalEntry = await postingPort.commitJournalEntry({ supabase, companyId, userId, entryId: draft.id })
-  } catch (err) {
-    // Unlink so the row does not point at a cancelled draft, then cancel.
-    // Order matters: the financial-freeze trigger keys on journal_entry_id
-    // being set, but journal_entry_id itself is not in its protected list,
-    // so the unlink passes. A released order gets its reversed verifikat
-    // back, never nothing.
+  // Unlink so the row does not point at a cancelled draft, then cancel.
+  // Order matters: the financial-freeze trigger keys on journal_entry_id
+  // being set, but journal_entry_id itself is not in its protected list,
+  // so the unlink passes. A released order gets its reversed verifikat
+  // back, never nothing.
+  const releaseClaim = async () => {
     await supabase
       .from('webshop_orders')
       .update({ journal_entry_id: claimFrom })
@@ -459,6 +513,33 @@ export async function bookOrderThroughEngine(
       .eq('company_id', companyId)
       .eq('journal_entry_id', draft.id)
     await cancelDraft()
+  }
+
+  // The same order from Kustom and the shop's feed (./same-order.ts), read
+  // again with this row claimed: a row of the other source posted since the
+  // guard, or claimed at the same moment, makes this booking let go.
+  let sameOrder: SameOrderRefusal | null
+  try {
+    sameOrder = await sameOrderRefusalOf(supabase, companyId, order)
+  } catch (err) {
+    log.error('webshop order same-order read failed after the claim', err as Error, { orderId })
+    await releaseClaim()
+    return { ok: false, kind: 'not_bookable', failure: { code: 'WEBSHOP_ORDER_READ_FAILED' } }
+  }
+  if (sameOrder) {
+    await releaseClaim()
+    return {
+      ok: false,
+      kind: 'not_bookable',
+      failure: { code: 'WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE', details: { order_number: order.order_number } },
+    }
+  }
+
+  let journalEntry: JournalEntry | null
+  try {
+    journalEntry = await postingPort.commitJournalEntry({ supabase, companyId, userId, entryId: draft.id })
+  } catch (err) {
+    await releaseClaim()
     return { ok: false, kind: 'engine_error', stage: 'commit', error: err }
   }
 

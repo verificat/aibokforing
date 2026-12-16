@@ -3,6 +3,8 @@ import type { ArticleType, Currency, Customer, DeductionType, InvoiceDocumentTyp
 import {
   deriveInvoiceVatHeader,
   explainVatTreatment,
+  lineLeavesServicesAbroad,
+  lineVatDefaults,
   outsideScopeLineRefusal,
   resolveInvoiceVatRules,
   type InvoiceVatOverride,
@@ -12,6 +14,7 @@ import {
 import { isOutsideScopeInvoiceTreatment, isZeroRatedInvoiceTreatment } from '@/lib/bookkeeping/invoice-line-vat-treatment'
 import { isInvoiceLinePostingAccount, isZeroVatOnlyPostingAccount } from '@/lib/invoices/posting-account'
 import { normalizeCountryCode } from '@/lib/vat/country-codes'
+import { servicesSuppliedAbroadApply } from '@/lib/vat/services-supplied-abroad'
 import { normalizeDeliveryAddress, type InvoiceDeliveryAddress } from '@/lib/invoices/delivery-address'
 import { computeLineNet, computeLineVat } from '@/lib/bookkeeping/invoice-line-amounts'
 import { roundOre } from '@/lib/money'
@@ -39,6 +42,7 @@ import {
 import { revealStoredCustomerPersonalNumber } from '@/lib/customers/protect-personal-number'
 import { checkAccountingMethod } from '@/lib/company/accounting-method'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { readSmallBusinessExemption, smallBusinessExemptionApplies } from '@/lib/invoices/small-business-exemption'
 import { resolveLineVatTreatment } from '@/lib/bookkeeping/invoice-line-vat-treatment'
 import { consumerCreditRefusal } from '@/lib/invoices/consumer-credit'
 import {
@@ -48,6 +52,7 @@ import {
   deriveArticleTypeRevenueAccount,
   usableArticleTypeAccounts,
 } from '@/lib/invoices/article-type-revenue-account'
+import { amountOnlyLineIssue } from '@/lib/invoices/amount-only-line'
 
 /**
  * Shared invoice write-builder.
@@ -95,7 +100,8 @@ import {
  * phantom-column scanner (tests/schema/no-phantom-columns.test.ts), which
  * cannot resolve a select built at runtime.
  *
- *  - customer_type, vat_number_validated, country: decide the VAT treatment
+ *  - customer_type, vat_number_validated, country, services_supplied_abroad:
+ *    decide the VAT treatment
  *  - id, vat_number: explainVatTreatment (which condition failed, remediation)
  *  - personal_number: ROT/RUT fallback to the customer card (individual only)
  *
@@ -105,7 +111,7 @@ import {
  */
 export type InvoiceBuilderCustomer = Pick<
   Customer,
-  'id' | 'customer_type' | 'vat_number' | 'vat_number_validated' | 'personal_number'
+  'id' | 'customer_type' | 'vat_number' | 'vat_number_validated' | 'personal_number' | 'services_supplied_abroad'
 > & { country: string | null }
 
 // The validated line shape (a superset of what create/update schemas produce).
@@ -118,6 +124,8 @@ export interface InvoiceWriteItemInput {
   /** Percentage discount on the line (0-100). Omitted/null = 0; line_total
    *  and vat_amount are computed NET of it (lib/bookkeeping/invoice-line-amounts.ts). */
   discount_percent?: number | null
+  /** Print the row's description and amount only (lib/invoices/amount-only-line.ts). Omitted = false. */
+  amount_only?: boolean | null
   vat_rate?: number
   article_id?: string | null
   revenue_account?: string | null
@@ -239,6 +247,7 @@ export type InvoiceWriteItemRow = {
   unit: string
   unit_price: number
   discount_percent: number
+  amount_only: boolean
   line_total: number
   vat_rate: number
   vat_amount: number
@@ -319,6 +328,15 @@ export async function buildInvoiceWriteData(params: {
     .eq('company_id', companyId)
     .maybeSingle()
   const notVatRegistered = vatSettings?.vat_registered === false
+  // Momsbefriad (ML 18 kap.): only the notice the invoice carries follows from
+  // it. A failed read refuses the write rather than store an invoice without
+  // the notice it needs. A delivery note carries no notice, so it never reads it.
+  let smallBusinessExemption = false
+  if (notVatRegistered && documentType !== 'delivery_note') {
+    const exemptionRead = await readSmallBusinessExemption(supabase, companyId)
+    if (!exemptionRead.ok) return { ok: false, dbError: exemptionRead.error }
+    smallBusinessExemption = exemptionRead.exemption
+  }
   if (notVatRegistered && documentType !== 'delivery_note') {
     for (const item of items) item.vat_rate = 0
   }
@@ -367,6 +385,38 @@ export async function buildInvoiceWriteData(params: {
   if (isOutsideScopeInvoiceTreatment(vatRules.treatment)) {
     const lineRefusal = outsideScopeLineRefusal(items)
     if (lineRefusal) return { ok: false, code: 'INVOICE_VAT_TREATMENT_OUTSIDE_SCOPE_LINE', details: lineRefusal }
+  }
+  // Services supplied abroad (ML 6 kap. 58-59 §§) are services only: a line
+  // that states no rate takes the customer's 0 % default as a service, but a
+  // goods article's line or a ROT/RUT line takes the domestic default
+  // (lineVatDefaults), stated on the line so every step below reads it. The
+  // article types are read only for such a customer, and only for the lines
+  // that leave their rate out.
+  if (
+    resolved.explainFromCustomer &&
+    servicesSuppliedAbroadApply(customer.customer_type, customer.country, customer.services_supplied_abroad)
+  ) {
+    const unrated = items.filter((item) => item.line_type !== 'text' && item.vat_rate === undefined)
+    const articleIds = Array.from(new Set(unrated.map((item) => item.article_id).filter((id): id is string => !!id)))
+    const articleTypes = new Map<string, ArticleType | null>()
+    if (articleIds.length > 0) {
+      const { data: typeRows, error: typeError } = await supabase
+        .from('articles')
+        .select('id, type')
+        .eq('company_id', companyId)
+        .in('id', articleIds)
+      if (typeError) return { ok: false, dbError: typeError }
+      for (const row of (typeRows ?? []) as Array<{ id: string; type?: ArticleType | null }>) {
+        articleTypes.set(row.id, row.type ?? null)
+      }
+    }
+    for (const item of unrated) {
+      const line = {
+        article_type: item.article_id ? (articleTypes.get(item.article_id) ?? null) : null,
+        deduction_type: item.deduction_type ?? null,
+      }
+      if (lineLeavesServicesAbroad(customer, line)) item.vat_rate = lineVatDefaults(customer, line).defaultRate
+    }
   }
 
   // Periodisering guards. The line schema already validates the period shape;
@@ -756,6 +806,7 @@ export async function buildInvoiceWriteData(params: {
   // deriveInvoiceVatHeader for the mixed-rate and Swedish-rate rules).
   const vatHeader = deriveInvoiceVatHeader(vatRules, [...uniqueRates], {
     vatRegistered: !notVatRegistered,
+    smallBusinessExemption: smallBusinessExemptionApplies(smallBusinessExemption, customer, items, { documentType }),
   })
 
   // "Härleds automatiskt" by article type (crm#1661), following the
@@ -947,6 +998,7 @@ export async function buildInvoiceWriteData(params: {
         unit: '',
         unit_price: 0,
         discount_percent: 0,
+        amount_only: false,
         line_total: 0,
         vat_rate: 0,
         vat_amount: 0,
@@ -986,6 +1038,9 @@ export async function buildInvoiceWriteData(params: {
       unit: item.unit,
       unit_price: item.unit_price,
       discount_percent: discountPercent,
+      // Stored only on a row that may print amount only: not on goods, whose
+      // article type is read above (lib/invoices/amount-only-line.ts).
+      amount_only: item.amount_only === true && amountOnlyLineIssue(item, lineArticle(item)?.type) === null,
       line_total: lineTotal,
       vat_rate: itemRate,
       vat_amount: itemVat,

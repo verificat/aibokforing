@@ -11,6 +11,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { errorResponse, type ErrorEnvelope } from '@/lib/errors/get-structured-error'
+import { K3_FIXED_ASSET_NOTE_POSTS } from '../k2-fixed-asset-note'
 import { getNarrative, listFixedAssetNoteRows, saveMergedNarrative, upsertNarrative, type NarrativeRow } from '../narrative-service'
 
 const noopLogger = { error: () => {}, warn: () => {} }
@@ -262,10 +263,10 @@ describe('getNarrative', () => {
   })
 })
 
-// fixed_asset_note_rows and, after it, flerarsoversikt_tkr are newer than the
-// base columns: the code is live before a column's migration has run, so the
-// service must keep working without them (the second one alone:
-// narrative-flerarsoversikt-tkr.test.ts).
+// fixed_asset_note_rows and, after it, flerarsoversikt_tkr,
+// previous_year_equity_movements and comparison_figures are newer than the base columns: the code is
+// live before a column's migration has run, so the service must keep working
+// without them (the second one: narrative-flerarsoversikt-tkr.test.ts).
 describe('a database without the newer columns', () => {
   const missingColumn = Object.assign(new Error('column arsredovisning_narratives.fixed_asset_note_rows does not exist'), {
     name: 'PostgrestError',
@@ -280,23 +281,29 @@ describe('a database without the newer columns', () => {
 
   it('reads the narrative with the columns before it', async () => {
     const { supabase, enqueue, calls } = createQueuedMockSupabase()
-    // Without fixed_asset_note_rows the database lacks the column after it
+    // Without fixed_asset_note_rows the database lacks the columns after it
     // too (migrations run in order): one retry per column left out.
+    enqueue({ error: missingColumn })
+    enqueue({ error: missingColumn })
     enqueue({ error: missingColumn })
     enqueue({ error: missingColumn })
     enqueue({ data: narrativeRow })
     const result = await getNarrative(supabase as unknown as SupabaseClient, 'company-1', 'period-1')
     expect(result).toEqual(narrativeRow)
-    const [first, second, last] = selectedColumns(calls)
+    const [first, second, third, fourth, last] = selectedColumns(calls)
     expect(first).toContain('fixed_asset_note_rows')
-    expect(second).toBe(first.replace(', flerarsoversikt_tkr', ''))
+    expect(second).toBe(first.replace(', comparison_figures', ''))
+    expect(third).toBe(second.replace(', previous_year_equity_movements', ''))
+    expect(fourth).toBe(third.replace(', flerarsoversikt_tkr', ''))
     expect(last).not.toContain('fixed_asset_note_rows')
     // The last read asks for everything else the first read asked for.
-    expect(last).toBe(first.replace(', fixed_asset_note_rows, flerarsoversikt_tkr', ''))
+    expect(last).toBe(first.replace(', fixed_asset_note_rows, flerarsoversikt_tkr, previous_year_equity_movements, comparison_figures', ''))
   })
 
   it('saves the other fields with the columns before it', async () => {
     const { supabase, enqueue, calls } = createQueuedMockSupabase()
+    enqueue({ error: missingColumn })
+    enqueue({ error: missingColumn })
     enqueue({ error: missingColumn })
     enqueue({ error: missingColumn })
     enqueue({ data: narrativeRow })
@@ -304,19 +311,20 @@ describe('a database without the newer columns', () => {
       description: 'Bolaget bedriver konsultverksamhet.',
     })
     expect(result).toEqual(narrativeRow)
-    const [first, , last] = selectedColumns(calls)
-    expect(first).toContain('fixed_asset_note_rows')
-    expect(last).not.toContain('fixed_asset_note_rows')
+    const columns = selectedColumns(calls)
+    expect(columns[0]).toContain('fixed_asset_note_rows')
+    expect(columns[columns.length - 1]).not.toContain('fixed_asset_note_rows')
     // Every attempt writes the same row: the fallback changes what is read back, not what is saved.
     const writes = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0])
-    expect(writes).toHaveLength(3)
-    expect(writes[1]).toEqual(writes[0])
-    expect(writes[2]).toEqual(writes[0])
+    expect(writes).toHaveLength(5)
+    for (const write of writes) expect(write).toEqual(writes[0])
   })
 
   it('fails a save of the stated rows themselves instead of losing them', async () => {
     const { supabase, enqueue, calls } = createQueuedMockSupabase()
     const unknownColumn = Object.assign(new Error("Could not find the 'fixed_asset_note_rows' column"), { name: 'PostgrestError', code: 'PGRST204' })
+    enqueue({ error: unknownColumn })
+    enqueue({ error: unknownColumn })
     enqueue({ error: unknownColumn })
     enqueue({ error: unknownColumn })
     enqueue({ data: narrativeRow })
@@ -325,15 +333,18 @@ describe('a database without the newer columns', () => {
       fixed_asset_note_rows: stated,
     }).catch((e: unknown) => e)
     expect(err).toMatchObject({ code: 'PGRST204' })
-    // Tried again without the column after it, never without the rows.
+    // Tried again without the columns after it, never without the rows.
     const writes = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0])
-    expect(writes).toHaveLength(2)
+    expect(writes).toHaveLength(4)
     for (const write of writes) expect(write).toMatchObject({ fixed_asset_note_rows: stated })
   })
 
-  it('saves the stated rows on a database that only lacks the column after them', async () => {
+  it('saves the stated rows on a database that only lacks the columns after them', async () => {
     const { supabase, enqueue, calls } = createQueuedMockSupabase()
-    enqueue({ error: Object.assign(new Error('column arsredovisning_narratives.flerarsoversikt_tkr does not exist'), { name: 'PostgrestError', code: '42703' }) })
+    const tkrMissing = Object.assign(new Error('column arsredovisning_narratives.flerarsoversikt_tkr does not exist'), { name: 'PostgrestError', code: '42703' })
+    enqueue({ error: tkrMissing })
+    enqueue({ error: tkrMissing })
+    enqueue({ error: tkrMissing })
     enqueue({ data: narrativeRow })
     const stated = { ByggnaderMark: { 'cost.omrakningsdifferenser': 100_000 } }
     const result = await upsertNarrative(supabase as unknown as SupabaseClient, 'company-1', 'user-1', 'period-1', {
@@ -341,12 +352,72 @@ describe('a database without the newer columns', () => {
       flerarsoversikt_tkr: false,
     })
     expect(result).toEqual(narrativeRow)
-    const [first, retry] = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0] as Record<string, unknown>)
+    const [first, , , retry] = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0] as Record<string, unknown>)
     expect(first).toMatchObject({ fixed_asset_note_rows: stated, flerarsoversikt_tkr: false })
     expect(retry).toMatchObject({ fixed_asset_note_rows: stated })
     expect(retry).not.toHaveProperty('flerarsoversikt_tkr')
     // The rows are still read back.
-    expect(selectedColumns(calls)[1]).toContain('fixed_asset_note_rows')
+    expect(selectedColumns(calls)[3]).toContain('fixed_asset_note_rows')
+  })
+
+  it('fails a save of the stated equity movements instead of losing them', async () => {
+    const { supabase, enqueue, calls } = createQueuedMockSupabase()
+    const unknownMovements = Object.assign(new Error("Could not find the 'previous_year_equity_movements' column"), { name: 'PostgrestError', code: 'PGRST204' })
+    enqueue({ error: unknownMovements })
+    enqueue({ error: unknownMovements })
+    enqueue({ data: narrativeRow })
+    const stated = { BalanseratResultat: { utdelning: -150_000 } }
+    const err = await upsertNarrative(supabase as unknown as SupabaseClient, 'company-1', 'user-1', 'period-1', {
+      previous_year_equity_movements: stated,
+    }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ code: 'PGRST204' })
+    // Tried again without the column after it only, never without the movements: they would be lost.
+    const writes = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0])
+    expect(writes).toHaveLength(2)
+    for (const write of writes) expect(write).toMatchObject({ previous_year_equity_movements: stated })
+  })
+
+  it('saves the other fields on a database that only lacks the stated equity movements', async () => {
+    const { supabase, enqueue, calls } = createQueuedMockSupabase()
+    const missingMovements = Object.assign(new Error('column arsredovisning_narratives.previous_year_equity_movements does not exist'), { name: 'PostgrestError', code: '42703' })
+    enqueue({ error: missingMovements })
+    enqueue({ error: missingMovements })
+    enqueue({ data: narrativeRow })
+    const result = await upsertNarrative(supabase as unknown as SupabaseClient, 'company-1', 'user-1', 'period-1', {
+      description: 'Bolaget bedriver konsultverksamhet.',
+    })
+    expect(result).toEqual(narrativeRow)
+    const [first, , retry] = selectedColumns(calls)
+    expect(first).toContain('previous_year_equity_movements')
+    expect(retry).toBe(first.replace(', previous_year_equity_movements, comparison_figures', ''))
+  })
+
+  it('fails a save of the stated comparison figures instead of losing them', async () => {
+    const { supabase, enqueue, calls } = createQueuedMockSupabase()
+    enqueue({ error: Object.assign(new Error("Could not find the 'comparison_figures' column"), { name: 'PostgrestError', code: 'PGRST204' }) })
+    enqueue({ data: narrativeRow })
+    const stated = { Nettoomsattning: 520_000 }
+    const err = await upsertNarrative(supabase as unknown as SupabaseClient, 'company-1', 'user-1', 'period-1', {
+      comparison_figures: stated,
+    }).catch((e: unknown) => e)
+    expect(err).toMatchObject({ code: 'PGRST204' })
+    // No retry without the column: the figures would be lost.
+    const writes = calls.filter((call) => call.method === 'upsert').map((call) => call.args[0])
+    expect(writes).toHaveLength(1)
+    expect(writes[0]).toMatchObject({ comparison_figures: stated })
+  })
+
+  it('saves the other fields on a database that only lacks the comparison figures', async () => {
+    const { supabase, enqueue, calls } = createQueuedMockSupabase()
+    enqueue({ error: Object.assign(new Error('column arsredovisning_narratives.comparison_figures does not exist'), { name: 'PostgrestError', code: '42703' }) })
+    enqueue({ data: narrativeRow })
+    const result = await upsertNarrative(supabase as unknown as SupabaseClient, 'company-1', 'user-1', 'period-1', {
+      description: 'Bolaget bedriver konsultverksamhet.',
+    })
+    expect(result).toEqual(narrativeRow)
+    const [first, retry] = selectedColumns(calls)
+    expect(first).toContain('comparison_figures')
+    expect(retry).toBe(first.replace(', comparison_figures', ''))
   })
 
   it('has no stated rows of earlier years to read', async () => {
@@ -373,6 +444,17 @@ describe('listFixedAssetNoteRows', () => {
       ['period-2', {}],
       ['period-3', {}],
     ])
+  })
+
+  it('keeps the rows of the posts of the note that reads them: the K2 posts, or K3\'s when passed', async () => {
+    const stored = { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: { 'cost.omrakningsdifferenser': 7_000 } }
+    const read = async (posts?: readonly string[]) => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      enqueue({ data: [{ fiscal_period_id: 'period-1', fixed_asset_note_rows: stored }] })
+      return (await listFixedAssetNoteRows(supabase as unknown as SupabaseClient, 'company-1', posts)).get('period-1')
+    }
+    expect(await read()).toEqual({})
+    expect(await read(K3_FIXED_ASSET_NOTE_POSTS)).toEqual(stored)
   })
 
   it('throws on a read failure: the note would open with the wrong balance', async () => {

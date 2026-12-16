@@ -6,6 +6,7 @@ import { roundOre } from '@/lib/money'
 import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
 import { chunk } from '@/lib/utils'
 import { expireStaleDailyBatches, resolveDailyBatchOwner } from '@/lib/pending-operations/daily-batch-staging'
+import { emitProposalsCreated } from '@/lib/pending-operations/events'
 import { getRiskLevel } from '@/lib/pending-operations/risk-tiers'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
 import { loadCollectionsGateFacts } from './availability'
@@ -25,6 +26,8 @@ import { normalizeConnectionRow, type CollectionConnectionRow } from './connecti
 import { collectionsGate, readCollectionsEnv, type CollectionsEnv, type CollectionsGateFacts } from './flags'
 import { HandoverNotFoundError } from './readiness'
 import { resolveStartStep, startStepsFor } from './start-step'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
+import { titleI18nColumn, writeWithTitleMessage } from '@/lib/pending-operations/staged-title-column'
 
 /**
  * The daily collections batch (build spec 3.6): once a day, per company with
@@ -355,9 +358,11 @@ export interface StageBatchInput {
   now: Date
 }
 
-/** Swedish, as every staged operation's title (the /pending list is in Swedish). */
-export function batchTitle(batchDate: string, count: number): string {
-  return `Inkassoomgång ${batchDate}: ${count} ${count === 1 ? 'faktura' : 'fakturor'} att granska`
+/** The batch's staged title (lib/pending-operations/staged-title.ts): Swedish text, read in the approver's language. */
+export function batchTitle(batchDate: string, count: number): StagedTitle {
+  return count === 1
+    ? stagedTitle('collections_daily_batch_one')`Inkassoomgång ${batchDate}: ${count} faktura att granska`
+    : stagedTitle('collections_daily_batch')`Inkassoomgång ${batchDate}: ${count} fakturor att granska`
 }
 
 /**
@@ -406,14 +411,16 @@ export async function stageDailyBatch(db: Pick<SupabaseClient, 'from'>, input: S
   }
   const counts = { open: 0, start: 0, approve_step: 0 }
   for (const item of gathered.items) counts[item.kind] += 1
-  const { data: inserted, error: insertError } = await writeWithTraceId((traceId) => db
+  const title = batchTitle(gathered.batchDate, gathered.items.length)
+  const { data: inserted, error: insertError } = await writeWithTraceId((traceId) => writeWithTitleMessage(title.message, (titleMessage) => db
     .from('pending_operations')
     .insert({
       company_id: companyId,
       user_id: owner,
       operation_type: COLLECTIONS_BATCH_TYPE,
       status: 'pending',
-      title: batchTitle(gathered.batchDate, gathered.items.length),
+      title: title.text,
+      ...titleI18nColumn(titleMessage),
       params,
       preview_data: {
         batch_date: gathered.batchDate,
@@ -431,13 +438,14 @@ export async function stageDailyBatch(db: Pick<SupabaseClient, 'from'>, input: S
       ...traceIdColumn(traceId),
       created_at: now.toISOString(),
     })
-    .select('id')
-    .single())
+    .select('id, company_id, user_id, operation_type, risk_level, actor_type, actor_id, created_at')
+    .single()))
   if (insertError) {
     // Another run staged it first (one pending batch per company, one per day).
     if ((insertError as { code?: string }).code === '23505') return { status: 'already_staged', expired }
     throw new Error(`collections batch staging failed: ${insertError.message}`)
   }
+  await emitProposalsCreated([inserted])
   return {
     status: 'staged',
     operationId: (inserted as { id: string }).id,

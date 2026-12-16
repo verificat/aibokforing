@@ -9,7 +9,14 @@ import type { InvoiceDocumentType } from '@/types'
  *
  *   type=invoice|proforma|quote|delivery_note  preselect the document type
  *   type=self_billed                           a received självfaktura
+ *   type=self_billed&inbox=<item id>           the same, filled in from that
+ *                                              Inkorg document's reading, the
+ *                                              document put on its verifikat
  *   copy=<id>                                  a new invoice copied from <id>
+ *   customer=<id>                              a new invoice for that customer
+ *                                              (a customer card's Ny faktura);
+ *                                              the editor selects it only from
+ *                                              the company's own customer list
  */
 
 export const NEW_INVOICE_PATH = '/invoices/new'
@@ -20,6 +27,14 @@ export interface NewEditorParams {
   documentType: InvoiceDocumentType | null
   selfBilled: boolean
   copyFromId: string | null
+  /** The Inkorg item a självfaktura is registered from (PH 325); only with selfBilled. */
+  inboxItemId: string | null
+  /**
+   * The customer a new invoice is for (a customer card's Ny faktura): an id,
+   * never a copy's or a självfaktura's. Only an id shape is read; the editor
+   * selects it only when the company's own customer list holds it.
+   */
+  customerId: string | null
 }
 
 type ParamSource =
@@ -39,6 +54,8 @@ function has(source: ParamSource, key: string): boolean {
 
 const DOCUMENT_TYPES: readonly InvoiceDocumentType[] = ['invoice', 'proforma', 'quote', 'delivery_note']
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export function parseNewEditorParams(source: ParamSource): NewEditorParams {
   const copyFromId = read(source, 'copy')?.trim() || null
   const type = read(source, 'type')
@@ -50,13 +67,21 @@ export function parseNewEditorParams(source: ParamSource): NewEditorParams {
     else if (has(source, 'quote')) documentType = 'quote'
     else if (has(source, 'proforma')) documentType = 'proforma'
   }
-  return { documentType, selfBilled, copyFromId }
+  const inbox = read(source, 'inbox')?.trim() ?? ''
+  const inboxItemId = selfBilled && UUID_RE.test(inbox) ? inbox : null
+  const customer = read(source, 'customer')?.trim() ?? ''
+  const customerId = !copyFromId && !selfBilled && UUID_RE.test(customer) ? customer : null
+  return { documentType, selfBilled, copyFromId, inboxItemId, customerId }
 }
 
-export function newEditorHref(options: { type?: NewEditorType; copyFromId?: string } = {}): string {
+export function newEditorHref(
+  options: { type?: NewEditorType; copyFromId?: string; inboxItemId?: string; customerId?: string } = {},
+): string {
   const params = new URLSearchParams()
   if (options.copyFromId) params.set('copy', options.copyFromId)
   else if (options.type && options.type !== 'invoice') params.set('type', options.type)
+  if (!options.copyFromId && options.type === 'self_billed' && options.inboxItemId) params.set('inbox', options.inboxItemId)
+  if (!options.copyFromId && options.type !== 'self_billed' && options.customerId) params.set('customer', options.customerId)
   const qs = params.toString()
   return qs ? `${NEW_INVOICE_PATH}?${qs}` : NEW_INVOICE_PATH
 }

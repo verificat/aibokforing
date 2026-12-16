@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { eventBus } from '@/lib/events/bus'
+import sv from '@/messages/sv.json'
 
 // Mock dependencies: factory must not reference outer variables
 const mockExchangeCodeForAccount = vi.fn()
@@ -7,6 +8,13 @@ const mockFetchAccountDisplayName = vi.fn()
 vi.mock('@/extensions/general/stripe/lib/connect', () => ({
   exchangeCodeForAccount: (...args: unknown[]) => mockExchangeCodeForAccount(...args),
   fetchAccountDisplayName: (...args: unknown[]) => mockFetchAccountDisplayName(...args),
+}))
+
+// The claim of the first account's balance accounts reads and writes on its
+// own (tested in the extension): here only when it runs and what a failure does.
+const mockClaim = vi.fn()
+vi.mock('@/extensions/general/stripe/lib/balance-claim', () => ({
+  claimFirstAccountBalances: (...args: unknown[]) => mockClaim(...args),
 }))
 
 const { mockFrom, mockGetUser } = vi.hoisted(() => ({
@@ -22,6 +30,21 @@ vi.mock('@/lib/supabase/server', () => ({
 }))
 
 vi.mock('@/lib/init', () => ({ ensureInitialized: vi.fn() }))
+
+// The shared callback's own log lines, read back by the conflict test; every
+// other module logs as usual.
+const { callbackLog } = vi.hoisted(() => {
+  const callbackLog = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: (): unknown => callbackLog }
+  return { callbackLog }
+})
+vi.mock('@/lib/logger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/logger')>()
+  return {
+    ...actual,
+    createLogger: (module: string, base?: Parameters<typeof actual.createLogger>[1]) =>
+      module === 'partner-oauth-callback' ? callbackLog : actual.createLogger(module, base),
+  }
+})
 
 // Only this host resolves in the brands table: a registered white-label domain.
 const BRAND_ORIGIN = 'https://books.partner.example'
@@ -77,6 +100,7 @@ describe('GET /api/extensions/stripe/callback', () => {
       livemode: false,
     })
     mockFetchAccountDisplayName.mockResolvedValue('Test Shop')
+    mockClaim.mockResolvedValue(undefined)
     mockBrandLookup.mockImplementation(async (host: string) => ({
       brand: host === new URL(BRAND_ORIGIN).hostname ? { domain: host } : null,
       lookupFailed: false,
@@ -135,6 +159,45 @@ describe('GET /api/extensions/stripe/callback', () => {
     ])
   })
 
+  it('names the company\'s first Stripe account\'s balance accounts before the new account is active', async () => {
+    const order: string[] = []
+    mockClaim.mockImplementation(async () => {
+      order.push('claim')
+    })
+    const activateChain = mockChain({
+      data: { id: CONNECTION_ID, company_id: 'company-1', user_id: 'user-1', stripe_account_id: 'acct_123', livemode: false },
+    })
+    ;(activateChain.update as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      order.push('activate')
+      return activateChain
+    })
+    mockFrom
+      .mockReturnValueOnce(mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }))
+      .mockReturnValueOnce(mockChain({ error: null }))
+      .mockReturnValueOnce(activateChain)
+
+    const response = await GET(makeRequest({ code: 'ac_123', state: OAUTH_STATE }))
+
+    expect(response.headers.get('location')).toBe('http://localhost:3000/import?mode=stripe&stripe_connected=true')
+    expect(mockClaim).toHaveBeenCalledWith(expect.anything(), 'company-1', 'acct_123')
+    expect(order).toEqual(['claim', 'activate'])
+  })
+
+  it('leaves the new account unactivated when the first account\'s balance accounts cannot be named', async () => {
+    mockClaim.mockRejectedValueOnce(new Error('stripe balance accounts not claimed: timeout'))
+    const cleanup = mockChain({ error: null })
+    mockFrom
+      .mockReturnValueOnce(mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }))
+      .mockReturnValueOnce(mockChain({ error: null }))
+      .mockReturnValueOnce(cleanup)
+
+    const response = await GET(makeRequest({ code: 'ac_123', state: OAUTH_STATE }))
+
+    expect(response.headers.get('location')).toBe('http://localhost:3000/import?mode=stripe&stripe_error=connection_failed')
+    expect((cleanup.update as ReturnType<typeof vi.fn>).mock.calls[0][0]).toMatchObject({ status: 'error', oauth_state: null })
+    expect(mockFrom).toHaveBeenCalledTimes(3)
+  })
+
   it('refuses activation when /connect superseded the pending row mid-callback', async () => {
     // Before the shared callback the activation matched the id alone, so an
     // abandoned flow could revive a row a newer /connect had already retired.
@@ -143,6 +206,8 @@ describe('GET /api/extensions/stripe/callback', () => {
         mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }),
       )
       .mockReturnValueOnce(mockChain({ error: null }))
+      .mockReturnValueOnce(mockChain({ data: null, error: null }))
+      // The re-read finds no active row: superseded rows end in 'error'.
       .mockReturnValueOnce(mockChain({ data: null, error: null }))
 
     const emitted: unknown[] = []
@@ -156,7 +221,88 @@ describe('GET /api/extensions/stripe/callback', () => {
       'http://localhost:3000/import?mode=stripe&stripe_error=invalid_state',
     )
     expect(emitted).toHaveLength(0)
-    expect(mockFrom).toHaveBeenCalledTimes(3)
+    expect(mockFrom).toHaveBeenCalledTimes(4)
+    expect(callbackLog.error).toHaveBeenCalledWith(
+      'Pending connection invalidated before activation',
+      expect.objectContaining({ connectionId: CONNECTION_ID }),
+    )
+  })
+
+  describe('a second callback for the same state', () => {
+    // A double submit at Stripe sends two callbacks with their own codes and
+    // the same state. Both pass the lookup; the first activates the row and
+    // the second's compare-and-set misses seconds later.
+    function secondCallback(activeRow: Record<string, unknown> | null) {
+      const activateChain = mockChain({ data: null, error: null })
+      const recheckChain = mockChain({ data: activeRow, error: null })
+      mockFrom
+        .mockReturnValueOnce(
+          mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }),
+        )
+        .mockReturnValueOnce(mockChain({ error: null }))
+        .mockReturnValueOnce(activateChain)
+        .mockReturnValueOnce(recheckChain)
+      return { activateChain, recheckChain }
+    }
+
+    it('reports connected when the first activated this row with the same account', async () => {
+      const { recheckChain } = secondCallback({ id: CONNECTION_ID, stripe_account_id: 'acct_123' })
+      const emitted: unknown[] = []
+      eventBus.on('stripe.connected', async (event) => {
+        emitted.push(event)
+      })
+
+      const response = await GET(makeRequest({ code: 'ac_456', state: OAUTH_STATE }))
+
+      expect(response.headers.get('location')).toBe(
+        'http://localhost:3000/import?mode=stripe&stripe_connected=true',
+      )
+      // Only read: the row this state named, the same company and user,
+      // already active. Nothing is written and the event is not sent twice.
+      expect(recheckChain.update).not.toHaveBeenCalled()
+      expect(recheckChain.select).toHaveBeenCalledWith('id, stripe_account_id')
+      expect((recheckChain.eq as ReturnType<typeof vi.fn>).mock.calls).toEqual([
+        ['id', CONNECTION_ID],
+        ['company_id', 'company-1'],
+        ['user_id', 'user-1'],
+        ['status', 'active'],
+      ])
+      expect(emitted).toHaveLength(0)
+      expect(mockFrom).toHaveBeenCalledTimes(4)
+      expect(callbackLog.error).not.toHaveBeenCalled()
+      expect(callbackLog.info).toHaveBeenCalledWith(
+        'Connection already activated by an earlier callback for the same state',
+        { connectionId: CONNECTION_ID },
+      )
+    })
+
+    it('stays an error when the active row holds another Stripe account', async () => {
+      secondCallback({ id: CONNECTION_ID, stripe_account_id: 'acct_other' })
+
+      const response = await GET(makeRequest({ code: 'ac_456', state: OAUTH_STATE }))
+
+      expect(response.headers.get('location')).toBe(
+        'http://localhost:3000/import?mode=stripe&stripe_error=invalid_state',
+      )
+      expect(callbackLog.error).toHaveBeenCalledWith(
+        'Pending connection invalidated before activation',
+        expect.objectContaining({ connectionId: CONNECTION_ID }),
+      )
+    })
+
+    it('stays an error when the re-read fails, whatever row comes with the error', async () => {
+      const { recheckChain } = secondCallback(null)
+      ;(recheckChain.maybeSingle as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+        data: { id: CONNECTION_ID, stripe_account_id: 'acct_123' },
+        error: { message: 'timeout', code: '57014' },
+      })
+
+      const response = await GET(makeRequest({ code: 'ac_456', state: OAUTH_STATE }))
+
+      expect(response.headers.get('location')).toBe(
+        'http://localhost:3000/import?mode=stripe&stripe_error=invalid_state',
+      )
+    })
   })
 
   it('refuses with 503 when the stripe extension is not enabled', async () => {
@@ -195,20 +341,63 @@ describe('GET /api/extensions/stripe/callback', () => {
     expect(mockExchangeCodeForAccount).not.toHaveBeenCalled()
   })
 
-  it('reports the conflict when the Stripe account is already connected', async () => {
+  // The Stripe account is active on another company: one account, one company
+  // (stripe_connections_account_active_uniq). An expected refusal, so the
+  // person is told what to do and the log says warning, not error.
+  it('tells the person the Stripe account is connected to another company, as a warning', async () => {
+    const markFailed = mockChain({ error: null })
     mockFrom
       .mockReturnValueOnce(
         mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }),
       )
       .mockReturnValueOnce(mockChain({ error: null }))
-      .mockReturnValueOnce(mockChain({ data: null, error: { code: '23505', message: 'dup' } }))
-      .mockReturnValueOnce(mockChain({ error: null }))
+      .mockReturnValueOnce(
+        mockChain({
+          data: null,
+          error: {
+            code: '23505',
+            message: 'duplicate key value violates unique constraint "stripe_connections_account_active_uniq"',
+          },
+        }),
+      )
+      .mockReturnValueOnce(markFailed)
 
     const response = await GET(makeRequest({ code: 'ac_123', state: OAUTH_STATE }))
 
     expect(response.headers.get('location')).toBe(
       'http://localhost:3000/import?mode=stripe&stripe_error=account_already_connected',
     )
+    // The failed row the Stripe panel shows names the cause and the way out,
+    // the same sentence as the panel's toast for this redirect.
+    const failed = (markFailed.update as ReturnType<typeof vi.fn>).mock.calls[0][0]
+    expect(failed).toMatchObject({ status: 'error', oauth_state: null })
+    expect(failed.error_message).toBe(
+      'Stripe-kontot är redan anslutet i Accounted, i det här eller ett annat företag. Ett Stripe-konto kan bara vara anslutet till ett företag åt gången. Är det anslutet i ett annat företag, koppla från det där först och anslut det sedan här.',
+    )
+    expect(failed.error_message).toBe(sv.settings_payments.error_account_already_connected)
+    expect(callbackLog.warn).toHaveBeenCalledWith(
+      'Partner account already connected',
+      expect.objectContaining({ connectionId: CONNECTION_ID, error: expect.objectContaining({ code: '23505' }) }),
+    )
+    expect(callbackLog.error).not.toHaveBeenCalled()
+  })
+
+  it('still logs an activation failure that is not a conflict as an error', async () => {
+    mockFrom
+      .mockReturnValueOnce(
+        mockChain({ data: { id: CONNECTION_ID, user_id: 'user-1', company_id: 'company-1' } }),
+      )
+      .mockReturnValueOnce(mockChain({ error: null }))
+      .mockReturnValueOnce(mockChain({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }))
+      .mockReturnValueOnce(mockChain({ error: null }))
+
+    const response = await GET(makeRequest({ code: 'ac_123', state: OAUTH_STATE }))
+
+    expect(response.headers.get('location')).toBe(
+      'http://localhost:3000/import?mode=stripe&stripe_error=activation_failed',
+    )
+    expect(callbackLog.error).toHaveBeenCalledWith('Failed to activate connection', expect.objectContaining({ connectionId: CONNECTION_ID }))
+    expect(callbackLog.warn).not.toHaveBeenCalled()
   })
 
   it('redirects without touching Stripe when parameters are missing', async () => {

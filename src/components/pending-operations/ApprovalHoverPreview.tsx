@@ -9,7 +9,7 @@
 // and worked out with the approval's own code (built-verifikat.ts). Each
 // verifikat is the review's own table.
 
-import { useEffect, useState, type ReactElement } from 'react'
+import { useContext, useEffect, useState, type ReactElement } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/info-tooltip'
@@ -18,12 +18,13 @@ import type { PostingLineLike } from '@/lib/bookkeeping/voucher-line-view'
 import { verifikatBuiltAtApproval, type ApprovalVerifikatAnswer } from '@/lib/pending-operations/built-at-approval'
 import type { PendingOperation } from '@/types'
 import { askBuiltVerifikat, BUILT_VERIFIKAT_ASK_AFTER_MS } from './built-verifikat'
-import { StagedLinesTable } from './OperationPreview'
+import { AccountNamesContext, StagedLinesTable } from './OperationPreview'
 import { FactRows, ReviewTitleContext } from './preview-parts'
-import { approvalPreviewOf, type ApprovalPreview } from './review-model'
+import { useProposalTitle } from './proposal-title'
+import { approvalPreviewOf, withoutAccountsInChart, type ApprovalPreview } from './review-model'
 import { singleActionWarning } from './vocabulary'
 
-type PreviewOp = Pick<PendingOperation, 'operation_type' | 'params' | 'preview_data' | 'title'>
+type PreviewOp = Pick<PendingOperation, 'operation_type' | 'params' | 'preview_data' | 'title' | 'title_i18n'>
 
 type T = ReturnType<typeof useTranslations>
 
@@ -43,7 +44,14 @@ interface CardParts {
   built: BuiltRows | null
 }
 
-function cardParts(op: PreviewOp, lockedReason: string | null | undefined, t: T, built: BuiltRows | null): CardParts {
+function cardParts(
+  staged: PreviewOp,
+  lockedReason: string | null | undefined,
+  t: T,
+  built: BuiltRows | null,
+  chart: Readonly<Record<string, string>>,
+): CardParts {
+  const op = { ...staged, preview_data: withoutAccountsInChart(staged, chart) }
   const answer = built?.state === 'answered' ? built.answer : null
   return {
     lockedReason: lockedReason || null,
@@ -138,8 +146,10 @@ export function ApprovalPreviewCard({
   built?: BuiltRows
 }) {
   const t = useTranslations('pending')
-  const parts = cardParts(op, lockedReason, t, verifikatBuiltAtApproval(op) ? (built ?? { state: 'asking' }) : null)
-  return isEmpty(parts) ? null : <Card title={op.title} parts={parts} />
+  const proposalTitle = useProposalTitle()
+  const chart = useContext(AccountNamesContext)
+  const parts = cardParts(op, lockedReason, t, verifikatBuiltAtApproval(op) ? (built ?? { state: 'asking' }) : null, chart)
+  return isEmpty(parts) ? null : <Card title={proposalTitle(op)} parts={parts} />
 }
 
 /**
@@ -199,12 +209,14 @@ export function ApprovalHoverPreview({
   children: ReactElement
 }) {
   const t = useTranslations('pending')
+  const proposalTitle = useProposalTitle()
+  const chart = useContext(AccountNamesContext)
   // The card's state, followed (not controlled), with each opening counted.
   const [card, setCard] = useState({ open: false, opening: 0 })
   const builtAtApproval = !off && verifikatBuiltAtApproval(op)
   const built = useBuiltRows(op, builtAtApproval && card.open, card.opening)
   if (off) return children
-  const parts = cardParts(op, lockedReason, t, builtAtApproval ? built : null)
+  const parts = cardParts(op, lockedReason, t, builtAtApproval ? built : null, chart)
   if (isEmpty(parts)) return children
   return (
     <Tooltip onOpenChange={(open) => setCard((was) => ({ open, opening: open ? was.opening + 1 : was.opening }))}>
@@ -231,7 +243,7 @@ export function ApprovalHoverPreview({
         className="w-[26rem] max-w-[calc(100vw-2rem)] p-3 text-[13px] leading-5"
         onClick={(event) => event.stopPropagation()}
       >
-        <Card title={op.title} parts={parts} />
+        <Card title={proposalTitle(op)} parts={parts} />
       </TooltipContent>
     </Tooltip>
   )

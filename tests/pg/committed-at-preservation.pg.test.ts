@@ -82,34 +82,6 @@ describe('set_committed_at trusted-writer preservation', () => {
     expect(committedAt.toISOString()).toBe(BACKDATED_ISO)
   })
 
-  it('overwrites a preset committed_at when an authenticated member posts', async () => {
-    const { entryId, userId } = await seedBackdatedDraft()
-    const before = Date.now()
-    const committedAt = await withUserContext(userId, async (client) => {
-      // Direct draft -> posted flips from a user session must carry a
-      // sequence-issued voucher number (20260902093000); take one inline.
-      const updated = await client.query(
-        `UPDATE public.journal_entries
-            SET status = 'posted',
-                voucher_number = public.next_voucher_number(company_id, fiscal_period_id, voucher_series)
-          WHERE id = $1 RETURNING id`,
-        [entryId],
-      )
-      // RLS must actually let the member's UPDATE through; 0 rows would make
-      // the assertion below pass vacuously against the seeded value.
-      expect(updated.rowCount).toBe(1)
-      const { rows } = await client.query<{ committed_at: Date }>(
-        `SELECT committed_at FROM public.journal_entries WHERE id = $1`,
-        [entryId],
-      )
-      return rows[0].committed_at
-    })
-    const after = Date.now()
-    expect(committedAt.toISOString()).not.toBe(BACKDATED_ISO)
-    expect(committedAt.getTime()).toBeGreaterThanOrEqual(before - 60_000)
-    expect(committedAt.getTime()).toBeLessThanOrEqual(after + 60_000)
-  })
-
   it('overwrites a preset committed_at when an authenticated member posts via commit_journal_entry', async () => {
     // The laundering path: the RPC is SECURITY DEFINER, so current_user
     // inside it is the function owner. The guard must still see the caller's
@@ -236,16 +208,14 @@ describe('committed_at override audit trail', () => {
   it('writes no override row when an authenticated member posts (stamp path)', async () => {
     const { entryId, userId } = await seedBackdatedDraft()
     await withUserContext(userId, async (client) => {
-      // Direct draft -> posted flips from a user session must carry a
-      // sequence-issued voucher number (20260902093000); take one inline.
-      const updated = await client.query(
-        `UPDATE public.journal_entries
-            SET status = 'posted',
-                voucher_number = public.next_voucher_number(company_id, fiscal_period_id, voucher_series)
-          WHERE id = $1 RETURNING id`,
+      const committed = await client.query<{ voucher_number: number }>(
+        `SELECT c.voucher_number
+           FROM public.journal_entries je
+          CROSS JOIN LATERAL public.commit_journal_entry(je.company_id, je.id) c
+          WHERE je.id = $1`,
         [entryId],
       )
-      expect(updated.rowCount).toBe(1)
+      expect(committed.rows[0].voucher_number).toBeGreaterThan(0)
     })
     expect(await fetchOverrideRows(entryId)).toHaveLength(0)
   })

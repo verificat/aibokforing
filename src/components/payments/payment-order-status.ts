@@ -1,3 +1,5 @@
+import { sumOre } from '@/lib/money'
+import { orderDebitAmount } from '@/lib/payments/orders/debit-match'
 import type { PaymentOrderStatus } from '@/lib/payments/orders/status'
 
 /**
@@ -19,6 +21,16 @@ export const PAYMENT_ORDER_STATUS_BADGE: Partial<Record<PaymentOrderStatus, Stat
   rejected: 'destructive',
   failed: 'destructive',
   cancelled: 'secondary',
+}
+
+/**
+ * The status a Betalningar row reads as. A payment that waits at the bank
+ * unsigned with nobody in its signing (sign_again, beside which the row
+ * offers Signera igen) is not on its way: the bank pays nothing unsigned, so
+ * it reads as waiting for its signature and not as I betalning.
+ */
+export function listedStatus(order: { status: PaymentOrderStatus; sign_again?: boolean }): PaymentOrderStatus {
+  return order.sign_again ? 'awaiting_signature' : order.status
 }
 
 /** The Betalningar page sections, in reading order. */
@@ -45,6 +57,35 @@ export function sectionOf(order: { status: PaymentOrderStatus; outcome_unknown_a
     case 'failed':
       return 'closed'
   }
+}
+
+/**
+ * Planerade in payment-day order, the earliest first, so the list reads as
+ * when money leaves the account. Payments on the same day keep the order the
+ * list came in (the newest created first).
+ */
+export function byPaymentDay<T extends { requested_execution_date: string }>(orders: readonly T[]): T[] {
+  return [...orders].sort((a, b) =>
+    a.requested_execution_date < b.requested_execution_date ? -1 : a.requested_execution_date > b.requested_execution_date ? 1 : 0,
+  )
+}
+
+/**
+ * What the payments take from the paying accounts, one sum per currency in
+ * the order the currencies first appear: each payment counts what its bank debit
+ * moves (orderDebitAmount), so a payment abroad counts the kronor its quote
+ * debits, the fee included, and the sum is what must be on the account.
+ */
+export function debitTotals(
+  orders: readonly { amount: number; currency: string; fx_total_amount?: number | null }[],
+): { currency: string; amount: number }[] {
+  const byCurrency = new Map<string, number[]>()
+  for (const order of orders) {
+    const debit = orderDebitAmount(order)
+    const currency = debit.currency.toUpperCase()
+    byCurrency.set(currency, [...(byCurrency.get(currency) ?? []), debit.amount])
+  }
+  return [...byCurrency].map(([currency, amounts]) => ({ currency, amount: sumOre(amounts) }))
 }
 
 /**
@@ -116,6 +157,41 @@ export function signAgainOrders<T extends { id: string; batch_id: string | null;
  */
 export function signsAnew(view: { status: string; sign_anew?: readonly string[] }): boolean {
   return view.status === 'failed' && (view.sign_anew?.length ?? 0) > 0
+}
+
+/**
+ * A later answer of the same flow keeps what a signing start said about who
+ * signs (account_holder_signs): the polls and a restart of payments already
+ * at the bank do not repeat it, and the payments on screen are the same.
+ */
+export function keepsAccountHolderSigns<V extends { account_holder_signs?: boolean }>(prev: { account_holder_signs?: boolean } | null, view: V): V {
+  return view.account_holder_signs === undefined && prev?.account_holder_signs === true ? { ...view, account_holder_signs: true } : view
+}
+
+/**
+ * Whether the signing screen says that the account's holder has to sign: the
+ * server said the bank waits for the BankID of the holder of a private
+ * account and the person at the screen is not known to be the holder
+ * (account_holder_signs), and the signing waits for that BankID. Never for
+ * another signatory's signature.
+ */
+export function saysAccountHolderSigns(view: { status: string; account_holder_signs?: boolean } | null, secondSignature: boolean): boolean {
+  return !secondSignature && view?.status === 'awaiting_signature' && view.account_holder_signs === true
+}
+
+/**
+ * Whether the signing shows the personnummer field: when no number is known
+ * for the person (signerKnown, signerKnownFor), for another signatory, and
+ * once the server answered a start that it needs one (numberRequired), so a
+ * dialog that guessed wrong never ends where nothing can be typed.
+ */
+export function asksForPersonalNumber(input: { signerKnown: boolean; secondSignature: boolean; numberRequired: boolean }): boolean {
+  return !input.signerKnown || input.secondSignature || input.numberRequired
+}
+
+/** A refused start that says a number is needed: the field is shown, to type it (asksForPersonalNumber). */
+export function refusalAsksForNumber(code: string | null): boolean {
+  return code === 'PAYMENT_SIGNER_PERSONAL_NUMBER_REQUIRED'
 }
 
 /**

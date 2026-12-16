@@ -70,6 +70,25 @@ describe('gnubok_list_pending_operations', () => {
     expect(result.has_more).toBe(false)
   })
 
+  it('says per row whether approving it cannot be taken back: a verifikat can be corrected, a send cannot', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({
+      data: [
+        { id: 'op-1', operation_type: 'create_voucher', status: 'pending', risk_level: 'high' },
+        { id: 'op-2', operation_type: 'send_invoice', status: 'pending', risk_level: 'high' },
+        { id: 'op-3', operation_type: 'categorize_transaction', status: 'pending', risk_level: 'medium' },
+      ],
+      error: null,
+      count: 3,
+    })
+
+    const result = (await listTool.execute({}, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as {
+      operations: Array<Record<string, unknown>>
+    }
+
+    expect(result.operations.map((op) => op.cannot_be_undone)).toEqual([false, true, false])
+  })
+
   it('carries task_state on every row, as the v1 endpoints answer it', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({
@@ -125,7 +144,54 @@ describe('gnubok_list_pending_operations', () => {
 
     expect(result.operations.map((op) => op.proposed_by)).toEqual(['Claude åt Jonas Ek', 'AI-anslutning', 'Tjänstekontot Lager åt Jonas Ek'])
     expect(result.operations.every((op) => !('user_id' in op))).toBe(true)
+    // None of these is a high-risk operation that cannot be taken back.
+    expect(result.operations.map((op) => op.cannot_be_undone)).toEqual([false, false, false])
     expect(findCalls('profiles', 'in')[0]).toEqual(['id', ['user-1', 'user-gone']])
+  })
+
+  it('names who approved a committed one the same way: an AI for the person, a person alone, no raw user id', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({
+      data: [
+        {
+          id: 'op-1',
+          status: 'committed',
+          actor_type: 'mcp_oauth',
+          actor_label: 'Claude (Anthropic)',
+          user_id: 'user-1',
+          result_data: {
+            journal_entry_id: 'entry-1',
+            approver: { actor_type: 'mcp_oauth', actor_label: 'Claude (Anthropic)', user_id: 'user-1', door: 'mcp_chat' },
+          },
+        },
+        {
+          id: 'op-2',
+          status: 'committed',
+          actor_type: 'mcp_oauth',
+          actor_label: 'Claude (Anthropic)',
+          user_id: 'user-1',
+          result_data: { approver: { actor_type: 'user', actor_label: null, user_id: 'user-2' } },
+        },
+        { id: 'op-3', status: 'committed', actor_type: 'user', actor_label: null, user_id: 'user-1', result_data: { journal_entry_id: 'entry-3' } },
+      ],
+      error: null,
+      count: 3,
+    })
+    enqueue({
+      data: [
+        { id: 'user-1', email: 'jonas@example.com', full_name: 'Jonas Ek' },
+        { id: 'user-2', email: 'anna@example.com', full_name: 'Anna Andersson' },
+      ],
+      error: null,
+    })
+
+    const result = (await listTool.execute({ status: 'committed' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as {
+      operations: Array<Record<string, unknown>>
+    }
+
+    expect(result.operations.map((op) => op.approved_by)).toEqual(['Claude åt Jonas Ek', 'Anna Andersson', undefined])
+    expect(result.operations.map((op) => op.result_data)).toEqual([{ journal_entry_id: 'entry-1' }, {}, { journal_entry_id: 'entry-3' }])
+    expect(findCalls('profiles', 'in')[0]).toEqual(['id', ['user-1', 'user-2']])
   })
 
   it("returns each operation's agent_reason, why its stager proposes it", async () => {

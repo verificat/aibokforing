@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { cn, formatCurrency } from '@/lib/utils'
 import {
@@ -22,6 +22,7 @@ import {
   templateLinesSeed,
   withLineAccount,
   withLineAmount,
+  withLineDimension,
   type TemplateLinesEdits,
 } from '@/lib/bookkeeping/template-line-edit'
 import { proposalLinesToFormLines } from '@/lib/bookkeeping/proposal-lines'
@@ -32,12 +33,15 @@ import { KonteringLinesEditor } from '@/components/bookkeeping/KonteringLinesEdi
 import { useCompany } from '@/contexts/CompanyContext'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { parseAmountInput } from '@/lib/money'
-import { ArrowLeftIcon, ArrowUturnLeftIcon, CheckIcon } from '@/components/icons'
+import { ArrowLeftIcon, ArrowUturnLeftIcon, CheckIcon, HashtagIcon } from '@/components/icons'
 import type { BookingTemplateLibrary } from '@/types'
-import { useAccounts, useFiscalPeriods } from '@/lib/reference-data/hooks'
+import { useAccounts, useCompanySettings, useFiscalPeriods } from '@/lib/reference-data/hooks'
 import type { FormLine } from '@/components/bookkeeping/JournalEntryForm'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import VoucherWarningsDialog from '@/components/bookkeeping/VoucherWarningsDialog'
+import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
+import { Badge } from '@/components/ui/badge'
+import NoDocRequiredChoice from '@/components/bookkeeping/NoDocRequiredChoice'
 import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 
 interface Props {
@@ -62,10 +66,20 @@ function isOtherSide(line: DialogLine | undefined, field: 'debit_amount' | 'cred
   return line.side !== (field === 'debit_amount' ? 'debit' : 'credit')
 }
 
+/** A line's dimensions as one short tag, e.g. "KS01 · P001", in dimension number order. */
+function compactDimensions(dimensions: Record<string, string>): string {
+  return Object.entries(dimensions)
+    .filter(([, code]) => code)
+    .sort(([a], [b]) => Number(a) - Number(b))
+    .map(([, code]) => code)
+    .join(' · ')
+}
+
 /**
  * "Bokför från mall" (UI-migration plan PR 4, scene 9): a centered modal
  * with the same picker every other surface uses (catalog, standard and own
- * library templates, by family), then date + editable amount that recomputes
+ * library templates, by family), then date, verifikationstext (the mall's
+ * name until changed) + editable amount that recomputes
  * the kontering live, a "Balanserar" row, and direct booking (user action, so
  * no Granskning detour).
  *
@@ -75,6 +89,10 @@ function isOtherSide(line: DialogLine | undefined, field: 'debit_amount' | 'cred
  * booking, and booking waits until debit and credit match. A new total or
  * another mall computes the lines again; the mall itself is never changed
  * (lib/bookkeeping/template-line-edit.ts).
+ *
+ * A line's kostnadsställe and projekt are booked with it, so they show on the
+ * line as a tag, and with dimensions on, the line's # button opens their
+ * fields under the account, as in Bokför direkt.
  */
 export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Props) {
   const t = useTranslations('bookkeeping')
@@ -84,6 +102,19 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
   const { company } = useCompany()
   const { periods } = useFiscalPeriods()
   const { accounts, isLoading: accountsLoading } = useAccounts()
+  // The # button per line shows only with dimensions on, as in the verifikat
+  // form; a tag the mall set shows either way, because it is booked.
+  const { settings: companySettings } = useCompanySettings()
+  const dimensionsEnabled = companySettings?.dimensions_enabled === true
+  // The line whose dimension fields are open under its account. Every opening
+  // is its own (see dimFieldsRef): a row opened again after a line was removed
+  // can hold another line.
+  const [dimFields, setDimFields] = useState<{ row: number; opening: number } | null>(null)
+  const dimRow = dimFields?.row ?? null
+  const dimOpenings = useRef(0)
+  const setDimRow = (row: number | null) => {
+    setDimFields(row === null ? null : { row, opening: ++dimOpenings.current })
+  }
   const [selected, setSelected] = useState<
     { kind: 'library'; raw: BookingTemplateLibrary } | { kind: 'static'; template: BookingTemplate } | null
   >(null)
@@ -96,6 +127,14 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
   // The warnings a refused booking came back with (VOUCHER_NEEDS_CONFIRMATION),
   // shown for the person to confirm or go back and correct the lines.
   const [voucherWarnings, setVoucherWarnings] = useState<VoucherWarning[] | null>(null)
+  // "Inget underlag krävs", as in Ny verifikation: off until the person turns
+  // it on, sent with a posting only, never with a draft. The route marks the
+  // verifikat it posts and answers beside it whether the mark stuck.
+  const [noDocRequired, setNoDocRequired] = useState(false)
+  const [noDocReason, setNoDocReason] = useState('')
+  // The verifikationstext as typed; null until the person changes it, so it
+  // starts as the mall's name and follows a newly picked mall.
+  const [descriptionInput, setDescriptionInput] = useState<string | null>(null)
 
   // Reset per open so yesterday's half-typed amount never leaks into today.
   useEffect(() => {
@@ -103,7 +142,11 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
     setSelected(null)
     setAmountInput('')
     setEdits(null)
+    setDimFields(null)
+    setDescriptionInput(null)
     setEntryDate(todayIsoStockholm())
+    setNoDocRequired(false)
+    setNoDocReason('')
   }, [open])
 
   const amount = useMemo(() => {
@@ -142,6 +185,9 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
   // Never book lines computed for an amount the field no longer shows.
   const linesPending = selected?.kind === 'static' && staticPreview.loading
   const selectedName = selected ? (selected.kind === 'library' ? selected.raw.name : selected.template.name_sv) : null
+  // A mall booked every day (a dagskassa) gets its date or a changed heading
+  // here instead of one mall per variant, as Ny verifikation allows.
+  const description = (descriptionInput ?? selectedName ?? '').trim()
   const seed = templateLinesSeed(
     selected ? (selected.kind === 'library' ? selected.raw.id : selected.template.id) : '',
     perLine ? 0 : amount,
@@ -151,11 +197,22 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
   const check = useMemo(() => checkTemplateLines(lines), [lines])
   const balanced = !linesPending && check.bookable
 
-  // Every change starts from the lines on screen and belongs to this mall and total.
+  // Every change starts from the lines as they are when it lands and belongs
+  // to this mall and total.
   const editLines = (change: (current: DialogLine[]) => DialogLine[]) => {
     if (linesPending) return
-    setEdits({ seed, lines: change(lines) })
+    setEdits((current) => ({ seed, lines: change(shownTemplateLines(computedLines, current, seed)) }))
   }
+
+  // The mall, total and opening the open dimension fields belong to. A new
+  // code is created by a request, and its pick lands when the request
+  // answers: only while the same fields are still open, so it never reaches
+  // another line, another total or a closed dialog.
+  const dimFieldsKey = dimFields === null ? null : `${seed}#${dimFields.opening}`
+  const dimFieldsRef = useRef<string | null>(null)
+  useEffect(() => {
+    dimFieldsRef.current = dimFieldsKey
+  }, [dimFieldsKey])
 
   const periodForDate = periods.find(
     (p) => p.period_start <= entryDate && entryDate <= p.period_end,
@@ -169,7 +226,7 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
   // `acknowledged`: the warning codes the person confirmed in the warnings
   // dialog. The server checks again and refuses anything new.
   const handleBook = async (asDraft = false, acknowledged?: string[]) => {
-    if (!selected || !balanced) return
+    if (!selected || !balanced || !description) return
     if (!periodForDate) {
       toast({ title: t('tpl_no_period'), variant: 'destructive' })
       return
@@ -184,9 +241,12 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
         body: JSON.stringify({
           fiscal_period_id: periodForDate.id,
           entry_date: entryDate,
-          description: selectedName,
+          description,
           lines: check.postLines,
           ...(acknowledged ? { acknowledged_warnings: acknowledged } : {}),
+          ...(noDocRequired && !asDraft
+            ? { no_document_required: { reason: noDocReason.trim() || null } }
+            : {}),
         }),
         },
       )
@@ -213,14 +273,26 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
           method: 'POST',
         }).catch(() => {})
       }
-      toast({
-        title: asDraft ? t('tpl_toast_draft_saved_title') : t('toast_posted_title'),
-        description: asDraft
-          ? t('tpl_toast_draft_saved_description')
-          : t('toast_posted_description', {
-              voucher: formatVoucher(result.data ?? {}),
-            }),
-      })
+      if (!asDraft && result.no_document_required === false) {
+        // Posted, but "Inget underlag krävs" did not stick: the verifikat
+        // shows as missing underlag until it is marked in the list.
+        toast({
+          title: tLines('toast_created_no_doc_mark_failed_title'),
+          description: tLines('toast_created_no_doc_mark_failed_description', {
+            voucher: formatVoucher(result.data ?? {}),
+          }),
+          variant: 'destructive',
+        })
+      } else {
+        toast({
+          title: asDraft ? t('tpl_toast_draft_saved_title') : t('toast_posted_title'),
+          description: asDraft
+            ? t('tpl_toast_draft_saved_description')
+            : t('toast_posted_description', {
+                voucher: formatVoucher(result.data ?? {}),
+              }),
+        })
+      }
       onOpenChange(false)
       onCreated()
     } catch {
@@ -243,7 +315,17 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
       }}
     />
     <Dialog open={open} onOpenChange={(next) => !submitting && onOpenChange(next)}>
-      <DialogContent className={cn('sm:min-w-[460px]', selected ? 'sm:max-w-2xl' : 'sm:max-w-lg')}>
+      <DialogContent
+        className={cn('sm:min-w-[460px]', selected ? 'sm:max-w-2xl' : 'sm:max-w-lg')}
+        // Escape with a line's dimension fields open closes the fields, not
+        // the dialog and the lines the person has adjusted. Fields left open
+        // on a line that is gone (a cleared total) hold nothing back.
+        onEscapeKeyDown={(e) => {
+          if (dimRow === null || !lines[dimRow]) return
+          e.preventDefault()
+          setDimRow(null)
+        }}
+      >
         <DialogHeader>
           {/* data-ph-mask: the template name is user data */}
           <DialogTitle data-ph-mask="" className="text-lg">
@@ -266,7 +348,11 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
           <div className="space-y-4">
             <button
               type="button"
-              onClick={() => setSelected(null)}
+              onClick={() => {
+                setSelected(null)
+                setDimRow(null)
+                setDescriptionInput(null)
+              }}
               className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
             >
               <ArrowLeftIcon className="h-3.5 w-3.5" />
@@ -296,6 +382,22 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
                     className="tabular-nums"
                   />
                 </div>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="tpl-description">{tLines('description')}</Label>
+              {/* data-ph-mask: the verifikationstext is user data */}
+              <Input
+                id="tpl-description"
+                data-ph-mask=""
+                value={descriptionInput ?? selectedName ?? ''}
+                onChange={(e) => setDescriptionInput(e.target.value)}
+                placeholder={tLines('description_placeholder')}
+                aria-invalid={!description}
+              />
+              {!description && (
+                <p className="text-xs text-destructive">{tLines('validation_description')}</p>
               )}
             </div>
 
@@ -341,7 +443,68 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
                     ...(isOtherSide(lines[index], field) ? { placeholder: '' } : {}),
                   })}
                   onAdd={() => editLines((current) => [...current, { ...BLANK_LINE }])}
-                  onRemove={(index) => editLines((current) => current.filter((_, i) => i !== index))}
+                  onRemove={(index) => {
+                    setDimRow(null)
+                    editLines((current) => current.filter((_, i) => i !== index))
+                  }}
+                  renderAccountExtra={(index) => {
+                    const dimensions = lines[index]?.dimensions
+                    if (dimensionsEnabled && dimRow === index) {
+                      return (
+                        <div className="mt-2">
+                          {/* Keyed by the mall and total: a new total starts
+                              the fields over, so a pick that came too late
+                              for the old lines never shows on the new ones.
+                              Locked while the lines are recomputed, as the
+                              account picker is. */}
+                          <LineDimensionFields
+                            key={seed}
+                            stacked
+                            disabled={linesPending}
+                            dimensions={dimensions}
+                            onChange={(dimNo, code) => {
+                              if (dimFieldsRef.current !== dimFieldsKey) return
+                              editLines((current) => withLineDimension(current, index, dimNo, code))
+                            }}
+                            inputClassName="h-8"
+                          />
+                        </div>
+                      )
+                    }
+                    if (!dimensions || Object.keys(dimensions).length === 0) return null
+                    return (
+                      // A long code wraps inside the account cell instead of running past it.
+                      <Badge
+                        data-ph-mask=""
+                        variant="outline"
+                        className="mt-1 h-auto max-w-full whitespace-normal break-all py-0.75 font-mono text-xs font-normal"
+                      >
+                        {compactDimensions(dimensions)}
+                      </Badge>
+                    )
+                  }}
+                  renderRowActions={
+                    dimensionsEnabled
+                      ? (index) => (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            onClick={() => setDimRow(dimRow === index ? null : index)}
+                            className={
+                              Object.keys(lines[index]?.dimensions ?? {}).length > 0
+                                ? 'text-foreground'
+                                : 'text-muted-foreground'
+                            }
+                            aria-label={tLines('row_dimensions_aria')}
+                            aria-expanded={dimRow === index}
+                            title={tLines('row_dimensions_aria')}
+                          >
+                            <HashtagIcon className="h-3.5 w-3.5" />
+                          </Button>
+                        )
+                      : undefined
+                  }
                   labels={{
                     account: tLines('col_account'),
                     debit: tLines('col_debit'),
@@ -351,7 +514,16 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
                   }}
                   toolbar={
                     edited ? (
-                      <Button type="button" variant="ghost" onClick={() => setEdits(null)}>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        onClick={() => {
+                          // Closing the fields drops a pick still on its way:
+                          // it belongs to lines that are no longer there.
+                          setDimRow(null)
+                          setEdits(null)
+                        }}
+                      >
                         <ArrowUturnLeftIcon className="h-3.5 w-3.5" aria-hidden />
                         {t('tpl_reset_lines')}
                       </Button>
@@ -381,6 +553,14 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
               </div>
             )}
 
+            <NoDocRequiredChoice
+              checked={noDocRequired}
+              onCheckedChange={setNoDocRequired}
+              reason={noDocReason}
+              onReasonChange={setNoDocReason}
+              disabled={submitting !== null}
+            />
+
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={submitting !== null}>
                 {t('tpl_cancel')}
@@ -388,7 +568,7 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
               <Button
                 variant="outline"
                 onClick={() => void handleBook(true)}
-                disabled={!balanced || submitting !== null}
+                disabled={!balanced || !description || submitting !== null}
                 loading={submitting === 'draft'}
                 title={t('tpl_save_draft_tooltip')}
               >
@@ -396,7 +576,7 @@ export default function TemplateBookDialog({ open, onOpenChange, onCreated }: Pr
               </Button>
               <Button
                 onClick={() => void handleBook()}
-                disabled={!balanced || submitting !== null}
+                disabled={!balanced || !description || submitting !== null}
                 loading={submitting === 'book'}
               >
                 {t('tpl_book')}

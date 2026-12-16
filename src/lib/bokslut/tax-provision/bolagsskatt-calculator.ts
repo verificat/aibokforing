@@ -28,11 +28,14 @@ export interface BolagsskattInput {
      *  deducted when the year's överskott is computed, IL 40 kap. 2 §. */
     deficitCarryforward?: number
     /** Schablonintäkt on periodiseringsfond opening balance (statslåneräntan
-     *  × ingående saldo). Computed by periodiseringsfond-service so callers
-     *  can pass it through. */
+     *  × ingående saldo, adjusted for a year that is not twelve months).
+     *  Computed by fondSchablonintakt (dispositions-proposal-builder) so
+     *  callers can pass it through. */
     schablonintaktPeriodiseringsfond?: number
     /** INK2S 4.6d: uppräkning on periodiseringsfonder återförda this year. */
     uppraekningPeriodiseringsfond?: number
+    /** INK2S 4.7 and 4.8 a/c: the share sales' effect on the taxable result (shareSaleTaxEffect). */
+    shareSales?: number
     /** Other adjustments: free-form. */
     other?: number
   }
@@ -45,6 +48,7 @@ export interface BolagsskattComputation {
   deficitCarryforward: number
   schablonintaktPeriodiseringsfond: number
   uppraekningPeriodiseringsfond: number
+  shareSaleAdjustment: number
   otherAdjustments: number
   taxableResult: number
   /** Taxable result before tax, floored to a whole 10 SEK and clamped at zero. */
@@ -95,6 +99,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
   const deficitCarryforward = adjustments.deficitCarryforward ?? 0
   const schablonintaktPeriodiseringsfond = adjustments.schablonintaktPeriodiseringsfond ?? 0
   const uppraekningPeriodiseringsfond = adjustments.uppraekningPeriodiseringsfond ?? 0
+  const shareSaleAdjustment = adjustments.shareSales ?? 0
   const otherAdjustments = adjustments.other ?? 0
 
   // roundOre the sum before it is floored below: five independently sourced
@@ -109,6 +114,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
     deficitCarryforward +
     schablonintaktPeriodiseringsfond +
     uppraekningPeriodiseringsfond +
+    shareSaleAdjustment +
     otherAdjustments,
   )
 
@@ -124,6 +130,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
     deficitCarryforward,
     schablonintaktPeriodiseringsfond,
     uppraekningPeriodiseringsfond,
+    shareSaleAdjustment,
     otherAdjustments,
     taxableResult,
     taxableResultClamped,

@@ -29,6 +29,14 @@ describe('booksOnIssue', () => {
     expect(booksOnIssue('invoice', { accountingMethod: 'accrual', deferInvoiceBooking: true })).toBe(false)
   })
 
+  it('books an EU sale at issue under kontantmetoden too, like the issue step', () => {
+    const cash = { accountingMethod: 'cash', deferInvoiceBooking: false } as const
+    expect(booksOnIssue('invoice', { ...cash, vatTreatment: 'reverse_charge' })).toBe(true)
+    expect(booksOnIssue('invoice', { ...cash, vatTreatment: 'export' })).toBe(false)
+    expect(booksOnIssue('invoice', { ...cash, vatTreatment: 'standard_25' })).toBe(false)
+    expect(booksOnIssue('quote', { ...cash, vatTreatment: 'reverse_charge' })).toBe(false)
+  })
+
   it('never books a quote, proforma or följesedel', () => {
     for (const type of ['quote', 'proforma', 'delivery_note'] as const) {
       expect(booksOnIssue(type, { accountingMethod: 'accrual', deferInvoiceBooking: false })).toBe(false)
@@ -181,7 +189,7 @@ describe('resolveEditorMenu', () => {
       mailboxReady: NO_MAILBOX_READY,
     })
     const menu = resolveEditorMenu({ ...primary({ channel: 'manual' }), channelOptions: blocked })
-    expect(menu?.channels[0]).toMatchObject({ channel: 'email', available: false, reason: 'no_email_plan', selected: false })
+    expect(menu?.channels[0]).toMatchObject({ channel: 'email', available: false, reason: 'free_emails_sent', selected: false })
     expect(menu?.channels[1]).toMatchObject({ channel: 'manual', selected: true })
   })
 })

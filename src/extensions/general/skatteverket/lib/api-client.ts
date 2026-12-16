@@ -5,7 +5,7 @@ import {
   CONNECTOR_UPSTREAM_AUTH_HEADER,
   CONNECTOR_UPSTREAM_CONTENT_TYPE_HEADER,
 } from '@/lib/connect/instance/upstreams'
-import { connectorHeaders } from '@/lib/connect/instance/connector-fetch'
+import { connectorHeaders, parseRetryAfterSeconds } from '@/lib/connect/instance/connector-fetch'
 import { requireHttpsUrl } from '@/lib/http/require-https'
 import { isTimeoutError } from '@/lib/http/fetch-with-timeout'
 import { getErrorEntry, type StructuredErrorRemediation } from '@/lib/errors/structured-errors'
@@ -93,6 +93,12 @@ interface SkvCallTrace {
   status: number | null
   correlationId: string | null
   requestSizeBytes: number | null
+  /**
+   * Set when Skatteverket itself throttled the call (429), with the wait its
+   * Retry-After names in seconds, if any. A limit of the connector in between
+   * never sets it: its daily cap is not over in a second.
+   */
+  throttled?: { retryAfterSeconds: number | null }
   /**
    * The stored personal token the call went out with (user mode). Every
    * verdict about the call names it, so a flag or a delete it leads to acts
@@ -232,6 +238,22 @@ function requestDiagnostics(url: string, baseUrl: string, viaConnector: boolean)
  */
 
 const DEFAULT_API_BASE_URL = 'https://api.test.skatteverket.se/momsdeklaration/v1'
+
+/**
+ * How long a call to API Momsdeklaration waits for Skatteverket's answer.
+ * Skatteverket gives the service a maximum response time: "Maximal svarstid
+ * (timeoutvärden) ... Tid från anrop till svar 30 sekunder ... Maximal tid för
+ * svar för att tjänsten ska räknas som tillgänglig" (Tjänstebeskrivning
+ * Momsdeklaration v1, dokumentversion 1.6, 3.4). The 30 s are counted at
+ * Skatteverket, so the wait here is 30 s and the way back: an answer given at
+ * the limit, Skatteverket's own 504 "Timeout" (4.1.1.5) among them, arrives
+ * instead of being cut off. Cut off at 15 s, a draft saved or locked between
+ * 15 and 30 s was reported as failed, and the next try met "Utkastet är låst"
+ * (409). Calls to Skatteverket's other services keep 15 s.
+ */
+export const MOMSDEKLARATION_TIMEOUT_MS = 35_000
+const SKV_TIMEOUT_MS = 15_000
+
 const MAX_REFRESH_COUNT = 10
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000 // Refresh 5 min before expiry
 
@@ -239,6 +261,11 @@ const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000 // Refresh 5 min before expiry
 // a request may leave this process.
 let nextRequestSlotAt = 0
 const MIN_REQUEST_INTERVAL_MS = 250 // 1000ms / 4 = 250ms
+
+/** Test hook: forget the reserved slots (a test on a fake clock leaves them ahead of the real one). */
+export function resetSendSlotsForTests(): void {
+  nextRequestSlotAt = 0
+}
 
 function getApiBaseUrl(): string {
   return process.env.SKATTEVERKET_API_BASE_URL || DEFAULT_API_BASE_URL
@@ -688,11 +715,57 @@ export async function skvRequest(
   )
 }
 
+/** How one call goes out, beyond its method, path, audit and body. */
+export interface SkvRequestOptions {
+  baseUrl?: string
+  contentType?: string
+  accept?: string
+  /**
+   * How long to wait for the answer, in ms. Unset: MOMSDEKLARATION_TIMEOUT_MS
+   * for Momsdeklaration, SKV_TIMEOUT_MS for every other service. For a
+   * service with its own documented answer time (the Inkomstdeklaration 2-4
+   * API answers within 30 s in production and 45 s in test,
+   * Tjänstebeskrivning v1.04 avsnitt 3.3).
+   */
+  timeoutMs?: number
+  /**
+   * Sent as the external_client_software header, "Samma information som
+   * skickas i en User-Agent: Namn eller ID på programvara och version"
+   * (Tjänstebeskrivning Inkomstdeklaration 2-4 v1.04 avsnitt 5.6). Opt-in:
+   * only a service that lists the header gets it, since Skatteverket warns
+   * that headers outside a service's list can block the call.
+   */
+  clientSoftware?: string
+}
+
+/** The longest a throttled read waits before it is sent again. */
+const THROTTLE_RETRY_MAX_WAIT_MS = 2_000
+
+/**
+ * How long a read Skatteverket throttled waits before it is sent once more:
+ * the wait Retry-After names, or a second to a second and a half when it names
+ * none (spread, so reads throttled together do not come back together). Null
+ * when Skatteverket asks for longer than THROTTLE_RETRY_MAX_WAIT_MS: an
+ * earlier try would be refused too, so the caller is told at once.
+ */
+function throttleRetryWaitMs(retryAfterSeconds: number | null): number | null {
+  if (retryAfterSeconds === null || retryAfterSeconds <= 0) return 1_000 + Math.floor(Math.random() * 500)
+  const askedMs = retryAfterSeconds * 1_000
+  return askedMs <= THROTTLE_RETRY_MAX_WAIT_MS ? askedMs : null
+}
+
 /**
  * Make an authenticated request to the Skatteverket API and write exactly one
  * row to skatteverket_api_audit_log for it (product decision D4: every
  * outbound call, reads included). The audit is a required argument so no
  * call site can skip it, and no route writes its own row on top.
+ *
+ * A GET that Skatteverket throttles (429) is sent once more after a short
+ * wait (throttleRetryWaitMs), through the rate limiter like any call: two
+ * outbound calls, two rows. Skatteverket counts every caller behind one
+ * client id, and this process's limiter knows only its own, so a burst gets
+ * through now and then and is over within a second. A write (POST, PUT,
+ * DELETE) is never sent twice.
  *
  * Outcome, recorded once the call has left:
  *   - a response in 2xx (or in audit.okStatuses)   -> 'ok' (see skvStatusOf / expectJson)
@@ -708,28 +781,36 @@ export async function skvRequestWithAuth(
   path: string,
   audit: SkvAudit,
   body?: unknown,
-  options?: { baseUrl?: string; contentType?: string; accept?: string }
+  options?: SkvRequestOptions
 ): Promise<Response> {
-  const trace: SkvCallTrace = { sent: false, status: null, correlationId: null, requestSizeBytes: null }
-  let response: Response
-  try {
-    response = await sendSkvRequest(auth, method, path, body, options, trace)
-  } catch (err) {
-    // A user-mode verdict names the stored token it is about: whose it is (a
-    // company can hold one row per connected member), and which version, so
-    // a caller that flags the connection flags that row only while it is
-    // still that token. A refresh verdict names the token it refreshed; a
-    // verdict on the call (a 401 SESSION_EXPIRED, MISSING_SCOPE, the
-    // connector's NOT_OWNED for a token rotated away) the one it called with.
-    if (auth.mode === 'user' && err instanceof SkatteverketAuthError) {
-      err.tokenRow = { userId: auth.userId, version: err.tokenRow?.version ?? trace.tokenVersion }
+  for (let retried = false; ; retried = true) {
+    const trace: SkvCallTrace = { sent: false, status: null, correlationId: null, requestSizeBytes: null }
+    let response: Response
+    try {
+      response = await sendSkvRequest(auth, method, path, body, options, trace)
+    } catch (err) {
+      // A user-mode verdict names the stored token it is about: whose it is (a
+      // company can hold one row per connected member), and which version, so
+      // a caller that flags the connection flags that row only while it is
+      // still that token. A refresh verdict names the token it refreshed; a
+      // verdict on the call (a 401 SESSION_EXPIRED, MISSING_SCOPE, the
+      // connector's NOT_OWNED for a token rotated away) the one it called with.
+      if (auth.mode === 'user' && err instanceof SkatteverketAuthError) {
+        err.tokenRow = { userId: auth.userId, version: err.tokenRow?.version ?? trace.tokenVersion }
+      }
+      const thrown = withFetchFaultNamed(err, audit)
+      if (trace.sent) await recordCall(audit, auth.mode, trace, outcomeOfError(thrown, trace))
+      const waitMs =
+        method === 'GET' && !retried && trace.throttled
+          ? throttleRetryWaitMs(trace.throttled.retryAfterSeconds)
+          : null
+      if (waitMs === null) throw asSkvUnavailable(thrown)
+      await new Promise((resolve) => setTimeout(resolve, waitMs))
+      continue
     }
-    const thrown = withFetchFaultNamed(err, audit)
-    if (trace.sent) await recordCall(audit, auth.mode, trace, outcomeOfError(thrown, trace))
-    throw asSkvUnavailable(thrown)
+    await recordCall(audit, auth.mode, trace, await outcomeOfResponse(response, audit))
+    return response
   }
-  await recordCall(audit, auth.mode, trace, await outcomeOfResponse(response, audit))
-  return response
 }
 
 /**
@@ -752,7 +833,7 @@ async function sendSkvRequest(
   method: string,
   path: string,
   body: unknown,
-  options: { baseUrl?: string; contentType?: string; accept?: string } | undefined,
+  options: SkvRequestOptions | undefined,
   trace: SkvCallTrace
 ): Promise<Response> {
   if (isDisabled()) {
@@ -819,14 +900,16 @@ async function sendSkvRequest(
   // Ombudshantering lists Accept as a required header (406 otherwise); the
   // moms/skattekonto/AGI services never needed it, so it stays opt-in.
   if (options?.accept) headers['Accept'] = options.accept
+  if (options?.clientSoftware) headers['external_client_software'] = options.clientSoftware
 
   // A body goes with Content-Type application/json unless the caller names
   // another type (AGI's POST /underlag passes its XML as a string body with
   // application/xml). A named contentType is sent even without a body:
-  // Ombudshantering answers a GET without it with 400 "Required header
-  // 'Content-Type' not specified", while moms, skattekonto and AGI never
-  // asked for it on a GET, and Skatteverket warns that headers outside a
-  // service's list can block a call. So it stays opt-in, like Accept.
+  // Ombudshantering answers a GET, and AGI's lasUpp a POST, without it with
+  // 400 "Required header 'Content-Type' not specified", while moms,
+  // skattekonto and the rest of AGI never asked for it, and Skatteverket
+  // warns that headers outside a service's list can block a call. So it
+  // stays opt-in, like Accept.
   const contentType = options?.contentType ?? (body !== undefined ? 'application/json' : undefined)
   if (contentType) {
     headers['Content-Type'] = contentType
@@ -836,11 +919,16 @@ async function sendSkvRequest(
 
   trace.requestSizeBytes = serializedBody === undefined ? null : Buffer.byteLength(serializedBody, 'utf8')
   trace.sent = true
+  // A caller that names its own limit gets it. Otherwise the Momsdeklaration
+  // base is the one a call without a base of its own goes to (getApiBaseUrl);
+  // every other service names its base.
+  const timeoutMs =
+    options?.timeoutMs ?? (effectiveBase === getApiBaseUrl() ? MOMSDEKLARATION_TIMEOUT_MS : SKV_TIMEOUT_MS)
   let response = await fetch(url, {
     method,
     headers,
     body: serializedBody,
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(timeoutMs),
     // A 307/308 would resend the bearer and the gateway Client_Secret (or the
     // connector key) to the redirect target.
     redirect: 'error',
@@ -874,6 +962,29 @@ async function sendSkvRequest(
         throw new SkatteverketAuthError(
           'Sessionen har gått ut. Logga in med BankID igen.',
           'SESSION_EXPIRED'
+        )
+      }
+      if (connectorCode === 'CONNECTOR_COMPANY_MISMATCH') {
+        // The login was opened for another company than this call names (the
+        // company's organisationsnummer changed after the login): a fresh
+        // BankID login from this company binds it to the right one.
+        throw new SkatteverketAuthError(
+          'Inloggningen hos Skatteverket gäller ett annat organisationsnummer än bolagets. Logga in med BankID igen.',
+          'SESSION_EXPIRED'
+        )
+      }
+      if (connectorCode === 'CONNECTOR_COMPANY_DAILY_LIMIT') {
+        throw new SkatteverketAuthError(
+          getErrorEntry('CONNECTOR_COMPANY_DAILY_LIMIT')?.message_sv ?? 'Bolaget har använt dagens anrop. Försök igen i morgon.',
+          'RATE_LIMITED'
+        )
+      }
+      if (connectorCode === 'CONNECTOR_COMPANY_NOT_LISTED' || connectorCode === 'CONNECTOR_PERIOD_ENDED') {
+        // The key does not cover the company, or its paid period is over:
+        // said as it is, not as a wiring fault to look for in the instance.
+        throw new SkatteverketAuthError(
+          getErrorEntry(connectorCode)?.message_sv ?? `Connectorn nekade anropet (${connectorCode}).`,
+          'ACCESS_DENIED'
         )
       }
       throw new SkatteverketAuthError(
@@ -1148,18 +1259,31 @@ async function sendSkvRequest(
         'BEHORIGHET_SAKNAS'
       )
     }
+    // A 403 whose body names no cause the branches above know: the
+    // Inkomstdeklaration 2-4 API answers every refusal { "message":
+    // "Forbidden" } (Tjänstebeskrivning v1.04 avsnitt 5.7). The detail lets
+    // a service that knows what its own 403 means say it.
     throw new SkatteverketAuthError(
       'Åtkomst nekad av Skatteverket (403). Kontakta support om problemet kvarstår.',
-      'ACCESS_DENIED'
+      'ACCESS_DENIED',
+      'FORBIDDEN_UNEXPLAINED'
     )
   }
 
   if (response.status === 429) {
-    // Skatteverket may include a Retry-After header. We surface a generic
-    // Swedish message: callers can inspect the header on the thrown error
-    // if they need to schedule a retry. The 4 req/sec local rate limiter
-    // should normally prevent this; a 429 here implies the per-consumer
-    // gateway quota was exceeded.
+    // The 4 req/sec local rate limiter should normally prevent this; a 429
+    // here implies the per-consumer gateway quota was exceeded. The wait
+    // Skatteverket names goes to skvRequestWithAuth, which sends a read once
+    // more; a caller gets the generic Swedish message.
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('Retry-After'))
+    trace.throttled = { retryAfterSeconds }
+    log.warn('429 from Skatteverket API', {
+      ...requestDiagnostics(url, effectiveBase, connector !== null),
+      method,
+      statusCode: 429,
+      authMode: auth.mode,
+      retryAfterSeconds,
+    })
     throw new SkatteverketAuthError(
       'Skatteverket är överbelastat eller har strypt anropen. Försök igen om en stund.',
       'RATE_LIMITED'
@@ -1220,10 +1344,12 @@ export class SkatteverketAuthError extends Error {
      * Narrows a code whose blast radius callers must know. APIGW_CLIENT_REFUSED:
      * the gateway refused the APIGW client itself (see
      * isApigwClientRefusalResponse), an installation-level state no connection
-     * can change. Kept off `code` on purpose: every existing consumer of
+     * can change. FORBIDDEN_UNEXPLAINED: a user-mode 403 whose body named no
+     * cause the transport knows, which a service client may word as what its
+     * own 403 means. Kept off `code` on purpose: every existing consumer of
      * ACCESS_DENIED / SYSTEM_AUTH_FAILED (error map, MCP, v1 API) stays correct.
      */
-    public readonly detail?: 'APIGW_CLIENT_REFUSED'
+    public readonly detail?: 'APIGW_CLIENT_REFUSED' | 'FORBIDDEN_UNEXPLAINED'
   ) {
     super(message)
     this.name = 'SkatteverketAuthError'

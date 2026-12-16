@@ -25,7 +25,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { cn, formatDate } from '@/lib/utils'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { ruleCategoryAccount, ruleOneClick, type RuleMode, type RuleOneClick, type RuleRow } from '@/lib/rules/model'
+import { asksOnEveryHit, ruleCategoryAccount, ruleOneClick, type RuleMode, type RuleOneClick, type RuleRow } from '@/lib/rules/model'
 import { DIRECT_BOOKING_ON, type DirectBookingSettings } from '@/lib/transactions/direct-booking'
 import { accountLabel, counterpartyTitle, ruleTitle } from './rule-text'
 import { PauseRuleDialog } from './PauseRuleDialog'
@@ -92,6 +92,12 @@ export function OneClickControl({
   )
 }
 
+/** What the toast says once the switch is saved: one click only for a rule that can book with it. */
+export function alwaysReviewToastKey(rule: RuleRow, alwaysReview: boolean): string {
+  if (alwaysReview) return 'toast_always_review_on'
+  return asksOnEveryHit(rule) ? 'toast_still_reviewed' : 'toast_always_review_off'
+}
+
 /** PATCH /api/rules/[id] with always_review; resolves true when it saved. */
 export async function saveAlwaysReview(ruleId: string, alwaysReview: boolean): Promise<{ ok: true } | { ok: false; status: number; body: unknown }> {
   const res = await fetch(`/api/rules/${ruleId}`, {
@@ -118,6 +124,16 @@ export function ModeChip({ mode }: { mode: RuleMode }) {
       {t(`mode_${mode}`)}
     </Badge>
   )
+}
+
+/**
+ * What stands under the list: shown once the list has its length, since a list
+ * of no rules, one or forty cannot be reserved for. Both read at the same time,
+ * so nothing waits longer than the list itself.
+ */
+export function BelowRules({ children }: { children: React.ReactNode }) {
+  const { isLoading } = useSWR<RulesPayload>('/api/rules', fetchRules)
+  return <div className={cn('space-y-8', isLoading && 'invisible')}>{children}</div>
 }
 
 /**
@@ -186,7 +202,7 @@ export default function RulesList() {
         toast({ title: t('toast_failed'), description: getErrorMessage(saved.body, { statusCode: saved.status }), variant: 'destructive' })
         return
       }
-      toast({ title: alwaysReview ? t('toast_always_review_on') : t('toast_always_review_off') })
+      toast({ title: t(alwaysReviewToastKey(rule, alwaysReview)) })
       await mutate()
     } finally {
       setBusyId(null)
@@ -200,8 +216,9 @@ export default function RulesList() {
 
   // The ladder's steps first, Alla last with the whole count (V7 list toolbars).
   const filters = [
-    ...steps.map((m) => ({ value: m as Filter, label: t(`filter_${m}`), count: countFor(m) })),
-    { value: 'all' as Filter, label: t('filter_all'), count: data?.length ?? 0 },
+    // No number until the rules are read: a 0 then would be a claim.
+    ...steps.map((m) => ({ value: m as Filter, label: t(`filter_${m}`), count: data ? countFor(m) : undefined })),
+    { value: 'all' as Filter, label: t('filter_all'), count: data?.length },
   ]
 
   return (

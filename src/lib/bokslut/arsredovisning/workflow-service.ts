@@ -19,19 +19,24 @@
  *     content hash it reviewed (expected_content_hash): the MCP stage pins
  *     the hash its preview showed, so an approval never freezes content the
  *     approver did not see;
+ *   - one signer roster, shown and bound: the roster is the unbound pending
+ *     slots when there are any, otherwise the slots of the version locked
+ *     last, and that list is what the next lock binds. The first change after
+ *     a lock starts from the locked roster (the database copies it into
+ *     unbound slots, migration 20261208205500), a person is on it once per
+ *     role and name, and removing a signer a version has bound takes them
+ *     off the copy, never off the version;
  *   - signatures are data records (who signed the paper original or the
- *     e-signature, where the evidence is kept), never BankID: one pending
- *     unbound slot per role and name, a signature only on a
- *     ready_for_signature version and dated between its finalization and
- *     today, transitions only from pending, and only unbound slots are
- *     removable.
+ *     e-signature, where the evidence is kept), never BankID: a signature
+ *     only on a slot a ready_for_signature version has bound, dated between
+ *     its finalization and today, and transitions only from pending.
  *
  * Filing with Bolagsverket (BankID-signed fastställelseintyg) is not here.
  *
  * A dry run reads, checks and answers a preview; it writes nothing (no
- * upsert, no RPC, no SIE read lease). It is also the MCP staging preview.
+ * upsert, no RPC that writes, no SIE read lease). It is also the MCP staging
+ * preview.
  */
-import type { SupabaseClient } from '@supabase/supabase-js'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { createServiceClient } from '@/lib/supabase/server'
 import { withSIEPeriodRead } from '@/lib/import/sie-period-read'
@@ -39,8 +44,19 @@ import { buildCanonicalAnnualReport } from './model'
 import { cancelSigningForSupersededVersions, slotCoveredByBankIdSigning } from './bankid-signing'
 import { getAnnualReportCapabilities } from './capabilities'
 import { getAnnualReportProfile, upsertAnnualReportProfile } from './profile-service'
-import { saveMergedNarrative, upsertNarrative, type NarrativeOverrides, type NarrativeRow } from './narrative-service'
-import { mergeFixedAssetNoteRows, type FixedAssetNoteRowsPatch } from './k2-fixed-asset-note'
+import { getNarrative, saveMergedNarrative, upsertNarrative, type NarrativeOverrides, type NarrativeRow } from './narrative-service'
+import { isK2KoncessionerSplitRow, K2_FIXED_ASSET_NOTE_POSTS, mergeFixedAssetNoteRows, type FixedAssetNoteRowsPatch } from './k2-fixed-asset-note'
+import {
+  mergePreviousYearEquityMovements,
+  statedEquityRowsSum,
+  statedEquityRowsTie,
+  type PreviousYearEquityMovementsPatch,
+  type StatedEquityPost,
+} from './balance-file-equity'
+import { EQUITY_POST_LABELS } from './equity-specification'
+import { mergeComparisonFigures, type ComparisonFiguresPatch } from './comparison-figures'
+import { normalizeDisclosureAnswers } from './disclosures'
+import { equityMovementLabel, k3MatrixRefuses, type EquityMovementKind } from './equity-kinds'
 import {
   annualReportContentHash,
   createAnnualReportVersion,
@@ -50,6 +66,9 @@ import {
   createSignatureRequest,
   listSignatureRequests,
   markSignatureSigned,
+  removeSignerFromRoster,
+  sameSigner,
+  slotsOnRoster,
   type SignatureRequest,
 } from './signature-service'
 import type { AnnualReportVersionSummary, CanonicalAnnualReport } from './compliance-types'
@@ -62,7 +81,9 @@ import type {
 } from './workflow-schemas'
 import { isAuditorRole } from './workflow-schemas'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { formatCurrency } from '@/lib/utils'
 import { getFiscalPeriodFramework } from '@/lib/company/accounting-framework'
+import { laterLockedAnnualReportVersion } from '@/lib/signing/subjects'
 
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
 
@@ -109,14 +130,50 @@ function mergeKeyed<T>(
   return merged
 }
 
+/**
+ * The answers with fields of some changed (disclosure_answer_fields): each
+ * field sent replaces that field of the answer, null clears it, the others
+ * stay. The answer is then read as every stored answer is read
+ * (normalizeDisclosureAnswers), and removed when nothing is left of it.
+ */
+function withAnswerFields(
+  answers: Record<string, unknown>,
+  fields: NonNullable<NarrativeUpdateInput['disclosure_answer_fields']>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...answers }
+  for (const [id, sent] of Object.entries(fields)) {
+    const current = merged[id]
+    const next: Record<string, unknown> = current && typeof current === 'object' ? { ...current } : {}
+    for (const [field, value] of Object.entries(sent ?? {})) {
+      if (value === null || value === undefined) delete next[field]
+      else next[field] = value
+    }
+    const answer = normalizeDisclosureAnswers({ [id]: next })[id]
+    if (answer) merged[id] = answer
+    else delete merged[id]
+  }
+  return merged
+}
+
 /** What a save writes: the fields it sends, its keyed fields merged into the stored ones. */
 function withMergedKeyedFields(stored: NarrativeRow | null, input: NarrativeUpdateInput): Partial<NarrativeOverrides> {
-  const { disclosure_answers, equity_movement_overrides, fixed_asset_note_rows, ...rest } = input
+  const {
+    disclosure_answers,
+    disclosure_answer_fields,
+    equity_movement_overrides,
+    fixed_asset_note_rows,
+    previous_year_equity_movements,
+    comparison_figures,
+    ...rest
+  } = input
   const out: Partial<NarrativeOverrides> = { ...(rest as Partial<NarrativeOverrides>) }
-  const answers = mergeKeyed(
-    stored?.disclosure_answers as Record<string, unknown> | undefined,
-    disclosure_answers as Record<string, unknown> | undefined,
-  )
+  // Whole answers first (the one-page view, v1, MCP), then the fields the nine steps change.
+  const storedAnswers = stored?.disclosure_answers as Record<string, unknown> | undefined
+  const wholeAnswers = mergeKeyed(storedAnswers, disclosure_answers as Record<string, unknown> | undefined)
+  const answers =
+    disclosure_answer_fields === undefined
+      ? wholeAnswers
+      : withAnswerFields(wholeAnswers ?? storedAnswers ?? {}, disclosure_answer_fields)
   if (answers !== undefined) out.disclosure_answers = answers as NarrativeOverrides['disclosure_answers']
   const overrides = mergeKeyed(
     stored?.equity_movement_overrides as Record<string, unknown> | undefined,
@@ -129,6 +186,16 @@ function withMergedKeyedFields(stored: NarrativeRow | null, input: NarrativeUpda
       stored?.fixed_asset_note_rows,
       fixed_asset_note_rows as FixedAssetNoteRowsPatch,
     )
+  }
+  if (previous_year_equity_movements !== undefined) {
+    out.previous_year_equity_movements = mergePreviousYearEquityMovements(
+      stored?.previous_year_equity_movements,
+      previous_year_equity_movements as PreviousYearEquityMovementsPatch,
+    )
+  }
+  // Post by post: a post sent replaces that post; null removes a post or all of them.
+  if (comparison_figures !== undefined) {
+    out.comparison_figures = mergeComparisonFigures(stored?.comparison_figures, comparison_figures as ComparisonFiguresPatch)
   }
   return out
 }
@@ -146,17 +213,190 @@ function saveNarrative(
   input: NarrativeUpdateInput,
 ): Promise<NarrativeRow | null> {
   const { supabase, companyId, userId } = ctx
-  if (input.disclosure_answers === undefined && input.equity_movement_overrides === undefined && input.fixed_asset_note_rows === undefined) {
+  if (
+    input.disclosure_answers === undefined
+    && input.disclosure_answer_fields === undefined
+    && input.equity_movement_overrides === undefined
+    && input.fixed_asset_note_rows === undefined
+    && input.previous_year_equity_movements === undefined
+    && input.comparison_figures === undefined
+  ) {
     return upsertNarrative(supabase, companyId, userId, fiscalPeriodId, withMergedKeyedFields(null, input))
   }
   return saveMergedNarrative(supabase, companyId, userId, fiscalPeriodId, (stored) => withMergedKeyedFields(stored, input))
 }
 
-/** Whether a save states at least one row of the K2 anläggningstillgångar note (clearing states nothing). */
-function statesFixedAssetNoteRows(rows: NarrativeUpdateInput['fixed_asset_note_rows']): boolean {
-  return Object.values(rows ?? {}).some((post) =>
-    Object.values(post ?? {}).some((amount) => typeof amount === 'number' && amount !== 0),
+/**
+ * The posts a save states at least one row of (clearing states nothing). A
+ * split row of 0 is a statement too (K2_KONCESSIONER_SPLIT_ROWS).
+ */
+function statedFixedAssetNotePosts(rows: NarrativeUpdateInput['fixed_asset_note_rows']): string[] {
+  return Object.entries(rows ?? {})
+    .filter(([, post]) =>
+      Object.entries(post ?? {}).some(([row, amount]) => typeof amount === 'number' && (amount !== 0 || isK2KoncessionerSplitRow(row))),
+    )
+    .map(([post]) => post)
+}
+
+const PREVIOUS_YEAR_EQUITY_FIELD = 'previous_year_equity_movements'
+
+/**
+ * Why a save of the comparison year's movements in equity is refused, or
+ * null when it can be made (balance-file-equity.ts). Each post the save
+ * names that still has rows once merged with the stored ones is stated, and
+ * a post left without rows is cleared, which is never refused. They are
+ * read only by a K3 årsredovisning whose comparison year came in as an SIE
+ * balance file, so stating them anywhere else is refused instead of being
+ * accepted and ignored; K3's eget kapital matrix must have a place for each
+ * row (k3MatrixRefuses); and each stated post must tie: its rows sum to
+ * less than a krona from what the file does not show of its change, to the
+ * öre, as the specification applies them (statedEquityRowsTie).
+ */
+async function previousYearEquityRefusal(
+  ctx: OperationContext,
+  fiscalPeriodId: string,
+  sent: NonNullable<NarrativeUpdateInput['previous_year_equity_movements']>,
+): Promise<Failure | null> {
+  // details.rule names the rule (the v1 door puts the sentence in details.reason).
+  const refused = (rule: string, messageSv: string, messageEn: string, extra: Record<string, unknown> = {}): Failure => ({
+    ok: false,
+    code: 'VALIDATION_ERROR',
+    details: { field: PREVIOUS_YEAR_EQUITY_FIELD, rule, ...extra },
+    messageSv,
+    messageEn,
+  })
+  const stored = await getNarrative(ctx.supabase, ctx.companyId, fiscalPeriodId)
+  const merged = mergePreviousYearEquityMovements(
+    stored?.previous_year_equity_movements,
+    sent as PreviousYearEquityMovementsPatch,
   )
+  const posts = Object.keys(sent).filter((post) => merged[post as StatedEquityPost] !== undefined)
+  if (posts.length === 0) return null
+  const { framework } = await getFiscalPeriodFramework(ctx.supabase, ctx.companyId, fiscalPeriodId)
+  if (framework !== 'k3') {
+    return refused(
+      'k3_only',
+      'Jämförelseårets förändringar i eget kapital anges bara för en årsredovisning enligt K3. Räkenskapsåret redovisas enligt K2, som inte visar jämförelseårets förändringar.',
+      "The comparison year's movements in equity are stated only for a K3 annual report. This fiscal year is reported under K2, which does not show the comparison year's movements.",
+    )
+  }
+  for (const post of posts) {
+    for (const [kind, amount] of Object.entries(merged[post as StatedEquityPost] ?? {})) {
+      if (k3MatrixRefuses(kind, post, amount)) {
+        return refused(
+          'matrix_refuses',
+          `${EQUITY_POST_LABELS[post] ?? post}: raden ${equityMovementLabel(kind as EquityMovementKind, 'k3')} i K3-taxonomins förändringar i eget kapital tar bara en ökning av posten.`,
+          `${post}: the row ${kind} of the K3 taxonomy's changes in equity takes an increase of the post only.`,
+          { post, kind },
+        )
+      }
+    }
+  }
+  const model = await buildCanonicalAnnualReport(ctx.supabase, ctx.companyId, fiscalPeriodId, {
+    stage: 'draft',
+    includeIxbrl: false,
+  })
+  const filePosts = model.report.equity_specification?.previous?.balance_file?.posts
+  if (!filePosts) {
+    return refused(
+      'not_balance_file',
+      'Jämförelseåret är inte inläst ur en SIE-saldofil: dess förändringar i eget kapital läses ur verifikaten, så de anges inte.',
+      'The comparison year was not read from an SIE balance file: its movements in equity are read from its verifikat, so they are not stated.',
+    )
+  }
+  const untied = posts.flatMap((post) => {
+    // A post the specification does not list is one the file shows all of.
+    const filePost = filePosts.find((p) => p.concept === post)
+    const stated = merged[post as StatedEquityPost]
+    return statedEquityRowsTie(filePost, stated)
+      ? []
+      : [
+          {
+            post,
+            label: filePost?.label ?? EQUITY_POST_LABELS[post] ?? post,
+            unexplained: filePost?.unexplained ?? 0,
+            unexplained_exact: filePost?.unexplained_exact ?? 0,
+            stated: statedEquityRowsSum(stated),
+          },
+        ]
+  })
+  if (untied.length === 0) return null
+  return refused(
+    'does_not_tie',
+    `${untied
+      .map((p) => `${p.label}: de angivna förändringarna summerar till ${formatCurrency(p.stated)}, men det som SIE-filen inte visar av postens förändring är ${formatCurrency(p.unexplained_exact)}.`)
+      .join(' ')} Ange alla förändringar i posten, så att de summerar till det på mindre än en krona när.`,
+    `${untied
+      .map((p) => `${p.post}: the stated movements sum to ${p.stated} SEK, but what the SIE file does not show of the post's change is ${p.unexplained_exact} SEK.`)
+      .join(' ')} State every movement of the post, so that they sum to it within less than one krona.`,
+    { posts: untied.map(({ post, unexplained, unexplained_exact, stated }) => ({ post, unexplained, unexplained_exact, stated })) },
+  )
+}
+
+const COMPARISON_FIGURES_FIELD = 'comparison_figures'
+
+/**
+ * Why a save of stated comparison figures is refused, or null when it can be
+ * made (comparison-figures.ts). Removing figures is never refused. A figure
+ * is stated only where the report shows the column it takes: a K2 report
+ * whose comparison year is read from its books, a post of its statements,
+ * and a comparison year that is closed (an open one is corrected in its
+ * books instead). Refused instead of accepted and ignored.
+ */
+async function comparisonFiguresRefusal(
+  ctx: OperationContext,
+  fiscalPeriodId: string,
+  sent: NonNullable<NarrativeUpdateInput['comparison_figures']>,
+): Promise<Failure | null> {
+  const refused = (rule: string, messageSv: string, messageEn: string, extra: Record<string, unknown> = {}): Failure => ({
+    ok: false,
+    code: 'VALIDATION_ERROR',
+    details: { field: COMPARISON_FIGURES_FIELD, rule, ...extra },
+    messageSv,
+    messageEn,
+  })
+  const stating = Object.entries(sent)
+    .filter(([, amount]) => typeof amount === 'number')
+    .map(([concept]) => concept)
+  if (stating.length === 0) return null
+  const { framework } = await getFiscalPeriodFramework(ctx.supabase, ctx.companyId, fiscalPeriodId)
+  if (framework !== 'k2') {
+    return refused(
+      'k2_only',
+      'Jämförelsetal anges bara för en årsredovisning enligt K2. Räkenskapsåret redovisas enligt K3.',
+      'Comparison figures are stated only for a K2 annual report. This fiscal year is reported under K3.',
+    )
+  }
+  const model = await buildCanonicalAnnualReport(ctx.supabase, ctx.companyId, fiscalPeriodId, {
+    stage: 'draft',
+    includeIxbrl: false,
+  })
+  const state = model.comparison_figures
+  if (!state) {
+    return refused(
+      'no_comparison_year',
+      'Årsredovisningen har inget jämförelseår att ange belopp för: det finns inget föregående räkenskapsår i Accounted, eller dess bokföring kunde inte läsas.',
+      'The annual report has no comparison year to state figures for: there is no previous fiscal year in Accounted, or its books could not be read.',
+    )
+  }
+  if (state.refused === 'comparison_year_open') {
+    return refused(
+      'comparison_year_open',
+      `Räkenskapsåret ${state.year} är inte avslutat. Rätta bokföringen för det året i stället, så hämtas jämförelsetalen därifrån.`,
+      `The fiscal year ${state.year} is not closed. Correct that year's books instead, and the comparison figures are read from them.`,
+    )
+  }
+  const posts = new Set(state.posts.map((post) => post.concept))
+  const unknown = stating.filter((concept) => !posts.has(concept))
+  if (unknown.length > 0) {
+    return refused(
+      'unknown_post',
+      `${unknown.join(', ')} är ingen post i resultaträkningen eller balansräkningen som jämförelsetal anges för.`,
+      `${unknown.join(', ')} is not a post of the income statement or the balance sheet that comparison figures are stated for.`,
+      { posts: unknown, allowed: [...posts] },
+    )
+  }
+  return null
 }
 
 export async function updateArsredovisningNarrative(
@@ -181,22 +421,37 @@ export async function updateArsredovisningNarrative(
     if (registeredError) throw new Error(`Failed to check submission status: ${registeredError.message}`)
     if (registered) return { ok: false, code: 'ARSREDOVISNING_REGISTERED' }
 
-    // The stated rows belong to the K2 note. Under K3 the note is the
-    // register's per category and nothing reads them, so stating one is
-    // refused instead of being accepted and ignored.
-    if (statesFixedAssetNoteRows(input.fixed_asset_note_rows)) {
+    // The K2 and the K3 note read the stated rows of their own posts. A K2
+    // year has no post of balanserade utgifter för utvecklingsarbeten
+    // (1010-1019 are in koncessioner), so a row stated on it is refused
+    // instead of being accepted and ignored.
+    const statedPosts = statedFixedAssetNotePosts(input.fixed_asset_note_rows)
+    if (statedPosts.some((post) => !(K2_FIXED_ASSET_NOTE_POSTS as readonly string[]).includes(post))) {
       const { framework } = await getFiscalPeriodFramework(ctx.supabase, ctx.companyId, fiscalPeriodId)
-      if (framework === 'k3') {
+      if (framework !== 'k3') {
         return {
           ok: false,
           code: 'VALIDATION_ERROR',
-          details: { field: 'fixed_asset_note_rows', reason: 'k2_only' },
+          details: { field: 'fixed_asset_note_rows', reason: 'k3_only' },
           messageSv:
-            'Raderna i fixed_asset_note_rows hör till K2-noten om anläggningstillgångar. Räkenskapsåret redovisas enligt K3, där noten hämtas ur anläggningsregistret.',
+            'Posten Balanserade utgifter för utvecklingsarbeten och liknande arbeten (BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten) finns bara i en årsredovisning enligt K3. Räkenskapsåret redovisas enligt K2, där kontona 1010-1019 ingår i posten Koncessioner, patent, licenser, varumärken samt liknande rättigheter.',
           messageEn:
-            'The rows in fixed_asset_note_rows belong to the K2 note on fixed assets. This fiscal year is reported under K3, where the note comes from the asset register.',
+            'The post Balanserade utgifter för utvecklingsarbeten och liknande arbeten (BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten) exists only in a K3 annual report. This fiscal year is reported under K2, where accounts 1010-1019 belong to the post Koncessioner, patent, licenser, varumärken samt liknande rättigheter.',
         }
       }
+    }
+
+    // K3: the comparison year's movements in equity that an SIE balance file
+    // cannot show. Clearing them all (null) states nothing.
+    if (input.previous_year_equity_movements) {
+      const refusal = await previousYearEquityRefusal(ctx, fiscalPeriodId, input.previous_year_equity_movements)
+      if (refusal) return refusal
+    }
+
+    // K2: the comparison figures stated in place of the books'. Clearing them states nothing.
+    if (input.comparison_figures) {
+      const refusal = await comparisonFiguresRefusal(ctx, fiscalPeriodId, input.comparison_figures)
+      if (refusal) return refusal
     }
 
     if (dryRun) {
@@ -239,11 +494,13 @@ export function complianceResponseData(model: CanonicalAnnualReport) {
     disclosures: model.disclosures,
     eligibility: model.eligibility,
     validation: model.validation,
-    capabilities: getAnnualReportCapabilities(model.entity_type, model.report.accounting_framework, model.eligibility),
+    capabilities: getAnnualReportCapabilities(model.entity_type, model.report.accounting_framework, model.eligibility, model.company_id),
     report_summary: {
       proposed_dividend: model.report.forvaltningsberattelse.proposed_dividend,
       distributable_equity: model.report.forvaltningsberattelse.resultatdisposition_amounts.total,
     },
+    // K2: the comparison column post by post (comparison-figures.ts), as GET .../arsredovisning answers it.
+    comparison_figures: model.comparison_figures ?? null,
   }
 }
 
@@ -373,6 +630,42 @@ export async function createArsredovisningVersion(
     // the trusted service role may call (create_annual_report_version_with_signatures).
     const writer = finalize ? createServiceClient() : ctx.supabase
     const data = await createAnnualReportVersion(writer, ctx.userId, model, finalize)
+    // The content hash finds a version locked before. Unchanged content gives
+    // back the version out for signature or signed, as it is. Any other
+    // version is not locked again, and an answer of it would read as a lock:
+    // content already at Bolagsverket needs no new version, and content of a
+    // version superseded or replaced by a later lock needs a change first.
+    if (finalize) {
+      const earlier = { annual_report_version_id: data.id, version_number: data.version_number, status: data.status }
+      if (data.status === 'filed' || data.status === 'registered') {
+        const filed = data.status === 'filed'
+        return {
+          ok: false,
+          code: 'ARSREDOVISNING_CONTENT_ALREADY_FILED',
+          details: earlier,
+          messageSv: `Ingen ny version behövs: innehållet är redan ${filed ? 'inskickat till' : 'registrerat hos'} Bolagsverket som version ${data.version_number}.`,
+          messageEn: `No new version is needed: the content is already ${filed ? 'filed' : 'registered'} with Bolagsverket as version ${data.version_number}.`,
+        }
+      }
+      const open = data.status === 'ready_for_signature' || data.status === 'signed'
+      // Read after the lock has committed: a failed read leaves the lock as it went.
+      const later =
+        open &&
+        (await laterLockedAnnualReportVersion(ctx.supabase, {
+          id: data.id,
+          company_id: ctx.companyId,
+          fiscal_period_id: fiscalPeriodId,
+          finalized_at: data.finalized_at,
+        }).catch((error) => {
+          ctx.log.warn('later locked annual report version not read after a lock', {
+            message: error instanceof Error ? error.message : String(error),
+          })
+          return null
+        }))
+      if (!open || later) {
+        return { ok: false, code: 'ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION', details: earlier }
+      }
+    }
     // A re-lock supersedes the previous version: its open BankID signing can
     // no longer be recorded, so it is cancelled (signatures made stay).
     if (finalize) {
@@ -410,20 +703,12 @@ export async function addArsredovisningSignatory(
 ): Promise<OperationOutcome<SignatureRequest>> {
   try {
     if (!(await periodBelongsToCompany(ctx, fiscalPeriodId))) return PERIOD_NOT_FOUND
-    const { data: duplicate, error: duplicateError } = await ctx.supabase
-      .from('arsredovisning_signature_requests')
-      .select('id')
-      .eq('company_id', ctx.companyId)
-      .eq('fiscal_period_id', fiscalPeriodId)
-      .eq('status', 'pending')
-      .is('annual_report_version_id', null)
-      .ilike('role', input.role.trim())
-      .ilike('signer_name', input.signer_name.trim())
-      .maybeSingle()
-    if (duplicateError) {
-      throw new Error(`Failed to check annual report signer roster: ${duplicateError.message}`)
+    // Already on the roster the doors show, bound by the last lock or not:
+    // the next lock binds that person once.
+    const roster = await listSignatureRequests(ctx.supabase, ctx.companyId, fiscalPeriodId)
+    if (slotsOnRoster(roster).some((slot) => sameSigner(slot, input))) {
+      return { ok: false, code: 'ARSREDOVISNING_SIGNER_ALREADY_EXISTS' }
     }
-    if (duplicate) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ALREADY_EXISTS' }
 
     if (dryRun) {
       return {
@@ -439,6 +724,19 @@ export async function addArsredovisningSignatory(
       }
     }
     const data = await createSignatureRequest(ctx.supabase, ctx.companyId, ctx.userId, fiscalPeriodId, input)
+    // Another add of the same person landed between the check and the insert.
+    if (!data) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ALREADY_EXISTS' }
+    // An add that makes the whole roster equal to the locked one again (role
+    // and name to the letter, both ways: the one signer removed after the
+    // lock is added back, and nothing else changed). The database then drops
+    // the unbound slots, the new one with them, and the roster is the locked
+    // version's slots: the answer is that person's slot there, not a slot
+    // that no longer exists.
+    const after = await listSignatureRequests(ctx.supabase, ctx.companyId, fiscalPeriodId)
+    if (!after.some((slot) => slot.id === data.id)) {
+      const locked = after.find((slot) => sameSigner(slot, data))
+      if (locked) return { ok: true, data: locked }
+    }
     return { ok: true, data, created: true }
   } catch (error) {
     return failed(error)
@@ -522,9 +820,10 @@ function isSignatureDateAllowed(signedAt: string, finalizedAt: string): boolean 
 
 /**
  * pending -> signed (evidence of a paper original or an e-signature made
- * outside the product) or pending -> declined. Every write is scoped by id,
- * company, the path's period and status 'pending', so a signed or declined
- * row cannot be flipped back and a slot of another period cannot be reached.
+ * outside the product) or pending -> declined, both only on a slot a version
+ * has bound. Every write is scoped by id, company, the path's period and
+ * status 'pending', so a signed or declined row cannot be flipped back and a
+ * slot of another period cannot be reached.
  */
 export async function recordArsredovisningSignature(
   ctx: OperationContext,
@@ -561,34 +860,57 @@ export async function recordArsredovisningSignature(
         .eq('status', 'pending')
         .maybeSingle()
       if (requestError) throw new Error(`Failed to load annual report signature: ${requestError.message}`)
+      // Only a slot this version has bound, decided before anything about the
+      // version's track. An unbound slot is on the roster of the next lock
+      // (someone was added or removed after this version was locked): a
+      // signature does not move it to a version already locked.
+      if (!requestRow) return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
+      if (requestRow.annual_report_version_id === null) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ROSTER_CHANGED' }
+      if (requestRow.annual_report_version_id !== input.annual_report_version_id) {
+        return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
+      }
 
       // A version that carries a BankID signature stays on that track, also
-      // after its signing request was cancelled. The revisor's påteckning is
-      // not on the board's BankID request (bankid-signing.ts): it is recorded
-      // by hand, in the board's medium (pateckningGate).
-      const auditor = isAuditorRole((requestRow as { role?: string } | null)?.role)
+      // after its signing request was cancelled. Recorded by hand, the board
+      // signs one original in one medium: paper, or electronic with an
+      // avancerad elektronisk underskrift (ÅRL 2 kap. 5 §, 7 § sjätte
+      // stycket). The revisor's påteckning is not on the board's BankID
+      // request (bankid-signing.ts): it is recorded by hand, in the board's
+      // medium (pateckningGate).
+      const auditor = isAuditorRole((requestRow as { role?: string }).role)
       if (!auditor) {
-        const { data: bankidSigned, error: bankidError } = await ctx.supabase
+        const { data: signedSlots, error: signedError } = await ctx.supabase
           .from('arsredovisning_signature_requests')
-          .select('id')
+          .select('role, signing_method')
           .eq('company_id', ctx.companyId)
           .eq('annual_report_version_id', input.annual_report_version_id)
           .eq('status', 'signed')
-          .eq('signing_method', 'bankid')
-          .limit(1)
-        if (bankidError) throw new Error(`Failed to read the version's signatures: ${bankidError.message}`)
-        if (Array.isArray(bankidSigned) && bankidSigned.length > 0) return { ok: false, code: 'ARSREDOVISNING_SIGNING_TRACK_MIXED' }
-      }
-      if (
-        !requestRow ||
-        (requestRow.annual_report_version_id !== null &&
-          requestRow.annual_report_version_id !== input.annual_report_version_id)
-      ) {
-        return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
+        if (signedError) throw new Error(`Failed to read the version's signatures: ${signedError.message}`)
+        const signed = (Array.isArray(signedSlots) ? signedSlots : []) as Array<{ role: string; signing_method: string | null }>
+        if (signed.some((slot) => slot.signing_method === 'bankid')) return { ok: false, code: 'ARSREDOVISNING_SIGNING_TRACK_MIXED' }
+        const medium = signatureMedium(input.signing_method)
+        if (signed.some((slot) => !isAuditorRole(slot.role) && signatureMedium(slot.signing_method) !== medium)) {
+          return { ok: false, code: 'ARSREDOVISNING_BOARD_MEDIUM_MIXED' }
+        }
       }
       const signedAt = input.signed_at ?? new Date().toISOString()
       if (!isSignatureDateAllowed(signedAt, version.finalized_at)) {
         return { ok: false, code: 'ARSREDOVISNING_SIGNATURE_DATE_INVALID' }
+      }
+      // A period locked before every lock superseded the one before it can
+      // still hold an earlier version out for signature: the later one is signed.
+      const later = await laterLockedAnnualReportVersion(ctx.supabase, {
+        id: version.id,
+        company_id: ctx.companyId,
+        fiscal_period_id: fiscalPeriodId,
+        finalized_at: version.finalized_at,
+      })
+      if (later) {
+        return {
+          ok: false,
+          code: 'ARSREDOVISNING_VERSION_REPLACED',
+          details: { replaced_by_version_id: later.id, replaced_by_version_number: later.version_number },
+        }
       }
       let pateckning: { opinion: string; firmName: string | null } | undefined
       if (auditor) {
@@ -626,17 +948,27 @@ export async function recordArsredovisningSignature(
       return { ok: true, data }
     }
 
+    // A decline, on a slot a version has bound. An unbound slot is on the
+    // roster of the next lock, and after a lock that roster holds copies of
+    // the locked version's signers: declined there, the person would leave
+    // the roster and the next lock would go without them. Taking someone off
+    // the roster is a removal (removeArsredovisningSignatory).
+    const { data: pending, error: pendingError } = await ctx.supabase
+      .from('arsredovisning_signature_requests')
+      .select('id, annual_report_version_id')
+      .eq('id', signatureId)
+      .eq('company_id', ctx.companyId)
+      .eq('fiscal_period_id', fiscalPeriodId)
+      .eq('status', 'pending')
+      .maybeSingle()
+    if (pendingError) throw new Error(`Failed to load annual report signature: ${pendingError.message}`)
+    // No row matched: it does not exist, belongs to another company or
+    // period, or is already signed/declined. An invalid transition, not "missing".
+    if (!pending) return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
+    if ((pending as { annual_report_version_id: string | null }).annual_report_version_id === null) {
+      return { ok: false, code: 'ARSREDOVISNING_SIGNER_ROSTER_CHANGED' }
+    }
     if (dryRun) {
-      const { data: pending, error: pendingError } = await ctx.supabase
-        .from('arsredovisning_signature_requests')
-        .select('id')
-        .eq('id', signatureId)
-        .eq('company_id', ctx.companyId)
-        .eq('fiscal_period_id', fiscalPeriodId)
-        .eq('status', 'pending')
-        .maybeSingle()
-      if (pendingError) throw new Error(`Failed to load annual report signature: ${pendingError.message}`)
-      if (!pending) return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
       return {
         ok: true,
         dryRun: true,
@@ -651,11 +983,10 @@ export async function recordArsredovisningSignature(
       .eq('company_id', ctx.companyId)
       .eq('fiscal_period_id', fiscalPeriodId)
       .eq('status', 'pending')
+      .not('annual_report_version_id', 'is', null)
       .select('*')
       .maybeSingle()
     if (error) throw new Error(`Failed to update signature: ${error.message}`)
-    // No row matched: it does not exist, belongs to another company or
-    // period, or is already signed/declined. An invalid transition, not "missing".
     if (!data) return { ok: false, code: 'SIGNATURE_INVALID_TRANSITION' }
     return { ok: true, data: data as SignatureRequest }
   } catch (error) {
@@ -663,7 +994,12 @@ export async function recordArsredovisningSignature(
   }
 }
 
-/** Remove a pending signer slot that no version has bound yet. */
+/**
+ * Take a signer off the roster the next lock binds. signatureId is a slot
+ * the roster shows: unbound, or bound by the version locked last (the
+ * database then starts the unbound roster from the locked one and removes
+ * the person from that copy; see removeSignerFromRoster).
+ */
 export async function removeArsredovisningSignatory(
   ctx: OperationContext,
   fiscalPeriodId: string,
@@ -671,40 +1007,24 @@ export async function removeArsredovisningSignatory(
   { dryRun }: { dryRun: boolean },
 ): Promise<OperationOutcome<{ signature_id: string; deleted: true }>> {
   try {
-    const scoped = (client: SupabaseClient) =>
-      client
-        .from('arsredovisning_signature_requests')
-        .select('id')
-        .eq('id', signatureId)
-        .eq('company_id', ctx.companyId)
-        .eq('fiscal_period_id', fiscalPeriodId)
-        .eq('status', 'pending')
-        .is('annual_report_version_id', null)
-        .maybeSingle()
-
+    const removed = await removeSignerFromRoster(ctx.supabase, ctx.companyId, ctx.userId, fiscalPeriodId, signatureId, {
+      dryRun,
+    })
+    if (!removed) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ROSTER_LOCKED' }
     if (dryRun) {
-      const { data, error } = await scoped(ctx.supabase)
-      if (error) throw new Error(`Failed to load annual report signer: ${error.message}`)
-      if (!data) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ROSTER_LOCKED' }
+      // Who is removed, for the approver: a proposal names the person, not the slot id.
       return {
         ok: true,
         dryRun: true,
-        preview: { signature_id: signatureId, fiscal_period_id: fiscalPeriodId, clears_signer_roster_confirmation: true },
+        preview: {
+          signature_id: signatureId,
+          fiscal_period_id: fiscalPeriodId,
+          role: removed.role,
+          signer_name: removed.signer_name,
+          clears_signer_roster_confirmation: true,
+        },
       }
     }
-
-    const { data, error } = await ctx.supabase
-      .from('arsredovisning_signature_requests')
-      .delete()
-      .eq('id', signatureId)
-      .eq('company_id', ctx.companyId)
-      .eq('fiscal_period_id', fiscalPeriodId)
-      .eq('status', 'pending')
-      .is('annual_report_version_id', null)
-      .select('id')
-      .maybeSingle()
-    if (error) throw new Error(`Failed to remove annual report signer: ${error.message}`)
-    if (!data) return { ok: false, code: 'ARSREDOVISNING_SIGNER_ROSTER_LOCKED' }
     return { ok: true, data: { signature_id: signatureId, deleted: true } }
   } catch (error) {
     return failed(error)

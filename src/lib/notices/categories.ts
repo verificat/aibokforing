@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
-import { shouldShowOtherAccountHint } from '@/lib/company/other-account-hint'
+import { shouldShowOtherAccountHint } from './other-account-hint'
 import { formatCurrency } from '@/lib/utils'
 import {
   DEFAULT_SKATTEKONTO_TOLERANCE_SEK,
@@ -25,10 +25,14 @@ import {
 import { switchStateFor, type CompanySwitchState } from '@/lib/bank-feed/switch-campaign'
 import { switchDeepLink } from '@/lib/bank-feed/switch-link'
 import { kivraPendingLongEnough } from '@/lib/inkorg/kivra-activation-watch'
-import { expiringBankConnectionsFrom, skvStatusNeedsReconnect } from './predicates'
+import { expiringBankConnectionsFrom, storedSkvSessionNeedsReconnect } from './predicates'
 import { hasSkatteverketOmbudReadAccess } from '@/lib/skatteverket/ombud-access'
-import { isSkvSessionRefreshable } from '@/lib/skatteverket/session-lifetime'
-import type { Notice } from './types'
+import { isInvoicerRole } from '@/lib/auth/invoicer-role'
+import { roleMayWrite } from '@/lib/auth/role-may-write'
+import { MIGRATION_PROVIDERS } from '@/lib/providers/catalog'
+import { FORTNOX_DOCUMENT_SCOPES_APPROVED } from '@/lib/providers/fortnox/oauth'
+import { underlagRunAwaitsReconnect, underlagRunLacksVoucherFiles, type UnderlagRunOutcome } from '@/lib/providers/underlag-import'
+import type { Notice, UnsettledNotice } from './types'
 
 // The pure decision layer lives in ./predicates (client-safe: 'use client'
 // pages import it directly, since this file pulls in server-only modules).
@@ -326,7 +330,7 @@ export function bankSwitchUncoveredNotice(state: CompanySwitchState): Notice | n
  * skv_disconnected: a stored Skatteverket connection that can no longer
  * authenticate. Mirrors the skatteverket extension's /status route exactly
  * (needs_reconsent flag, or expired with no usable refresh token) and runs
- * the shared skvStatusNeedsReconnect decision over the row. Connections are
+ * the shared storedSkvSessionNeedsReconnect decision over the row. Connections are
  * per (user, company), so the predicate needs the caller's user id.
  * Refresh-token ciphertext is read only for a null check and never returned.
  *
@@ -354,21 +358,16 @@ export async function detectSkvDisconnected(
 
     const status = (data.status as string | null) ?? 'active'
     const expiresAt = data.expires_at as string | null
-    const expired = expiresAt !== null && new Date(expiresAt).getTime() < now.getTime()
     // Same rule as the extension's /status route: a refresh token past its
     // 65-minute life does not count as refreshable (lib/skatteverket/session-lifetime).
-    const canRefresh = isSkvSessionRefreshable(
-      {
-        expiresAt,
-        hasRefreshToken: data.refresh_token !== null,
-        refreshCount: data.refresh_count as number | null,
-      },
-      now,
-    )
-    const needsReconsent = status === 'needs_reconsent'
-    if (!skvStatusNeedsReconnect({ connected: true, needsReconsent, expired, canRefresh })) {
-      return null
+    const row = {
+      status,
+      expires_at: expiresAt,
+      has_refresh_token: data.refresh_token !== null,
+      refresh_count: data.refresh_count as number | null,
     }
+    if (!storedSkvSessionNeedsReconnect(row, now)) return null
+    const needsReconsent = status === 'needs_reconsent'
     // Last, so the ombud lookup only runs for a session that would nag.
     if (await hasSkatteverketOmbudReadAccess(companyId)) return null
     // needs_reconsent rows discriminate on when the terminal error was
@@ -486,6 +485,83 @@ export function kivraActivationWaitingNotice(row: KivraWaitingRow | null, now: D
   }
 }
 
+/** Where the connection's row offers the reconnect that brings the files. */
+const MIGRATION_CONNECTIONS_HREF = '/import?mode=migration'
+
+/**
+ * voucher_files_missing: the latest underlag run ended without access to the
+ * files on the verifikat, or stopped because the connection was refused
+ * (definition in ./types.ts). Reads the migration extension's kept run
+ * directly (core must not import from @/extensions/); the number is the one
+ * stored on the run, and the connection and the role are read only for a
+ * company in that state. The id carries the connection, not the run: the
+ * server starts runs of its own, and each would bring a dismissed notice
+ * back. While a run is going, or has no number yet, the state is unsettled.
+ */
+export async function detectVoucherFilesMissing(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+): Promise<Notice | UnsettledNotice | null> {
+  try {
+    if (!ENABLED_EXTENSION_IDS.has('arcim-migration')) return null
+    const { data, error } = await supabase
+      .from('extension_data')
+      .select('value')
+      .eq('company_id', companyId)
+      .eq('extension_id', 'arcim-migration')
+      .eq('key', 'document_import_run')
+      .maybeSingle()
+    if (error) return logAndNull('voucher_files_missing', companyId, error)
+    const run = (data as { value?: KeptUnderlagRun } | null)?.value
+    if (!run) return null
+    const stopped = underlagRunAwaitsReconnect(run)
+    const count = run.vouchersWithoutFiles ?? -1
+    if (!stopped) {
+      if (!run.complete) return { unsettled: 'voucher_files_missing' }
+      // Without the file scopes the reconnect could not bring them either.
+      if (!underlagRunLacksVoucherFiles(run) || !FORTNOX_DOCUMENT_SCOPES_APPROVED || count === 0) return null
+      if (count < 0) return { unsettled: 'voucher_files_missing' }
+    }
+
+    const [consent, member] = await Promise.all([
+      supabase
+        .from('provider_consents')
+        .select('id')
+        .eq('company_id', companyId)
+        .eq('provider', run.provider)
+        .eq('status', 1)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabase.from('company_members').select('role').eq('company_id', companyId).eq('user_id', userId).maybeSingle(),
+    ])
+    const failed = consent.error ?? member.error
+    if (failed) return logAndNull('voucher_files_missing', companyId, failed)
+    const role = (member.data as { role: string } | null)?.role ?? null
+    if (!consent.data || !roleMayWrite(role) || isInvoicerRole(role)) return null
+    const provider = MIGRATION_PROVIDERS.find((p) => p.id === run.provider)?.name ?? run.provider
+    return {
+      id: `voucher_files_missing:${(consent.data as { id: string }).id}`,
+      category: 'voucher_files_missing',
+      severity: 'info',
+      // A run that stopped has no number of its own.
+      messageKey: stopped ? 'voucher_files_stopped' : 'voucher_files_missing',
+      messageParams: stopped ? { provider } : { count, provider },
+      actionKey: 'voucher_files_missing_action',
+      actionHref: MIGRATION_CONNECTIONS_HREF,
+    }
+  } catch (err) {
+    return logAndNull('voucher_files_missing', companyId, err instanceof Error ? { message: err.message } : null)
+  }
+}
+
+interface KeptUnderlagRun extends UnderlagRunOutcome {
+  provider: string
+  needsReconnect?: boolean
+  vouchersWithoutFiles?: number
+}
+
 /** Brand names stay untranslated; the sentence around them is localised. */
 const BACKUP_PROVIDER_LABELS: Record<string, string> = {
   google_drive: 'Google Drive',
@@ -567,7 +643,7 @@ export async function detectBackupFailing(
       messageKey: allNeedReauth ? 'backup_reauth' : 'backup_failing',
       messageParams: { provider: names },
       actionKey: 'backup_action',
-      actionHref: '/import#cloud-backup',
+      actionHref: '/export#cloud-backup',
     }
   } catch (err) {
     return logAndNull(
@@ -580,7 +656,7 @@ export async function detectBackupFailing(
 
 /**
  * other_account_hint: the wrong-login nudge (#1231). Delegates the detection
- * to lib/company/other-account-hint (which already fails soft to false); this
+ * to lib/notices/other-account-hint (which already fails soft to false); this
  * wrapper only shapes it as the lowest-priority notice. The id carries no
  * state discriminator: the condition is "this account is empty while another
  * holds the bookkeeping", which either holds or stops holding.

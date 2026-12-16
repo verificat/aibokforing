@@ -4,6 +4,7 @@
  * exactly one operation per proposal with the shape the approval card reads.
  */
 import { describe, it, expect, vi } from 'vitest'
+import { eventBus } from '@/lib/events/bus'
 import { runWithTrace } from '@/lib/observability/trace-context-node'
 import { huntCompany } from '../hunt'
 
@@ -32,7 +33,8 @@ function mockSupabase(tables: Record<string, Row[]>, onInsert?: (t: string, rows
       chain.insert = vi.fn((rows: Row[]) => {
         inserts.push({ table, rows })
         onInsert?.(table, rows)
-        return Promise.resolve({ error: null })
+        const written = rows.map((row, i) => ({ id: `op-${i + 1}`, ...row }))
+        return { select: () => Promise.resolve({ data: written, error: null }) }
       })
       chain.then = (resolve: (v: unknown) => unknown) =>
         Promise.resolve({ data: (tables[table] ?? []).slice(from, to + 1), error: null }).then(resolve)
@@ -111,6 +113,16 @@ describe('huntCompany', () => {
     expect(row).not.toHaveProperty('trace_id')
   })
 
+  it('sends pending_operation.created for each proposal it staged', async () => {
+    const created: unknown[] = []
+    const off = eventBus.on('pending_operation.created', (payload) => void created.push(payload))
+    await huntCompany(mockSupabase(fixture()).client, 'co-1', 'run-1')
+    off()
+    expect(created).toEqual([
+      expect.objectContaining({ operationId: 'op-1', operationType: 'attach_document_to_transaction', actorType: 'cron', companyId: 'co-1' }),
+    ])
+  })
+
   it('stamps the trace id of the run that staged the proposals', async () => {
     const { client, inserts } = mockSupabase(fixture())
     const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
@@ -128,6 +140,46 @@ describe('huntCompany', () => {
     const result = await huntCompany(client, 'co-1', 'run-1')
 
     expect(result.skippedNoOwner).toBe(true)
+    expect(result.proposed).toBe(0)
+    expect(inserts).toHaveLength(0)
+  })
+
+  // A booking staged with document_id pins the receipt on the row when
+  // approved: while it waits, the row and the receipt are spoken for.
+  it('leaves the row and the receipt alone while a booking that pins the receipt waits', async () => {
+    const waiting = {
+      id: 'op-9',
+      status: 'pending',
+      params: { transaction_id: 'tx-1', category: 'expense_travel', document_id: 'doc-1' },
+    }
+    const { client, inserts } = mockSupabase(fixture())
+    const db = client as unknown as { from: (table: string) => unknown }
+    const base = db.from
+    db.from = (table: string) => {
+      if (table !== 'pending_operations') return base(table)
+      // Answers only the read that asks for waiting bookings with a document.
+      const asked: Record<string, unknown> = {}
+      const chain: Record<string, unknown> = {}
+      for (const m of ['select', 'in', 'order', 'range']) chain[m] = vi.fn(() => chain)
+      chain.eq = vi.fn((column: string, value: unknown) => {
+        asked[column] = value
+        return chain
+      })
+      chain.not = vi.fn((column: string, op: string, value: unknown) => {
+        asked[`not ${column} ${op}`] = value
+        return chain
+      })
+      chain.then = (resolve: (v: unknown) => unknown) =>
+        Promise.resolve({
+          data:
+            asked.operation_type === 'categorize_transaction' && 'not params->>document_id is' in asked ? [waiting] : [],
+          error: null,
+        }).then(resolve)
+      return chain
+    }
+
+    const result = await huntCompany(client, 'co-1', 'run-1', { dryRun: true })
+
     expect(result.proposed).toBe(0)
     expect(inserts).toHaveLength(0)
   })

@@ -54,10 +54,16 @@ vi.mock('../lib/replaced-copy-underlag', () => ({
   countUnderlagOnReplacedCopies: vi.fn(),
 }))
 
+vi.mock('../lib/underlag-not-fetched', () => ({
+  countImportedVouchersWithoutUnderlag: vi.fn(),
+}))
+
 import { arcimMigrationExtension } from '../index'
 import { listConsents } from '../lib/provider-client'
 import { readProviderKeyUseFacts } from '../lib/key-use'
 import { countUnderlagOnReplacedCopies } from '../lib/replaced-copy-underlag'
+import { countImportedVouchersWithoutUnderlag } from '../lib/underlag-not-fetched'
+import { DOCUMENT_IMPORT_RUN_KEY, queuedDocumentImportRun } from '../lib/document-import-run'
 import { createServiceClient } from '@/lib/supabase/server'
 import { SIE_IMPORT_IN_PLACE_JOB_FILTER } from '@/lib/bookkeeping/sie-import-in-place'
 
@@ -273,7 +279,7 @@ describe('GET /status: unfinished connect', () => {
         attempt({ id: 'foreign', company_id: 'company-2', provider: 'visma', created_at: minutesAgo(40) }),
       ],
       // A completed import BEFORE the attempt does not mean the customer moved on.
-      sie_imports: [{ id: 'sie-old', company_id: 'company-1', status: 'completed', created_at: minutesAgo(600) }],
+      sie_imports: [{ id: 'sie-old', company_id: 'company-1', status: 'completed', mailed_file: false, created_at: minutesAgo(600) }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
 
@@ -295,7 +301,7 @@ describe('GET /status: unfinished connect', () => {
   it('answers null when a completed SIE import was created after the attempt', async () => {
     const { res } = await statusWith({
       provider_consents: [attempt()],
-      sie_imports: [{ id: 'sie-new', company_id: 'company-1', status: 'completed', created_at: minutesAgo(60) }],
+      sie_imports: [{ id: 'sie-new', company_id: 'company-1', status: 'completed', mailed_file: false, created_at: minutesAgo(60) }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
 
@@ -303,12 +309,27 @@ describe('GET /status: unfinished connect', () => {
     expect(body.unfinishedConnect).toBeNull()
   })
 
+  it('still reports the attempt when the only later import is a mailed SIE file: no move of the books', async () => {
+    // A register's daily file (lib/import/sie-mail-proposal.ts) is no migration.
+    const { res } = await statusWith({
+      provider_consents: [attempt()],
+      sie_imports: [{
+        id: 'sie-mailed', company_id: 'company-1', status: 'completed', job_state: 'completed', job_kind: 'import',
+        mailed_file: true, created_at: minutesAgo(60),
+      }],
+    })
+    const { body } = await parseJsonResponse<StatusBody>(res)
+
+    expect(res.status).toBe(200)
+    expect(body.unfinishedConnect).toMatchObject({ provider: 'fortnox' })
+  })
+
   it('still reports the attempt when the SIE import after it is being undone', async () => {
     // request_sie_import_undo leaves status 'completed': the job is the state.
     const { res } = await statusWith({
       provider_consents: [attempt()],
       sie_imports: [{
-        id: 'sie-new', company_id: 'company-1', status: 'completed', job_state: 'undoing', job_kind: 'import', created_at: minutesAgo(60),
+        id: 'sie-new', company_id: 'company-1', status: 'completed', job_state: 'undoing', job_kind: 'import', mailed_file: false, created_at: minutesAgo(60),
       }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
@@ -420,6 +441,16 @@ describe('GET /status: latest underlag run (crm#1410)', () => {
 
     expect(get).toHaveBeenCalledWith('document_import_run')
     expect(body.latestDocumentImport).toEqual({ ...STORED_RUN, stalled: false, continuesOnServer: false })
+  })
+
+  it('says a finished run without the files on the verifikat needs the reconnect, and a missing licence does not', async () => {
+    const held = (reason: string) => ({ ...STORED_RUN, unreachableSources: [
+      { source: 'voucher_files', scope: 'connectfile', reason, providerMessage: null },
+    ] })
+    expect((await latestDocumentImport(held('permission'))).body.latestDocumentImport)
+      .toMatchObject({ complete: true, voucherFilesNeedReconnect: true })
+    expect((await latestDocumentImport(held('license'))).body.latestDocumentImport)
+      .not.toHaveProperty('voucherFilesNeedReconnect')
   })
 
   it('answers null before any run, and for a value that is not a run', async () => {
@@ -573,5 +604,70 @@ describe('GET /status: underlag left on reversed copies (#51)', () => {
 
     expect((await underlagOnReplacedCopies(completed)).count).toBe(0)
     expect(countUnderlagOnReplacedCopies).not.toHaveBeenCalled()
+  })
+})
+
+/**
+ * GET /status `underlagNotFetched`: a ledger import whose underlag no run
+ * ever fetched. An owner whose migration brought every verifikat and no file
+ * read it as the bookkeeping not having come over, and the connection said
+ * nothing; it now carries the count the page says it with.
+ */
+describe('GET /status: underlag no run fetched', () => {
+  const consent = (provider: string) => ({ id: `consent-${provider}`, provider, status: 1, companyName: 'Bolaget AB', createdAt: '2026-10-01' })
+  const completed = sieRow('sie-1', 'completed', '2026-10-02T10:00:00Z')
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    ;(createServiceClient as Mock).mockReturnValue(buildService({}))
+    ;(readProviderKeyUseFacts as Mock).mockRejectedValue(new Error('not under test'))
+    ;(countUnderlagOnReplacedCopies as Mock).mockResolvedValue(0)
+    ;(countImportedVouchersWithoutUnderlag as Mock).mockResolvedValue(1240)
+  })
+
+  async function underlagNotFetched(latestCompleted: Row | null, settings?: ExtensionContext['settings']) {
+    const { supabase } = buildSupabase({ history: [], latestCompleted })
+    const ctx = { ...buildCtx(supabase), ...(settings ? { settings } : {}) } as ExtensionContext
+    const res = await handler(statusRequest(), ctx)
+    const { body } = await parseJsonResponse<{ underlagNotFetched: { provider: string; vouchers: number } | null }>(res)
+    expect(res.status).toBe(200)
+    return { value: body.underlagNotFetched, supabase }
+  }
+
+  it('names the provider and the verifikat that came in without underlag', async () => {
+    ;(listConsents as Mock).mockResolvedValue([consent('fortnox')])
+
+    const { value, supabase } = await underlagNotFetched(completed)
+
+    expect(value).toEqual({ provider: 'fortnox', vouchers: 1240 })
+    expect(countImportedVouchersWithoutUnderlag).toHaveBeenCalledWith(supabase, 'company-1')
+  })
+
+  it('says nothing when the books cannot show it (a document on an imported verifikat, a failed read)', async () => {
+    ;(listConsents as Mock).mockResolvedValue([consent('fortnox')])
+    ;(countImportedVouchersWithoutUnderlag as Mock).mockResolvedValue(null)
+
+    expect((await underlagNotFetched(completed)).value).toBeNull()
+  })
+
+  it('does not ask before a ledger import, or for a connection that serves no underlag', async () => {
+    ;(listConsents as Mock).mockResolvedValue([consent('fortnox')])
+    expect((await underlagNotFetched(null)).value).toBeNull()
+    ;(listConsents as Mock).mockResolvedValue([consent('briox')])
+    expect((await underlagNotFetched(completed)).value).toBeNull()
+    expect(countImportedVouchersWithoutUnderlag).not.toHaveBeenCalled()
+  })
+
+  it('does not ask while a run is kept for the provider: the run line says how far it got', async () => {
+    ;(listConsents as Mock).mockResolvedValue([consent('fortnox')])
+    const run = queuedDocumentImportRun('fortnox', 'consent-fortnox', '2026-12-08T10:00:00Z')
+    const settings = {
+      get: vi.fn(async (key: string) => (key === DOCUMENT_IMPORT_RUN_KEY ? run : null)),
+      set: vi.fn(),
+      delete: vi.fn(),
+    } as unknown as ExtensionContext['settings']
+
+    expect((await underlagNotFetched(completed, settings)).value).toBeNull()
+    expect(countImportedVouchersWithoutUnderlag).not.toHaveBeenCalled()
   })
 })

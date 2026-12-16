@@ -2,9 +2,12 @@ import { isAccountNumber } from '@/lib/invariants/account-number'
 // The client-safe number list (this module reaches the import wizards), not
 // the full BAS reference: the same answer without 315 KB in the bundle.
 import { isStandardBASAccountNumber } from '@/lib/bookkeeping/bas-account-numbers'
+import { isBasRevenueAccount } from '@/lib/bookkeeping/result-account-ranges'
+import { roundOre } from '@/lib/money'
+import { ACCOUNT_TO_BOX } from '@/lib/vat/moms-box-mapping'
 import { isGroupHeaderRedirect, isSystemAccount, isValidBASRange, suggestMappings, type MappableAccount } from './account-mapper'
-import { rcBasisPairsByAccount } from './rc-basis-pairs'
-import type { AccountMapping, ParsedSIEFile, SIEAccount, SIEAccountMappingRecord } from './types'
+import { emptyRcBasisPairTally, rcBasisPairEvidence, tallyRcBasisPairs, type RcBasisPairTally } from './rc-basis-pairs'
+import type { AccountMapping, ParsedSIEFile, SIEAccount, SIEAccountMappingRecord, SIEVoucher } from './types'
 
 /** BAS 2999 OBS-konto: where a source system's class 9 observation postings land. */
 const OBS_ACCOUNT = '2999'
@@ -26,8 +29,78 @@ const isClass9Account = (account: string) => /^9\d{3}$/.test(account)
  * filters out system accounts); usage is always read from the whole parse.
  */
 export function suggestSIEMappings(parsed: ParsedSIEFile, targets: MappableAccount[],
-  stored?: SIEAccountMappingRecord[], accounts: SIEAccount[] = parsed.accounts) {
-  return prepareSIEPreviewMappings(parsed, suggestMappings(accounts, targets, stored))
+  stored?: SIEAccountMappingRecord[], accounts: SIEAccount[] = parsed.accounts,
+  usage: SIEVoucherUsage = tallySIEVoucherUsage(parsed.vouchers)) {
+  return prepareSIEPreviewMappings(parsed, suggestMappings(accounts, targets, stored), usage)
+}
+
+/**
+ * What the mapping decision reads from the vouchers. Counted voucher by
+ * voucher, so a dataset of several fiscal years can be decided on one year's
+ * parse at a time (#4545): the caller passes the tally of every year with a
+ * merged parse that holds no vouchers, and gets the decision their vouchers in
+ * one list would give.
+ */
+export interface SIEVoucherUsage {
+  /** Every account on a voucher line, struck and added rättelse lines included. */
+  referenced: Set<string>
+  /** Every account on a voucher line with an amount. */
+  financial: Set<string>
+  rcBasisPairs: RcBasisPairTally
+  /** Every class 3 account of a voucher that is one sale taxed in full. */
+  soldWithOutputVat: Set<string>
+}
+
+/** The sats of the utgående moms each ruta for the company's own sales holds. */
+const SALES_OUTPUT_VAT_RATES: Readonly<Record<string, number>> = { '10': 0.25, '11': 0.12, '12': 0.06 }
+
+/** What rounding may move a voucher's moms by, in kronor, before it no longer fits its sales. */
+const OUTPUT_VAT_TOLERANCE = 0.5
+
+/**
+ * Adds the class 3 accounts of a voucher whose utgående moms (rutor 10-12) is
+ * the moms on all of its class 3 lines: a sale or a credit note taxed in
+ * full. Moms that fits only part of them (a rent or a gain on sold equipment
+ * beside a taxed sale) says nothing about which account it belongs to, so
+ * such a voucher adds none.
+ */
+function tallySoldWithOutputVat(voucher: SIEVoucher, accounts: Set<string>): void {
+  const sales = new Map<string, number>()
+  let salesTotal = 0
+  const moms = new Map<number, number>()
+  for (const line of voucher.lines) {
+    const rate = SALES_OUTPUT_VAT_RATES[ACCOUNT_TO_BOX[line.account]]
+    if (rate !== undefined) moms.set(rate, (moms.get(rate) ?? 0) + line.amount)
+    else if (isBasRevenueAccount(line.account)) {
+      sales.set(line.account, (sales.get(line.account) ?? 0) + line.amount)
+      salesTotal += line.amount
+    }
+  }
+  let taxedBase = 0
+  let tolerance = 0
+  for (const [rate, amount] of moms) {
+    taxedBase += amount / rate
+    tolerance += OUTPUT_VAT_TOLERANCE / rate
+  }
+  if (Math.abs(taxedBase) <= tolerance || Math.abs(taxedBase - salesTotal) > tolerance) return
+  for (const [account, amount] of sales) if (roundOre(amount) !== 0) accounts.add(account)
+}
+
+/** Adds the vouchers to `usage` (a new tally when absent) and returns it. */
+export function tallySIEVoucherUsage(vouchers: readonly SIEVoucher[], usage: SIEVoucherUsage = {
+  referenced: new Set(), financial: new Set(), rcBasisPairs: emptyRcBasisPairTally(), soldWithOutputVat: new Set(),
+}): SIEVoucherUsage {
+  for (const voucher of vouchers) {
+    tallySoldWithOutputVat(voucher, usage.soldWithOutputVat)
+    for (const line of voucher.lines) {
+      usage.referenced.add(line.account)
+      if (line.amount !== 0) usage.financial.add(line.account)
+    }
+    for (const line of voucher.corrections?.struck ?? []) usage.referenced.add(line.account)
+    for (const line of voucher.corrections?.added ?? []) usage.referenced.add(line.account)
+  }
+  tallyRcBasisPairs(vouchers, usage.rcBasisPairs)
+  return usage
 }
 
 /**
@@ -128,17 +201,10 @@ export function onlyUsedSIEMappings<T extends Pick<AccountMapping, 'sourceAccoun
 }
 
 /** Preview evidence only. Execution revalidates the original file independently. */
-export function prepareSIEPreviewMappings(parsed: ParsedSIEFile, suggested: AccountMapping[]) {
-  const referenced = new Set<string>()
-  const financial = new Set<string>()
-  for (const voucher of parsed.vouchers) {
-    for (const line of voucher.lines) {
-      referenced.add(line.account)
-      if (line.amount !== 0) financial.add(line.account)
-    }
-    for (const line of voucher.corrections?.struck ?? []) referenced.add(line.account)
-    for (const line of voucher.corrections?.added ?? []) referenced.add(line.account)
-  }
+export function prepareSIEPreviewMappings(parsed: ParsedSIEFile, suggested: AccountMapping[],
+  usage: SIEVoucherUsage = tallySIEVoucherUsage(parsed.vouchers)) {
+  const referenced = new Set(usage.referenced)
+  const financial = new Set(usage.financial)
   for (const balance of [...parsed.openingBalances, ...parsed.closingBalances, ...parsed.resultBalances]) {
     referenced.add(balance.account)
     if (balance.amount !== 0) financial.add(balance.account)
@@ -153,7 +219,7 @@ export function prepareSIEPreviewMappings(parsed: ParsedSIEFile, suggested: Acco
     else if (isSystemAccount(account.number)) excludedSystemAccounts.push(account)
   }
   const excluded = new Set([...archivedOnlyAccounts, ...excludedSystemAccounts].map(a => a.number))
-  const rcBasisPairs = rcBasisPairsByAccount(parsed.vouchers)
+  const rcBasisPairs = rcBasisPairEvidence(usage.rcBasisPairs)
   const mappings = suggested.filter(m => !excluded.has(m.sourceAccount)).map(mapping => {
     const used = financial.has(mapping.sourceAccount)
     if (isAccountNumber(mapping.targetAccount) && (!used || isValidBASRange(mapping.targetAccount))) return mapping
@@ -178,12 +244,18 @@ export function prepareSIEPreviewMappings(parsed: ParsedSIEFile, suggested: Acco
     // decides whether a reverse-charge momskod may be prefilled (crm#1096).
     const rcBasisPair = rcBasisPairs.get(mapping.sourceAccount)
     return rcBasisPair ? { ...mapping, rcBasisPair } : mapping
-  })
+  }).map(mapping =>
+    // Whether the file sells on the account with moms, which decides whether
+    // the bulk confirm may settle it without a momskod (needsMomskodChoice).
+    usage.soldWithOutputVat.has(mapping.sourceAccount) ? { ...mapping, soldWithOutputVat: true as const } : mapping)
   // What the "only the accounts the file uses" option (#63) leaves out of the
   // chart (unused BAS definitions) and what it keeps although unused (the
   // company's own accounts): the wizard counts both beside the switch and
   // drops the first from the mapping step while it is on.
+  // The vouchers' share of sieUsedAccounts is exactly `usage.referenced`:
+  // added here for a merged parse whose vouchers were tallied instead.
   const used = sieUsedAccounts(parsed)
+  for (const account of usage.referenced) used.add(account)
   const unusedAccounts: SIEAccount[] = []
   const unusedOwnAccounts: SIEAccount[] = []
   for (const mapping of mappings) {

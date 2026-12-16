@@ -1,6 +1,7 @@
 import { searchCompaniesByName, searchCompanyByOrgNumber } from './tic-client'
 import { toTicCallPurpose, type TicCallContext } from '@/lib/tic-budget/budget'
 import { isLensDocumentCeased } from './lens-status'
+import { currentSniCodes } from './sni-codes'
 import { TICAPIError, type TICCompanyDocument } from './tic-types'
 import type {
   CompanyLookupResult,
@@ -96,14 +97,7 @@ export function mapDocumentToLookupResult(doc: TICCompanyDocument): CompanyLooku
       bic: null,
     }))
 
-  // Search-doc shape is `{ rank, sni_2007Code, sni_2007Name, ... }`;
-  // map to the canonical { code, name } the rest of the app expects.
-  const sniCodes = (doc.sniCodes ?? [])
-    .filter((s) => s.sni_2007Code)
-    .map((s) => ({
-      code: s.sni_2007Code ?? '',
-      name: s.sni_2007Name ?? '',
-    }))
+  const sniCodes = currentSniCodes(doc.sniCodes)
 
   const email = doc.emailAddresses?.[0]?.emailAddress ?? null
 
@@ -140,7 +134,7 @@ export async function lookupCompanyByOrgNumber(
 }
 
 /** A TIC failure as the reason core names it (lib/company-lookup/types.ts). */
-function unavailableReason(code: string | undefined): RegistryUnavailableReason {
+export function unavailableReason(code: string | undefined): RegistryUnavailableReason {
   if (code === 'NOT_CONFIGURED') return 'not_configured'
   if (code === 'RATE_LIMIT_EXCEEDED') return 'rate_limited'
   if (code === 'TIMEOUT') return 'timeout'

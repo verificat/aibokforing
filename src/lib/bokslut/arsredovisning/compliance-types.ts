@@ -1,3 +1,4 @@
+import type { ComparisonFiguresState } from './comparison-figures'
 import type { ArsredovisningData } from './types'
 import type { IxbrlArsredovisningInput } from '@/lib/bokslut/ixbrl/types'
 import type { AccountingFramework } from '@/types'
@@ -72,6 +73,14 @@ export interface AnnualReportSizeMetrics {
 
 export type AnnualReportIssueSeverity = 'error' | 'warning' | 'info'
 
+/**
+ * Where a finding's remediation starts when it starts outside the
+ * årsredovisning: the year-end (bokslut) of the year, the company lock date
+ * under Inställningar, Bokföring, or the year under Inställningar,
+ * Räkenskapsår, to unlock it or to open it again.
+ */
+export type AnnualReportIssueWayOut = 'bokslut' | 'lock_date' | 'unlock_year' | 'reopen_year'
+
 export interface AnnualReportComplianceIssue {
   code: string
   severity: AnnualReportIssueSeverity
@@ -86,6 +95,8 @@ export interface AnnualReportComplianceIssue {
     | 'filing'
   message: string
   remediation?: string
+  /** The remediation's first step, which the flow's button opens (CompanyStep.tsx). */
+  way_out?: AnnualReportIssueWayOut
 }
 
 export interface AnnualReportEligibilityResult {
@@ -133,6 +144,13 @@ export interface CanonicalAnnualReport {
   eligibility: AnnualReportEligibilityResult
   validation: AnnualReportValidationResult
   ixbrl: IxbrlArsredovisningInput | null
+  /**
+   * K2: the comparison column post by post, the books' figure beside the one
+   * stated (comparison-figures.ts), for the editor and for an agent that
+   * states them. Null when the report has none that can be stated. Outside
+   * the content hash: the report carries only what is stated.
+   */
+  comparison_figures?: ComparisonFiguresState | null
 }
 
 export interface AnnualReportVersionSummary {

@@ -21,7 +21,8 @@
  *   enrich   the sync response's enrichment (the account's last enrichment
  *            time and whether the window carries it) is handed back for the
  *            connection row and the sync log;
- *   balance  refreshed when the stored one is older than BALANCE_MAX_AGE_MS.
+ *   balance  refreshed when the stored one is older than BALANCE_MAX_AGE_MS,
+ *            with the bank's own day for it (balance_reference).
  *
  * The Enable Banking sync (extensions/general/enable-banking/lib/sync.ts)
  * delegates here when the route names the Open Payments aggregator; the
@@ -33,9 +34,10 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AisParty, BankSyncEnrichment, NormalizedBankTransaction } from '@accounted/connect-contract'
 import { uploadDocument } from '@/lib/core/documents/document-service'
 import { ingestTransactions as defaultIngest } from '@/lib/transactions/ingest'
-import { buildStableExternalIds, dropRepeatedBankRows, FALLBACK_DESCRIPTION } from '@/lib/transactions/external-id'
+import { bankFeedRowTitle, buildStableExternalIds, dropRepeatedBankRows, FALLBACK_DESCRIPTION, isBankText, normalizeImportedDescription } from '@/lib/transactions/external-id'
 import { OPEN_PAYMENTS_AGGREGATOR } from '@/lib/bank-sync/aggregator'
 import { isNordeaCardHold } from '@/lib/bank-sync/card-hold'
+import type { BankBalanceReference } from '@/lib/bank-sync/persist-sync-result'
 import { normalizeIban } from '@/lib/cash-accounts/ledger-slots'
 import type { BankIngestRoute, IngestOptions, IngestResult, RawTransaction } from '@/types'
 import { ConsentOverError, getBankFeedConnect, type BankFeedConnect } from './connect'
@@ -69,6 +71,8 @@ export interface BankFeedAccount {
   balance?: number | null
   available_balance?: number | null
   balance_updated_at?: string | null
+  /** The bank's own day and type for `balance`; null when it named no day. Set only by a balance read. */
+  balance_reference?: BankBalanceReference | null
   /** ORGA (the company's) or PRIV (the signer's own), as the bank reports it. */
   usage?: string | null
 }
@@ -121,7 +125,7 @@ export interface BankFeedAccountSyncResult {
   requestedFromDate: string
   effectiveFromDate?: string
   historyNarrowed: boolean
-  /** The service hit its page cap before the bank ran out of pages: the window is incomplete. */
+  /** The service stopped before the bank was done (its page cap, or a paging loop on rows already read): the window is incomplete. */
   truncated: boolean
   /** What the account details said about the bank's enrichment; null when the bank or an older service reports nothing. */
   enrichment: { lastEnrichedAt: string | null; windowEnriched: boolean } | null
@@ -133,6 +137,26 @@ export interface BankFeedAccountSyncResult {
 
 function looksLikeIban(value: string | null | undefined): boolean {
   return Boolean(value && /^[A-Z]{2}\d/.test(value.replace(/\s+/g, '').toUpperCase()))
+}
+
+/**
+ * A row's title (bankFeedRowTitle): the bank's message, else the
+ * counterparty's name, else the structured remittance, which Enable Banking
+ * delivered as the message; without the remittance step those rows were
+ * titled "Okänd transaktion".
+ *
+ * `wasPlaceholder`: the rule before the remittance step titled this row
+ * FALLBACK_DESCRIPTION, and this one gives it the bank's text. Copies stored
+ * under that rule keep the placeholder as their original description, which
+ * the dedup bridge compares. Dedup reads such a copy by its title under this
+ * rule where the copy holds the name or the remittance (storedDedupText), and
+ * the row carries the fact to ingest (RawTransaction.was_placeholder_titled)
+ * for a copy stored before the bank sent that text.
+ */
+function rowTitle(tx: NormalizedBankTransaction): { title: string; wasPlaceholder: boolean } {
+  const title = bankFeedRowTitle({ message: tx.description, counterpartyName: tx.counterparty_name, reference: tx.reference })
+  const formerTitle = normalizeImportedDescription(tx.description || tx.counterparty_name || FALLBACK_DESCRIPTION)
+  return { title, wasPlaceholder: !isBankText(formerTitle) && isBankText(title) }
 }
 
 export { accountDedupScope }
@@ -182,9 +206,11 @@ export function mapBankFeedRows(input: {
     // part. An empty array is never sent (the contract says null), but map
     // it to null all the same so a row without a split carries none.
     const parts = tx.parts && tx.parts.length > 0 ? tx.parts : null
+    const { title, wasPlaceholder } = rowTitle(tx)
     return {
       date: tx.booking_date,
-      description: tx.description || tx.counterparty_name || FALLBACK_DESCRIPTION,
+      description: title,
+      ...(wasPlaceholder ? { was_placeholder_titled: true } : {}),
       amount: tx.amount,
       currency: (tx.currency || input.account.currency).toUpperCase(),
       external_id: ids[i]!,
@@ -323,14 +349,22 @@ export async function syncOpenPaymentsAccount(supabase: SupabaseClient, input: B
   // The balance only when the stored one has gone stale: every skipped call
   // preserves the consent's scarce unattended budget. A consent that is over
   // fails the sync; any other balance failure keeps the previous figure.
+  // A bank that reports only an available balance, no booked one, has the
+  // available balance taken, as Enable Banking takes the first balance
+  // reported (getAccountBalance): otherwise the balance never moves and
+  // every sync spends a read on asking again.
   const balanceAgeMs = account.balance_updated_at ? now - new Date(account.balance_updated_at).getTime() : Number.POSITIVE_INFINITY
   if (!(balanceAgeMs >= 0 && balanceAgeMs < BALANCE_MAX_AGE_MS)) {
     try {
       const balances = await connect.balances(companyId, { party: input.party, consentId: bankRoute.sessionId, accountUid: account.uid })
-      if (balances.booked !== null) {
-        account.balance = balances.booked
+      const balance = balances.booked ?? balances.available
+      if (balance !== null) {
+        account.balance = balance
         account.available_balance = balances.available ?? undefined
         account.balance_updated_at = new Date(now).toISOString()
+        // Replaced with the balance, never kept: an old day next to a new
+        // balance would date it wrong. The day is the booked balance's.
+        account.balance_reference = balances.booked !== null && balances.bookedReference ? balances.bookedReference : null
       }
     } catch (balanceError) {
       if (balanceError instanceof ConsentOverError) throw balanceError

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { NormalizedBankTransaction } from '@accounted/connect-contract'
+import type { AisBalances, NormalizedBankTransaction } from '@accounted/connect-contract'
 import { buildStableExternalIds } from '@/lib/transactions/external-id'
 import type { BankIngestRoute, IngestOptions } from '@/types'
 
@@ -9,7 +9,7 @@ vi.mock('@/lib/core/documents/document-service', () => ({ uploadDocument: (...a:
 vi.mock('../page-arrival', () => ({ recordBankFeedPageArrival: (...a: unknown[]) => mocks.arrival(...a) }))
 vi.mock('@/lib/transactions/ingest', () => ({ ingestTransactions: (...a: unknown[]) => mocks.ingest(...a) }))
 
-import { ConsentOverError, type BankFeedConnect } from '../connect'
+import { BANK_FEED_NOT_FOUND, BankFeedRefusedError, ConsentOverError, type BankFeedConnect } from '../connect'
 import { accountDedupScope, enrichmentOf, mapBankFeedRows, syncOpenPaymentsAccount, type BankFeedAccount } from '../sync'
 
 const PARTY = { orgNumber: '5595386219', accountContext: 'corporate' as const, bic: 'SWEDSESS', personalNumber: null, psuIpAddress: null, psuUserAgent: null, affiliatedAspspId: null }
@@ -123,6 +123,35 @@ describe('mapBankFeedRows', () => {
     expect(mapped.rows.map((r) => r.raw_document_id)).toEqual(['doc-1', null, null, null])
     expect(mapped.rowsWithoutPage).toBe(2)
   })
+
+  it('titles a row whose only text is the structured remittance with it, as Enable Banking did, not "Okänd transaktion"', () => {
+    // The shape the service returns for Swedbank's monthly fee and interest
+    // rows: no message, no counterparty, the text in the structured remittance.
+    const swedbank = (reference: string) => row({ description: 'Okänd transaktion', counterparty_name: null, reference, merchant_category_code: null, bank_transaction_code: null })
+    const mapped = mapBankFeedRows({
+      rows: [swedbank('Pris banktjänster enligt faktura'), swedbank('Utlåningsränta')],
+      account, connectionId: 'conn-1', archivedPageIds: [],
+    }).rows
+    expect(mapped.map((r) => r.description)).toEqual(['Pris banktjänster enligt faktura', 'Utlåningsränta'])
+    expect(mapped.map((r) => r.reference)).toEqual(['Pris banktjänster enligt faktura', 'Utlåningsränta'])
+    expect(mapped.map((r) => r.was_placeholder_titled)).toEqual([true, true])
+  })
+
+  it('keeps the bank message and the counterparty name ahead of the structured remittance, and the placeholder when the bank sent no text', () => {
+    const mapped = mapBankFeedRows({
+      rows: [
+        row({ description: 'Kortköp ICA', reference: '4711000000009' }),
+        row({ booking_date: '2026-10-02', description: '', counterparty_name: 'ICA Maxi', reference: '4711000000009' }),
+        row({ booking_date: '2026-10-03', description: 'Okänd transaktion', counterparty_name: null, reference: '  ' }),
+        row({ booking_date: '2026-10-04', description: 'Okänd transaktion', counterparty_name: null, reference: null }),
+        row({ booking_date: '2026-10-05', description: 'Okänd transaktion', counterparty_name: '  ', reference: 'Sparränta' }),
+      ],
+      account, connectionId: 'conn-1', archivedPageIds: [],
+    }).rows
+    expect(mapped.map((r) => r.description)).toEqual(['Kortköp ICA', 'ICA Maxi', 'Okänd transaktion', 'Okänd transaktion', 'Sparränta'])
+    // Only the row whose title changed from the placeholder says so.
+    expect(mapped.map((r) => r.was_placeholder_titled === true)).toEqual([false, false, false, false, true])
+  })
 })
 
 describe('syncOpenPaymentsAccount', () => {
@@ -163,6 +192,18 @@ describe('syncOpenPaymentsAccount', () => {
     // The purchase takes the index the hold would have taken.
     expect(nordea[0].external_id).toMatch(/_0$/)
     expect((await readAt('Swedbank')).map((r) => r.description)).toEqual(['Reservation Kortköp FACEBK *7K4XZ2PQ9M', 'Kortköp 261119 KAFFEROSTERIET'])
+  })
+
+  it("keeps a Nordea payment whose payer's message starts with the word: only a card purchase is held", async () => {
+    const incoming = row({ amount: 3126, description: 'Reservation no 1000001' })
+    mocks.ingest.mockClear()
+    await syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12',
+      bankRoute: ROUTE, party: PARTY, bankName: 'Nordea', connect: fakeConnect({ syncTransactions: vi.fn().mockResolvedValue(page([incoming])) }),
+    })
+    const [, , , rows, options] = mocks.ingest.mock.calls[0] as [unknown, string, string, Array<{ description: string; amount: number }>, IngestOptions]
+    expect(rows.map((r) => [r.description, r.amount])).toEqual([['Reservation no 1000001', 3126]])
+    expect(options.isNotBooked?.('Reservation no 1000001')).toBe(false)
   })
 
   it("tells ingest how the bank's card holds read, so a hold stored before never takes a purchase (crm#2076)", async () => {
@@ -263,6 +304,56 @@ describe('syncOpenPaymentsAccount', () => {
     expect(plain).not.toHaveProperty('otherCurrency')
   })
 
+  it('takes the available balance when the bank reports no booked one, as Enable Banking does, and keeps the old figure when it reports neither', async () => {
+    const now = Date.parse('2026-12-01T15:31:00Z')
+    const run = (connect: BankFeedConnect, acc: BankFeedAccount) => syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-11-25', toDate: '2026-12-01', bankRoute: ROUTE, party: PARTY, connect, now,
+    })
+    const stale = () => ({ ...account(), balance: 100, available_balance: 100, balance_updated_at: '2026-11-26T09:41:03.637Z' })
+
+    const onlyAvailable = stale()
+    await run(fakeConnect({ balances: vi.fn().mockResolvedValue({ booked: null, available: 2500.5 }) }), onlyAvailable)
+    expect(onlyAvailable).toMatchObject({ balance: 2500.5, available_balance: 2500.5, balance_updated_at: '2026-12-01T15:31:00.000Z' })
+
+    const neither = stale()
+    await run(fakeConnect({ balances: vi.fn().mockResolvedValue({ booked: null, available: null }) }), neither)
+    expect(neither).toMatchObject({ balance: 100, available_balance: 100, balance_updated_at: '2026-11-26T09:41:03.637Z' })
+
+    // A booked balance of zero is a balance: the available figure never replaces it.
+    const empty = stale()
+    await run(fakeConnect({ balances: vi.fn().mockResolvedValue({ booked: 0, available: 500 }) }), empty)
+    expect(empty).toMatchObject({ balance: 0, available_balance: 500, balance_updated_at: '2026-12-01T15:31:00.000Z' })
+
+    const onlyBooked = { ...account(), balance_updated_at: '2026-11-26T09:41:03.637Z' }
+    await run(fakeConnect({ balances: vi.fn().mockResolvedValue({ booked: 750, available: null }) }), onlyBooked)
+    expect(onlyBooked).toMatchObject({ balance: 750, balance_updated_at: '2026-12-01T15:31:00.000Z' })
+    expect(onlyBooked.available_balance).toBeUndefined()
+  })
+
+  it('keeps the day and type the bank gave with the booked balance, and none with a balance that came without', async () => {
+    const run = (balances: AisBalances, acc: BankFeedAccount) => syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-11-25', toDate: '2026-12-01', bankRoute: ROUTE, party: PARTY,
+      connect: fakeConnect({ balances: vi.fn().mockResolvedValue(balances) }), now: Date.parse('2026-12-01T21:18:00Z'),
+    })
+    // Read late in the evening, the booked balance is still the close of the day before.
+    const closed = account()
+    await run({ booked: 1000, available: 850, bookedReference: { date: '2026-11-30', type: 'closingBooked' } }, closed)
+    expect(closed).toMatchObject({ balance: 1000, balance_updated_at: '2026-12-01T21:18:00.000Z', balance_reference: { date: '2026-11-30', type: 'closingBooked' } })
+
+    // Replaced with the balance, never kept: a service that does not say, a
+    // bank that names no day, the available balance taken for want of a booked one.
+    const unnamed: AisBalances[] = [
+      { booked: 750, available: 700 },
+      { booked: 750, available: 700, bookedReference: null },
+      { booked: null, available: 750, bookedReference: { date: '2026-11-30', type: 'closingBooked' } },
+    ]
+    for (const balances of unnamed) {
+      const acc: BankFeedAccount = { ...account(), balance: 5, balance_updated_at: '2026-11-26T09:41:03.637Z', balance_reference: { date: '2026-11-25', type: 'closingBooked' } }
+      await run(balances, acc)
+      expect(acc).toMatchObject({ balance: 750, balance_reference: null })
+    }
+  })
+
   it('lets a consent that is over fail the sync even from the balance read, and swallows any other balance failure', async () => {
     const over = fakeConnect({ balances: vi.fn().mockRejectedValue(new ConsentOverError('over')) })
     await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: over }))
@@ -271,6 +362,11 @@ describe('syncOpenPaymentsAccount', () => {
     const acc = account()
     await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: flaky })).resolves.toMatchObject({ imported: 1 })
     expect(acc.balance).toBeUndefined()
+    // A balance read answered 404 just after the same account's transactions
+    // were read is no sign the bank lost the account: the sync stands, so the
+    // feed never asks for a renewal on it.
+    const unknown = fakeConnect({ balances: vi.fn().mockRejectedValue(new BankFeedRefusedError('not found', { code: BANK_FEED_NOT_FOUND, status: 404 })) })
+    await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: unknown })).resolves.toMatchObject({ imported: 1 })
   })
 
   it('hands back what the service says about the bank\'s enrichment, and how many stored rows the re-read updated', async () => {

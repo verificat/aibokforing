@@ -15,6 +15,11 @@
  *   - reminder thresholds strictly increasing;
  *   - org_number is writable only while no valid one is stored, then fixed
  *     (legal identifier; lib/company/org-number-rule.ts);
+ *   - a säte (registered_office) changed to another one than the register
+ *     answers is stored all the same, with a note saying so: in a dry run's
+ *     preview, outside what the preview token pins, or in the answer of the
+ *     settings page's save. The commit of a previewed change asks nothing
+ *     (lib/company/registered-office-warning.ts);
  *   - enskild firma keeps a calendar fiscal year (BFL 3 kap.);
  *   - aktiekapital and antal aktier are set together (ÅRL 5 kap 34 §);
  *   - the vacation-year basis cannot move while open vacation balances exist;
@@ -68,7 +73,14 @@ import { importExistingDimensionCodes } from '@/lib/dimensions/import-existing'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
 import { requireSettingsAdmin } from '@/lib/company/settings-writer'
 import { invoiceSeriesBehindMessages, readInvoiceSeries } from '@/lib/company/invoice-number-series'
+import { quoteSeriesBehindMessages, readHighestQuoteNumber } from '@/lib/company/quote-number-series'
 import { resolveOrgNumberChange } from '@/lib/company/org-number'
+import { registeredOfficeUnlikeRegister } from '@/lib/company/registered-office'
+import {
+  REGISTER_NOTES_PREVIEW_KEY,
+  registeredOfficeRegisterWarning,
+  sameRegisteredOffice,
+} from '@/lib/company/registered-office-warning'
 import { billingIdentityChanged, syncCompanyStripeIdentity } from '@/lib/stripe/customer-identity'
 import {
   checkAccountingMethodChange,
@@ -171,6 +183,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     country: c.country,
     f_skatt: c.f_skatt,
     vat_registered: c.vat_registered,
+    vat_small_business_exemption: c.vat_small_business_exemption,
     vat_number: c.vat_number,
     moms_period: c.moms_period,
     vat_taxable_base_over_40m: c.vat_taxable_base_over_40m,
@@ -192,6 +205,10 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     fiscal_year_start_month: c.fiscal_year_start_month,
     preliminary_tax_monthly: c.preliminary_tax_monthly,
     preliminary_tax_first_due_date: c.preliminary_tax_first_due_date,
+    ink3_exempt_through: c.ink3_exempt_through,
+    income_return_required: c.income_return_required,
+    vat_byraanstand: c.vat_byraanstand,
+    vat_vmb_forenklad: c.vat_vmb_forenklad,
     aktiekapital: c.aktiekapital,
     antal_aktier: c.antal_aktier,
     employer_registered: c.employer_registered,
@@ -213,6 +230,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     defer_invoice_booking: c.defer_invoice_booking,
     invoice_prefix: c.invoice_prefix,
     next_invoice_number: c.next_invoice_number,
+    next_quote_number: c.next_quote_number,
     next_arrival_number: c.next_arrival_number,
     invoice_default_days: c.invoice_default_days,
     invoice_default_notes: c.invoice_default_notes,
@@ -226,6 +244,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     auto_lock_period_days: c.auto_lock_period_days,
     default_voucher_series: c.default_voucher_series,
     default_voucher_series_per_source_type: c.default_voucher_series_per_source_type,
+    receipt_voucher_series: c.receipt_voucher_series,
     voucher_series_labels: c.voucher_series_labels,
     ore_rounding: c.ore_rounding,
     invoice_show_ocr: c.invoice_show_ocr,
@@ -237,6 +256,8 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     invoice_qr_mode: c.invoice_qr_mode,
     invoice_show_logo: c.invoice_show_logo,
     invoice_show_article_number: c.invoice_show_article_number,
+    invoice_show_project: c.invoice_show_project,
+    invoice_show_org_number: c.invoice_show_org_number,
     invoice_show_company_name: c.invoice_show_company_name,
     invoice_company_name_position: c.invoice_company_name_position,
     invoice_late_fee_text: c.invoice_late_fee_text,
@@ -246,6 +267,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     invoice_payment_links_enabled: c.invoice_payment_links_enabled,
     invoice_send_order: c.invoice_send_order,
     invoice_email_texts: c.invoice_email_texts,
+    invoice_email_simple: c.invoice_email_simple,
     invoice_email_cc_addresses: c.invoice_email_cc_addresses,
     invoice_email_bcc_addresses: c.invoice_email_bcc_addresses,
     invoice_email_reply_to: c.invoice_email_reply_to,
@@ -254,6 +276,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     invoice_font_family: c.invoice_font_family,
     invoice_header_text: c.invoice_header_text,
     invoice_footer_text: c.invoice_footer_text,
+    invoice_layout: c.invoice_layout,
     send_invoice_reminders: c.send_invoice_reminders,
     reminder_days_level_1: c.reminder_days_level_1,
     reminder_days_level_2: c.reminder_days_level_2,
@@ -284,7 +307,10 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     salary_regional_support: c.salary_regional_support,
     salary_calculation_policy: c.salary_calculation_policy,
     salary_deviation_period: c.salary_deviation_period,
+    salary_auto_run_days_before: c.salary_auto_run_days_before,
     salary_vacation_year_basis: c.salary_vacation_year_basis,
+    agi_workplace_street: c.agi_workplace_street,
+    agi_workplace_city: c.agi_workplace_city,
   }
 }
 
@@ -330,8 +356,41 @@ async function checkInvoiceSeriesChange(
   }
   if (!series || series.highest_number === null || nextNumber > series.highest_number) return null
 
-  const behind = { prefix, highest_number: series.highest_number, first_allowed: series.first_allowed }
+  const behind = {
+    prefix,
+    highest_number: series.highest_number,
+    first_allowed: series.first_allowed,
+    ...(series.width !== undefined ? { width: series.width } : {}),
+  }
   return refuse('SETTINGS_INVOICE_NUMBER_IN_SERIES', invoiceSeriesBehindMessages(behind).sv, behind)
+}
+
+/**
+ * The offert series: a next quote number the series already has, or one under
+ * its highest number, would give the next quote a taken number or restart the
+ * series under it, so the save is refused with the number to use. Judged only
+ * when the save changes the number. A failed read fails closed.
+ */
+async function checkQuoteSeriesChange(
+  ctx: Pick<OperationContext, 'supabase' | 'companyId' | 'log'>,
+  body: CompanySettingsChanges,
+  oldSettings: SettingsRow | null,
+): Promise<ReturnType<typeof refuse> | { ok: false; code: 'UNKNOWN_ERROR'; error: unknown } | null> {
+  const nextNumber = body.next_quote_number
+  if (nextNumber === undefined) return null
+  if (nextNumber === ((oldSettings?.next_quote_number as number | null | undefined) ?? 1)) return null
+
+  let highest: number | null
+  try {
+    highest = await readHighestQuoteNumber(ctx.supabase, ctx.companyId)
+  } catch (error) {
+    ctx.log.error('quote series read failed before a settings save', error as Error)
+    return { ok: false, code: 'UNKNOWN_ERROR', error }
+  }
+  if (highest === null || nextNumber > highest) return null
+
+  const behind = { highest_number: highest, first_allowed: highest + 1 }
+  return refuse('SETTINGS_QUOTE_NUMBER_IN_SERIES', quoteSeriesBehindMessages(behind).sv, behind)
 }
 
 /** Why the semesterår basis cannot change right now; the one place that rule lives. */
@@ -484,6 +543,8 @@ export async function updateCompanySettings(
 
   const seriesRefusal = await checkInvoiceSeriesChange(ctx, body, oldSettings)
   if (seriesRefusal) return seriesRefusal
+  const quoteSeriesRefusal = await checkQuoteSeriesChange(ctx, body, oldSettings)
+  if (quoteSeriesRefusal) return quoteSeriesRefusal
 
   // Turning VAT registration off retires the VAT-dependent flags, and
   // dropping EU trade retires the EU sales list: stale true values would
@@ -494,6 +555,19 @@ export async function updateCompanySettings(
     body.vat_taxable_base_over_40m = false
     body.vat_has_eu_trade = false
     body.periodisk_sammanstallning_enabled = false
+  }
+  // The small-business exemption (ML 18 kap.) is for a seller outside the VAT
+  // register: a registered company never has it on, so registering retires it
+  // and turning it on while registered stores off (the row's trigger holds the
+  // same rule for saves that cross). Written only when it is or would be on,
+  // and an off is not named while the stored row has no such column yet, so a
+  // save reaching a database without it still goes through.
+  const registeredAfter = (body.vat_registered ?? oldSettings?.vat_registered) !== false
+  if (registeredAfter && (body.vat_small_business_exemption || oldSettings?.vat_small_business_exemption)) {
+    body.vat_small_business_exemption = false
+  }
+  if (body.vat_small_business_exemption === false && oldSettings && !('vat_small_business_exemption' in oldSettings)) {
+    delete body.vat_small_business_exemption
   }
   if (body.vat_has_eu_trade === false) {
     body.periodisk_sammanstallning_enabled = false
@@ -606,8 +680,28 @@ export async function updateCompanySettings(
     ...lockWarnings(oldSettings, body),
     ...reopenedFiledVatWarnings(reopenedFiledVatPeriods),
   ]
+  // A säte typed over the register's is said once, where the change is first
+  // shown: in a dry run (a staged proposal, a v1 preview), and in the answer
+  // of the settings page's save, which has no preview. The commit of a
+  // previewed change never asks: the note changes nothing in what is written,
+  // so no answer of the register, late, missing or different, can hold up or
+  // refuse an approval. At most one question per save, after the refusals
+  // above, and it gives up at the register's own deadline.
+  const asksRegister = options.dryRun === true || options.via === 'app'
+  const registerNotes = asksRegister ? await registeredOfficeNotes(oldSettings, body, orgNumberFill) : []
 
-  const payload = toUpdatePayload(body)
+  const payload: Record<string, unknown> = toUpdatePayload(body)
+  // The automatic salary run is created as the person who turned it on or
+  // changed it (lib/salary/auto-run.ts). A save that leaves the choice as it
+  // is writes neither column, so it keeps that person, and a settings page
+  // that always sends the field saves before the column's migration
+  // (20261213201000) has reached the database; turning it off forgets them.
+  if (body.salary_auto_run_days_before !== undefined) {
+    const stored = (oldSettings?.salary_auto_run_days_before as number | null | undefined) ?? null
+    const unchanged = body.salary_auto_run_days_before === stored && (stored === null || Boolean(oldSettings?.salary_auto_run_by))
+    if (unchanged) delete payload.salary_auto_run_days_before
+    else payload.salary_auto_run_by = body.salary_auto_run_days_before === null ? null : ctx.userId
+  }
 
   // Regenerate when the save touches tax-relevant fields: the statutory
   // dates are derived from them, and re-running also repairs rows created
@@ -656,6 +750,11 @@ export async function updateCompanySettings(
         deadlines_will_regenerate: willRegenerate,
         dimension_codes_will_import: turnsDimensionsOn,
         warnings: [...lockMoveWarnings, ...methodWarnings],
+        // Beside the warnings, under a key of its own that the preview token
+        // leaves out (settings.update's volatilePreviewKeys): the register
+        // may answer at one dry run and not at the next, and the pin must
+        // not read that as a change.
+        ...(registerNotes.length > 0 ? { [REGISTER_NOTES_PREVIEW_KEY]: registerNotes } : {}),
       },
     }
   }
@@ -740,7 +839,7 @@ export async function updateCompanySettings(
     }
   }
 
-  const warnings = [...lockMoveWarnings, ...methodWarnings]
+  const warnings = [...lockMoveWarnings, ...methodWarnings, ...registerNotes]
   if (methodChange.kind === 'correction') {
     const notRecorded = await recordAccountingMethodCorrection(
       ctx,
@@ -808,6 +907,29 @@ const DIMENSION_CODES_IMPORT_FAILED: OperationWarning = {
 }
 
 /**
+ * A säte typed over the register's (lib/company/registered-office-warning.ts):
+ * the save stores it and says what the register answers, so the annual
+ * report does not print a seat nobody checked against the bolagsordning.
+ * Only when the save changes the säte, since the settings page resends the
+ * stored one on every save, and only to a säte: clearing it leaves nothing
+ * to compare, and the annual report then asks for one. No answer from the
+ * register (not a legal person, no row, a failure, the deadline) is no
+ * note. The one question waits no longer than the register's deadline
+ * (REGISTERED_OFFICE_LOOKUP_DEADLINE_MS).
+ */
+async function registeredOfficeNotes(
+  oldSettings: SettingsRow | null,
+  body: CompanySettingsChanges,
+  orgNumberFill: string | null,
+): Promise<OperationWarning[]> {
+  const typed = body.registered_office?.trim()
+  if (!typed || sameRegisteredOffice(typed, oldSettings?.registered_office as string | null | undefined)) return []
+  const orgNumber = orgNumberFill ?? (oldSettings?.org_number as string | null | undefined)
+  const register = await registeredOfficeUnlikeRegister(orgNumber, typed)
+  return register ? [registeredOfficeRegisterWarning(typed, register)] : []
+}
+
+/**
  * Moving bookkeeping_locked_through earlier (or clearing it) reopens dates
  * that were closed for writes. The dashboard allows it, so every door does;
  * the save goes through and says so, because it re-exposes booked periods to
@@ -864,15 +986,20 @@ export async function withEntityTypeFallback<T extends SettingsRow>(
 }
 
 /**
- * The columns of the settings.get read, but the recent one getCompanySettings
+ * The columns of the settings.get read, but the recent ones getCompanySettings
  * reads beside them while their migrations may still be on their way:
- * invoice_ocr_length_digit (20261123152500), invoice_send_order and
- * preliminary_tax_first_due_date (20261128001000). A column moves in here once its
+ * vat_small_business_exemption (20261201131000), invoice_layout
+ * (20261201224712), invoice_show_project (20261203230000), peppol_gln
+ * (20261204114100), receipt_voucher_series (20261204160000),
+ * invoice_show_org_number (20261211005647), ink3_exempt_through
+ * (20261209161347), invoice_email_simple (20261213120500),
+ * income_return_required (20261214112347), vat_byraanstand (20261214120513)
+ * and vat_vmb_forenklad (20261214160131). A column moves in here once its
  * migration is applied everywhere: the read without the recent columns must
  * still return every setting that is stored.
  */
 const SETTINGS_READ_COLUMNS =
-  'entity_type, company_name, org_number, address_line1, address_line2, postal_code, city, registered_office, country, phone, email, website, default_our_reference, tax_contact_name, tax_contact_phone, tax_contact_email, bank_name, clearing_number, account_number, bankgiro, plusgiro, swish, iban, bic, swedbank_signer_id, swedbank_corporate_pay_id, nordea_signer_id, invoice_payment_accounts, invoice_prefix, next_invoice_number, next_arrival_number, invoice_default_days, invoice_default_notes, ore_rounding, invoice_show_ocr, invoice_show_bankgiro, invoice_show_plusgiro, invoice_show_swish, invoice_show_payment_qr, invoice_qr_mode, invoice_show_logo, invoice_show_article_number, invoice_show_company_name, invoice_company_name_position, invoice_late_fee_text, invoice_credit_terms_text, invoice_payment_links_enabled, invoice_email_texts, invoice_email_cc_addresses, invoice_email_bcc_addresses, invoice_email_reply_to, invoice_primary_color, invoice_accent_color, invoice_font_family, invoice_header_text, invoice_footer_text, send_invoice_reminders, reminder_days_level_1, reminder_days_level_2, reminder_days_level_3, reminder_text_overrides, reminder_fee_enabled, reminder_fee_amount, reminder_interest_rate_override, default_voucher_series, default_voucher_series_per_source_type, voucher_series_labels, sector_slug, dimensions_enabled, mileage_enabled, sales_orders_enabled, quotes_enabled, proforma_enabled, recurring_invoices_enabled, self_billing_enabled, self_billing_prefix, next_self_billing_number, self_billing_acceptance_text, salary_vacation_year_basis, f_skatt, vat_registered, vat_number, moms_period, vat_taxable_base_over_40m, vat_has_eu_trade, vat_filing_method, periodisk_sammanstallning_enabled, periodisk_sammanstallning_period, periodisk_sammanstallning_filing_method, kontrolluppgifter_enabled, rot_rut_enabled, oss_enabled, ioss_enabled, intrastat_enabled, punktskatt_enabled, fyllnadsinbetalning_enabled, fiscal_year_start_month, preliminary_tax_monthly, pays_salaries, employer_registered, employer_seasonal, accounting_method, defer_invoice_booking, aktiekapital, antal_aktier, bookkeeping_locked_through, auto_lock_period_days, onboarding_complete, nordea_agreement_id, invoice_late_fee_text_en, invoice_credit_terms_text_en'
+  'entity_type, company_name, org_number, address_line1, address_line2, postal_code, city, registered_office, country, phone, email, website, default_our_reference, tax_contact_name, tax_contact_phone, tax_contact_email, bank_name, clearing_number, account_number, bankgiro, plusgiro, swish, iban, bic, swedbank_signer_id, swedbank_corporate_pay_id, nordea_signer_id, invoice_payment_accounts, invoice_prefix, next_invoice_number, next_quote_number, next_arrival_number, invoice_default_days, invoice_default_notes, ore_rounding, invoice_show_ocr, invoice_show_bankgiro, invoice_show_plusgiro, invoice_show_swish, invoice_show_payment_qr, invoice_qr_mode, invoice_show_logo, invoice_show_article_number, invoice_show_company_name, invoice_company_name_position, invoice_late_fee_text, invoice_credit_terms_text, invoice_payment_links_enabled, invoice_email_texts, invoice_email_cc_addresses, invoice_email_bcc_addresses, invoice_email_reply_to, invoice_primary_color, invoice_accent_color, invoice_font_family, invoice_header_text, invoice_footer_text, send_invoice_reminders, reminder_days_level_1, reminder_days_level_2, reminder_days_level_3, reminder_text_overrides, reminder_fee_enabled, reminder_fee_amount, reminder_interest_rate_override, default_voucher_series, default_voucher_series_per_source_type, voucher_series_labels, sector_slug, dimensions_enabled, mileage_enabled, sales_orders_enabled, quotes_enabled, proforma_enabled, recurring_invoices_enabled, self_billing_enabled, self_billing_prefix, next_self_billing_number, self_billing_acceptance_text, salary_vacation_year_basis, f_skatt, vat_registered, vat_number, moms_period, vat_taxable_base_over_40m, vat_has_eu_trade, vat_filing_method, periodisk_sammanstallning_enabled, periodisk_sammanstallning_period, periodisk_sammanstallning_filing_method, kontrolluppgifter_enabled, rot_rut_enabled, oss_enabled, ioss_enabled, intrastat_enabled, punktskatt_enabled, fyllnadsinbetalning_enabled, fiscal_year_start_month, preliminary_tax_monthly, pays_salaries, employer_registered, employer_seasonal, accounting_method, defer_invoice_booking, aktiekapital, antal_aktier, bookkeeping_locked_through, auto_lock_period_days, onboarding_complete, nordea_agreement_id, invoice_late_fee_text_en, invoice_credit_terms_text_en, invoice_ocr_length_digit, invoice_send_order, preliminary_tax_first_due_date'
 
 /**
  * The settings row for the API read (settings.get): every column a settings
@@ -883,12 +1010,70 @@ const SETTINGS_READ_COLUMNS =
 export async function getCompanySettings(ctx: OperationContext): Promise<OperationOutcome<SettingsRow>> {
   let read = await ctx.supabase
     .from('company_settings')
-    .select(`${SETTINGS_READ_COLUMNS}, invoice_ocr_length_digit, invoice_send_order, preliminary_tax_first_due_date`)
+    .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand, vat_vmb_forenklad`)
     .eq('company_id', ctx.companyId)
     .maybeSingle()
   if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
     // Vercel serves this code up to a few hours before CI applies a
-    // migration; the resource reads the absent columns as null.
+    // migration; the resource reads the absent columns as null. The newest
+    // is dropped first, so the older recent columns keep their stored values
+    // while only its migration is on its way.
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
     read = await ctx.supabase.from('company_settings').select(SETTINGS_READ_COLUMNS).eq('company_id', ctx.companyId).maybeSingle()
   }
   const { data, error } = read

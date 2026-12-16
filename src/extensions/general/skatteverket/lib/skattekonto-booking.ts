@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { booksCurrentTax, resolveCompanyEntityType } from '@/lib/company/entity-type'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
+import { CREATE_FISCAL_YEAR_SV, EXTEND_FIRST_FISCAL_YEAR_SV } from '@/lib/errors/missing-fiscal-year'
 import { getEarliestFiscalPeriodStart } from '@/lib/core/bookkeeping/period-service'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
 import { roundOre } from '@/lib/money'
@@ -12,6 +13,8 @@ import {
 import { assertSkattekontoInBooks } from '@/lib/company/skattekonto-in-books'
 import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
 import { createLogger } from '@/lib/logger'
+import { isLockDateRefusal, isPeriodLockRefusal } from '@/lib/errors/get-structured-error'
+import { linkOpenBankRowsToVoucher } from '@/lib/reconciliation/voucher-bank-link'
 import { accountBalanceThrough } from '@/lib/bookkeeping/account-balance'
 import {
   getSkattekontoReconciliationStatus,
@@ -22,7 +25,12 @@ import {
 import { formatCurrency } from '@/lib/utils'
 import { VAT_REFUND_ACCOUNT, VAT_ROUNDING_ACCOUNT, VAT_SETTLEMENT_ACCOUNT } from '@/lib/reports/vat-settlement'
 import { SALARY_ACCOUNTS } from '@/lib/salary/account-mapping'
-import { findAvgifterLiabilityAccount } from '@/lib/salary/agi/avgifter-liability-account'
+import {
+  findAvgifterLiabilityAccount,
+  findAvgifterLiabilityAccounts,
+} from '@/lib/salary/agi/avgifter-liability-account'
+import { sameTaxEventAccounts } from '@/lib/transactions/skattekonto-tax-accounts'
+import { findTaxEventAccounts, taxEventSide, type TaxEvent, type TaxEventAccounts } from './tax-event-account'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
 import { buildRotRutPayoutLines, type RotRutPayoutLeg } from '@/lib/bookkeeping/rot-rut-entries'
@@ -232,12 +240,20 @@ async function resolveVatRefundCounterAccount(
     : { account: VAT_REFUND_ACCOUNT, label, oreRounding: gap }
 }
 
-/** The account a company's avgifter liability sits on at an event date (null: unknown). */
-type AvgifterLiabilityReader = (eventDate: string | undefined) => Promise<string | null>
+/** The account a company's avgifter liability sits on at an event date (null: unknown), memoized per date. */
+interface AvgifterLiabilityReader {
+  (eventDate: string | undefined): Promise<string | null>
+  /**
+   * Reads every one of `eventDates` not read yet in one read
+   * (findAvgifterLiabilityAccounts), so the calls after it wait for nothing:
+   * a list primes its page's dates, a single event only calls.
+   */
+  prime(eventDates: Array<string | undefined>): Promise<void>
+}
 
 function readAvgifterLiabilityAccount(supabase: SupabaseClient, companyId: string): AvgifterLiabilityReader {
   const byDate = new Map<string, Promise<string | null>>()
-  return (eventDate) => {
+  const read = (eventDate: string | undefined) => {
     const cutoffDate = eventDate ?? todayIsoStockholm()
     let pending = byDate.get(cutoffDate)
     if (!pending) {
@@ -246,6 +262,26 @@ function readAvgifterLiabilityAccount(supabase: SupabaseClient, companyId: strin
     }
     return pending
   }
+  const prime = async (eventDates: Array<string | undefined>) => {
+    const today = todayIsoStockholm()
+    const unread = [...new Set(eventDates.map((d) => d ?? today))].filter((d) => !byDate.has(d))
+    if (unread.length === 0) return
+    const all = findAvgifterLiabilityAccounts(supabase, companyId, unread)
+    for (const d of unread) {
+      const pending = all.then((accounts) => accounts.get(d) ?? null)
+      // A failed read reaches the caller through `await all` below, and
+      // whoever reads `pending` later still gets it: this only marks it handled.
+      pending.catch(() => undefined) // safe: the failure is rethrown by `await all`
+      byDate.set(d, pending)
+    }
+    await all
+  }
+  return Object.assign(read, { prime })
+}
+
+/** Whether a rule's account gives way to the one the company's avgifter liability sits on. */
+function followsAvgifterLiability(match: CounterAccountMatch, seedRule: boolean): boolean {
+  return seedRule && match.account === SALARY_ACCOUNTS.AVGIFTER_LIABILITY
 }
 
 /**
@@ -267,8 +303,73 @@ async function resolveAvgifterLiabilityCounterAccount(
   eventDate: string | undefined,
   readLiabilityAccount: AvgifterLiabilityReader,
 ): Promise<CounterAccountMatch> {
-  if (!seedRule || match.account !== SALARY_ACCOUNTS.AVGIFTER_LIABILITY) return match
+  if (!followsAvgifterLiability(match, seedRule)) return match
   const account = await readLiabilityAccount(eventDate)
+  if (!account || account === match.account) return match
+  return { ...match, account }
+}
+
+/** The accounts a charge and a credit of a tax event follow at an event date, memoized per event and date. */
+interface TaxEventAccountReader {
+  (eventDate: string | undefined, event: TaxEvent): Promise<TaxEventAccounts>
+  /** Reads every one of `eventDates` not read yet in one read (findTaxEventAccounts). */
+  prime(eventDates: Array<string | undefined>, event: TaxEvent): Promise<void>
+}
+
+function readTaxEventAccount(supabase: SupabaseClient, companyId: string): TaxEventAccountReader {
+  const byKey = new Map<string, Promise<TaxEventAccounts>>()
+  const none: TaxEventAccounts = { charge: null, credit: null }
+  const keyOf = (date: string, event: TaxEvent) => `${date}|${event.accounts.join(',')}|${event.words.join(',')}`
+  const prime = async (eventDates: Array<string | undefined>, event: TaxEvent) => {
+    const today = todayIsoStockholm()
+    const unread = [...new Set(eventDates.map((d) => d ?? today))].filter((d) => !byKey.has(keyOf(d, event)))
+    if (unread.length === 0) return
+    // findTaxEventAccounts answers every date, null on a failed read: it never rejects.
+    const all = findTaxEventAccounts(supabase, companyId, event, unread)
+    for (const d of unread) byKey.set(keyOf(d, event), all.then((accounts) => accounts.get(d) ?? none))
+    await all
+  }
+  const read = async (eventDate: string | undefined, event: TaxEvent) => {
+    const date = eventDate ?? todayIsoStockholm()
+    await prime([date], event)
+    return (await byKey.get(keyOf(date, event))) ?? none
+  }
+  return Object.assign(read, { prime })
+}
+
+/**
+ * The tax event a seed rule's account shares with another account
+ * (sameTaxEventAccounts: debiterad preliminärskatt on 2518 or 2510), with the
+ * rule's own words. Null for a company's own rule, which chose its account,
+ * and for every account that has no such twin.
+ */
+function taxEventToFollow(outcome: RuleMatchOutcome): TaxEvent | null {
+  if (outcome.kind !== 'match' || !outcome.seedRule) return null
+  const accounts = sameTaxEventAccounts(outcome.match.account)
+  return accounts.length > 1 ? { accounts, words: outcome.words } : null
+}
+
+/**
+ * The counter-account for a tax event two accounts can hold: the seed rule's
+ * account follows the company's own bookings of the event
+ * (tax-event-account.ts). A charge, and a debitering lowered during the
+ * year, go where the latest charge went; the credit (Skatteverket's
+ * "Tillgodoförd debiterad preliminärskatt", taxEventSide) clears the account
+ * the charges of the year it closes sit on. Everything else keeps the rule's
+ * account: no booking in the lookback, both accounts on the deciding date,
+ * and a failed read.
+ */
+async function resolveTaxEventCounterAccount(
+  match: CounterAccountMatch,
+  event: TaxEvent | null,
+  transaktionstext: string,
+  belopp: number | undefined,
+  eventDate: string | undefined,
+  readAccount: TaxEventAccountReader,
+): Promise<CounterAccountMatch> {
+  if (!event || !event.accounts.includes(match.account)) return match
+  const accounts = await readAccount(eventDate, event)
+  const account = accounts[taxEventSide(transaktionstext, belopp)]
   if (!account || account === match.account) return match
   return { ...match, account }
 }
@@ -409,6 +510,8 @@ type RuleMatchOutcome =
       match: CounterAccountMatch
       /** The rule is a system seed (company_id NULL), not the company's own. */
       seedRule: boolean
+      /** The rule's pattern words, lowercase: what makes a text this event. */
+      words: string[]
     }
   | { kind: 'employer_gated' }
   | { kind: 'none' }
@@ -481,6 +584,7 @@ function matchSkattekontoRule(
         label: rule.label ?? transaktionstext,
       },
       seedRule: rule.company_id == null,
+      words: patterns,
     }
   }
 
@@ -535,6 +639,7 @@ export async function guessCounterAccount(
       employerRegistered,
       resolvePrimarySek: () => resolvePrimaryBankAccount(supabase, companyId, log),
       readAvgifterLiability: readAvgifterLiabilityAccount(supabase, companyId),
+      readTaxEventAccount: readTaxEventAccount(supabase, companyId),
       readRotRutSetOff: readRotRutSetOff(supabase, companyId),
     },
     { transaktionstext, belopp, transaktionsdatum: eventDate },
@@ -562,6 +667,9 @@ export interface SkattekontoRuleContext {
   /** Where the avgifter liability sits per event date, memoized: read only
    *  when the seed arbetsgivaravgift rule matches. */
   readAvgifterLiability: AvgifterLiabilityReader
+  /** Which of 2518 and 2510 the company books its preliminärskatt on, per
+   *  event date, memoized: read only when the seed rule for it matches. */
+  readTaxEventAccount: TaxEventAccountReader
   /** The payout a rot/rut set-off pays under kontantmetoden: read only when
    *  the seed kvittning rule matches (readRotRutSetOff). */
   readRotRutSetOff: RotRutSetOffReader
@@ -582,7 +690,8 @@ export async function loadRuleContext(
       account: SKATTEKONTO_ACCOUNT_DEFAULT,
       employerRegistered: false,
       resolvePrimarySek: async () => resolveAccountRole(PINNED_JURISDICTION, 'bank'),
-      readAvgifterLiability: async () => null,
+      readAvgifterLiability: Object.assign(async () => null, { prime: async () => undefined }),
+      readTaxEventAccount: Object.assign(async () => ({ charge: null, credit: null }), { prime: async () => undefined }),
       readRotRutSetOff: async () => null,
     }
   }
@@ -616,6 +725,7 @@ export async function loadRuleContext(
       return primary
     },
     readAvgifterLiability: readAvgifterLiabilityAccount(supabase, companyId),
+    readTaxEventAccount: readTaxEventAccount(supabase, companyId),
     readRotRutSetOff: readRotRutSetOff(supabase, companyId),
   }
 }
@@ -629,7 +739,9 @@ export async function loadRuleContext(
  * seed-rule VAT refund clear the 1650 receivable
  * (resolveVatRefundCounterAccount), moves a seed-rule avgift event onto
  * the account the company's liability sits on
- * (resolveAvgifterLiabilityCounterAccount), and books a seed-rule rot/rut
+ * (resolveAvgifterLiabilityCounterAccount), moves a seed-rule preliminärskatt
+ * onto the account the company books it on (resolveTaxEventCounterAccount),
+ * and books a seed-rule rot/rut
  * set-off under kontantmetoden as its begäran's payout
  * (resolveRotRutSetOffCounterAccount). A caller only chooses how the 1650
  * balance is read: fresh per row when booking, the page's remaining
@@ -669,7 +781,15 @@ async function resolveCounterAccount(
     event.transaktionsdatum,
     ctx.readAvgifterLiability,
   )
-  const match = await resolveRotRutSetOffCounterAccount(avgifterMatch, outcome.seedRule, event, ctx.readRotRutSetOff)
+  const taxEventMatch = await resolveTaxEventCounterAccount(
+    avgifterMatch,
+    taxEventToFollow(outcome),
+    event.transaktionstext,
+    event.belopp,
+    event.transaktionsdatum,
+    ctx.readTaxEventAccount,
+  )
+  const match = await resolveRotRutSetOffCounterAccount(taxEventMatch, outcome.seedRule, event, ctx.readRotRutSetOff)
   // The payout cannot be split per invoice: no account is better than a guess.
   if (match === 'refuse') return { kind: 'none' }
   return { ...outcome, match }
@@ -712,6 +832,32 @@ export async function attachBookingSuggestions<
   }
 
   const ctx = await loadRuleContext(supabase, companyId, { account })
+  // The avgifter account and the preliminärskatt account for every event
+  // date that asks for one, in one read each: the context keeps them, so the
+  // rows below, which go one at a time, wait for nothing.
+  const avgifterDates: Array<string | undefined> = []
+  const taxEventDates = new Map<string, { event: TaxEvent; dates: Array<string | undefined> }>()
+  for (const row of rows.filter(needsSuggestion)) {
+    const rule = matchSkattekontoRule(
+      ctx.rules,
+      row.transaktionstext,
+      ctx.entityType,
+      Number(row.belopp_skatteverket),
+      ctx.employerRegistered,
+    )
+    if (rule.kind === 'match' && followsAvgifterLiability(rule.match, rule.seedRule)) avgifterDates.push(row.transaktionsdatum)
+    const taxEvent = taxEventToFollow(rule)
+    if (taxEvent) {
+      const key = `${taxEvent.accounts.join(',')}|${taxEvent.words.join(',')}`
+      const group = taxEventDates.get(key) ?? { event: taxEvent, dates: [] }
+      group.dates.push(row.transaktionsdatum)
+      taxEventDates.set(key, group)
+    }
+  }
+  await Promise.all([
+    avgifterDates.length > 0 ? ctx.readAvgifterLiability.prime(avgifterDates) : undefined,
+    ...[...taxEventDates.values()].map(({ event, dates }) => ctx.readTaxEventAccount.prime(dates, event)),
+  ])
   // One 1650 read per event date for the whole page. A suggestion posts
   // nothing, so the refunds already suggested onto 1650 are subtracted in row
   // order (the order the batch commits them): two refunds against one
@@ -1103,8 +1249,7 @@ export function duplicateOverrideNote(
  * source_id = the skattekonto row id, so a second Bokför racing the first for
  * the same row fails at the draft INSERT with 23505 before any draft exists.
  * The engine wraps the failure in BookkeepingDatabaseError and keeps only the
- * Postgres message, which names the index: match on that, the same technique
- * as isPeriodLockTriggerError.
+ * Postgres message, which names the index: match on that.
  */
 const SYSTEM_SOURCE_LIVE_UNIQUE_INDEX = 'journal_entries_system_source_live_unique'
 
@@ -1499,7 +1644,7 @@ export async function bokforSkattekontoTransaction(
       : null
 
   // 4. Resolve fiscal period for entry date
-  const fiscalPeriodId = await findFiscalPeriod(
+  const fiscalPeriodId = await fiscalPeriodForBooking(
     supabase,
     companyId,
     tx.transaktionsdatum,
@@ -1524,7 +1669,7 @@ export async function bokforSkattekontoTransaction(
     }
     throw new SkattekontoBookingError(
       `Datumet ${tx.transaktionsdatum} ligger i en låst eller saknad räkenskapsperiod. ` +
-        'Lås upp perioden eller hoppa över raden.',
+        `Lås upp perioden eller hoppa över raden. Saknas räkenskapsåret? ${CREATE_FISCAL_YEAR_SV}. ${EXTEND_FIRST_FISCAL_YEAR_SV}`,
       'PERIOD_LOCKED',
     )
   }
@@ -1565,6 +1710,24 @@ export async function bokforSkattekontoTransaction(
       throw new SkattekontoBookingError(
         'Transaktionen är redan bokförd.',
         'ALREADY_BOOKED',
+      )
+    }
+    // Step 4's findFiscalPeriod skips only a closed year: a period locked but
+    // not closed, or a date the company lock date covers, passes it, and the
+    // engine's lock trigger refuses the draft instead. The same PERIOD_LOCKED
+    // the precheck answers, so every door says the lock, not a server error.
+    if (isLockDateRefusal(err)) {
+      throw new SkattekontoBookingError(
+        `Bokföringens låsdatum täcker ${tx.transaktionsdatum}. ` +
+          'Flytta låsdatumet under Inställningar → Bokföring eller hoppa över raden.',
+        'PERIOD_LOCKED',
+      )
+    }
+    if (isPeriodLockRefusal(err)) {
+      throw new SkattekontoBookingError(
+        `Datumet ${tx.transaktionsdatum} ligger i en låst räkenskapsperiod. ` +
+          'Lås upp perioden eller hoppa över raden.',
+        'PERIOD_LOCKED',
       )
     }
     throw err
@@ -1621,22 +1784,6 @@ export async function bokforSkattekontoTransaction(
 }
 
 export type { SkattekontoBatchResult }
-
-/**
- * The period-lock enforcement trigger (migration 20240101000017) raises
- * 'Cannot write to locked/closed fiscal period "..." (is_closed=..., locked_at=...)'.
- * findFiscalPeriod's precheck only filters is_closed=false, so a period that
- * is locked (locked_at set) but not closed passes the precheck and the draft
- * INSERT throws this instead. Detect the signature (also when wrapped by
- * BookkeepingDatabaseError, which appends the DB message) so the batch can
- * report PERIOD_LOCKED rather than UNKNOWN with raw English trigger text.
- */
-function isPeriodLockTriggerError(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    err.message.includes('locked/closed fiscal period')
-  )
-}
 
 /**
  * Book several skattekonto rows in one server-side pass: draft + commit per
@@ -1744,14 +1891,6 @@ export async function bokforSkattekontoTransactionsBatch(
           ...(err.ledgerCover ? { ledger_cover: err.ledgerCover } : {}),
           ...(err.ledgerDirect ? { ledger_direct: err.ledgerDirect } : {}),
         })
-      } else if (isPeriodLockTriggerError(err)) {
-        results.push({
-          id,
-          ok: false,
-          error_code: 'PERIOD_LOCKED',
-          error_message:
-            'Raden ligger i en låst räkenskapsperiod. Lås upp perioden eller hoppa över raden.',
-        })
       } else {
         results.push({
           id,
@@ -1764,9 +1903,10 @@ export async function bokforSkattekontoTransactionsBatch(
       continue
     }
 
+    let committed: JournalEntry
     try {
       // The draft carries its event link already: the commit is commitEntry's own.
-      const committed = await postingPort.commitJournalEntry({
+      committed = await postingPort.commitJournalEntry({
         supabase,
         companyId,
         userId,
@@ -1791,7 +1931,29 @@ export async function bokforSkattekontoTransactionsBatch(
             ? err.message
             : 'Utkastet skapades men kunde inte bokföras.',
       })
+      continue
     }
+    // An inbetalning books the bank account (the __PRIMARY_SEK__ rule), and
+    // the bank row of that payment is usually in already, dated a day or two
+    // before Skatteverket's. The verifikat meets the open row as every door
+    // that posts a verifikat does (lib/reconciliation/voucher-bank-link.ts):
+    // left unmet, the row waits under Att bokföra with nothing proposed and
+    // invites booking the payment a second time. Suggestions only: the
+    // verifikat carries Skatteverket's date, so a row on that very date is as
+    // likely another payment of the same amount. Best-effort: the verifikat
+    // stands whatever happens there.
+    await linkOpenBankRowsToVoucher(
+      supabase,
+      companyId,
+      userId,
+      {
+        journalEntryId: committed.id,
+        entryDate: committed.entry_date,
+        lines: committed.lines ?? [],
+        suggestOnly: true,
+      },
+      log,
+    )
   }
 
   const succeeded = results.filter(r => r.ok).length

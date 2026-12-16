@@ -30,6 +30,15 @@ export const SUPPLIER_INVOICE_ROUNDING_RULES = {
 } as const
 
 /**
+ * A customer invoice whose stated total is its rows' total rounded to whole
+ * kronor before it came here (lib/bookkeeping/invoice-rounding.ts
+ * headerOreRounding), in the registration, the kreditfaktura, the
+ * kontantmetoden payment and the year-end carry alike.
+ */
+export const ROUNDED_INVOICE_TOTAL_RULE =
+  'En kundfaktura vars totalbelopp redan är avrundat till hel krona, till exempel en importerad faktura, bokförs med det beloppet oavsett inställningen, och skillnaden mot fakturans rader bokförs på 3740 utan moms. Det gäller bara när totalbeloppet är radernas summa avrundad till hel krona och fakturans moms är radernas moms. Annars avvisas fakturans bokföring, och en hel kreditfaktura bokförs med radernas belopp. Regeln infördes för betalningar enligt kontantmetoden i PR #3985 och för övriga verifikat i PR #5032; programversion och driftsättning framgår av behandlingshistoriken.'
+
+/**
  * Kontantmetoden: a part payment of a customer invoice that never reached the
  * ledger as a fordran (lib/bookkeeping/invoice-lines.ts
  * buildInvoiceCashPartialLines, checked against the earlier installments by
@@ -57,12 +66,17 @@ export const VOUCHER_SERIES_RULES = {
   ordning: [
     'Serie vald av användaren i bokföringsdialogen',
     'Bankkontots egen verifikationsserie (data/cash_accounts.json, fältet voucher_series), gäller verifikat som skapas från banktransaktioner',
+    'Serien för kvitton (data/company_settings.json, fältet receipt_voucher_series) när företaget har valt en, gäller verifikat vars underlag är kvitton oavsett om de bokförs mot en banktransaktion, från inkorgen, som utlägg eller av en agent',
+    'Webbutikens egen serie för betalsättet (data/webshop_store_settings.json, fältet payment_method_account_map), gäller bokförda order och återbetalningar och kontantfakturor skapade från en order; en order som bokförs igen efter en storno bokförs i det stornerade verifikatets serie',
     'Standardserie per verifikattyp (data/company_settings.json, fältet default_voucher_series_per_source_type)',
     'Serie A',
   ],
   undantag: [
     'Betalningar av kund- och leverantörsfakturor som matchas mot en banktransaktion använder fakturatypens serie, inte bankkontots',
     'Samlingsverifikat (bokföring av flera banktransaktioner i ett verifikat) använder standardserien för banktransaktioner',
+    'Serien för kvitton gäller när verifikatets samtliga underlag är typade som kvitton när verifikatet skapas; ett underlag som ännu inte är avläst, eller kvitto tillsammans med annat underlag, följer verifikattypens serie',
+    'Underlag som inte är kvitton och bokförs direkt från inkorgen mot en banktransaktion använder standardserien för inkorgsverifikat, inte bankkontots egen serie',
+    'En webbutiksorder som bokförs mot en angiven banktransaktion (operationen webshop-orders.book med transaction_id) använder webbutikens serie för betalsättet, annars standardserien för webbutiksorder, inte bankkontots egen serie',
   ],
 } as const
 
@@ -98,7 +112,7 @@ export const SUPPLIER_PAYMENT_RULES = {
  * vändning. Shown in the systemdokumentation as a behandlingsregel.
  */
 export const KONTANTMETOD_CUTOFF_RULES =
-  'Enligt kontantmetoden bokförs kund- och leverantörsfakturor som är obetalda vid räkenskapsårets utgång (BFL 5 kap 2 §) genom årsomföring: en verifikation per faktura, daterad räkenskapsårets sista dag och bokförd som fakturans registrering enligt faktureringsmetoden (intäkt eller kostnad, moms på de ordinarie momskontona, kundfordran på 1510 eller leverantörsskuld på 2440 och för ROT/RUT Skatteverkets del på 1513). Verifikationen kopplas till fakturan, så betalningen nästa år bokförs mot 1510 eller 2440 utan intäkt, kostnad eller moms, och momsen redovisas en gång, i den momsperiod som innehåller räkenskapsårets sista dag. Ingen vändning bokförs. En faktura som betalades efter årsskiftet men innan årsomföringen bokfördes rättas genom storno och rättelse av betalningsverifikationen på dess eget datum. En årsomföring kan bara ångras genom storno daterad samma dag, och bara så länge fakturan saknar betalningar och krediteringar. Äldre bokslutsavgränsningar med vändning ändras inte. Regeln infördes med ärende #3440; programversion och driftsättning framgår av behandlingshistoriken.'
+  'Enligt kontantmetoden bokförs kund- och leverantörsfakturor som är obetalda vid räkenskapsårets utgång (BFL 5 kap 2 §) genom årsomföring: en verifikation per faktura, daterad räkenskapsårets sista dag och bokförd som fakturans registrering enligt faktureringsmetoden (intäkt eller kostnad, moms på de ordinarie momskontona, kundfordran på 1510 eller leverantörsskuld på 2440 och för ROT/RUT Skatteverkets del på 1513). Verifikationen kopplas till fakturan, så betalningen nästa år bokförs mot 1510 eller 2440 utan intäkt, kostnad eller moms, och momsen redovisas en gång, i den momsperiod som innehåller räkenskapsårets sista dag. Ingen vändning bokförs. En faktura som betalades efter årsskiftet men innan årsomföringen bokfördes rättas genom storno och rättelse av betalningsverifikationen på dess eget datum. En faktura som vid räkenskapsårets utgång var betald med mer än sitt belopp årsomförs inte, eftersom inget av den är obetalt; den nämns i en varning så att betalningarna kan kontrolleras, utom när en faktura i kronor betalades med mindre än en krona för mycket, vilket betalningen bokförde som öresavrundning. En obetald faktura vars sparade uppgifter inte ger en riktig verifikation (en rad på leverantörsskuldkontot, en valutakurs som saknas eller rader som inte stämmer med fakturans belopp) årsomförs inte förrän den har rättats: den nämns med skälet, bokslutet väntar på den och övriga fakturor årsomförs. En årsomföring kan bara ångras genom storno daterad samma dag, och bara så länge fakturan saknar betalningar och krediteringar. Äldre bokslutsavgränsningar med vändning ändras inte. Regeln infördes med ärende #3440; programversion och driftsättning framgår av behandlingshistoriken.'
 
 /**
  * Kontantmetoden and an EU goods acquisition (#73): booked at registration,

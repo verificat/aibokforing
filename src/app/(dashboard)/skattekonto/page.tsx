@@ -67,8 +67,13 @@ import { getErrorMessage as getUserErrorMessage, type ErrorLocale } from '@/lib/
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { SKATTEKONTO_ACCOUNT_DEFAULT, isSkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-account'
 import { isOpenSkattekontoRow, isSkattekontoRowBeforeHistory } from '@/lib/skatteverket/skattekonto-open-rows'
+import { bookSkattekontoRows, splitSkattekontoBulk } from '@/lib/skatteverket/skattekonto-bulk-book'
+import { refreshWorklistBadges } from '@/lib/hooks/use-worklist-badges'
 import { useSkattekontoLedgerProposalCount } from '@/components/skattekonto/use-ledger-proposal-count'
+import { useSkattekontoBulkOutcome } from '@/components/skattekonto/use-skattekonto-bulk-outcome'
 import { fetchPaymentsAvailability } from '@/components/payments/payments-client'
+import { BankAppQrDisclosure } from '@/components/payments/BankAppQr'
+import { skattekontoBankAppQr, skattekontoBankAppQrDay } from '@/lib/payments/bank-app-qr'
 
 const SkattekontoMatchDialog = dynamic(
   () =>
@@ -85,6 +90,11 @@ const PaySkattekontoViaBankDialog = dynamic(
 
 const SkattekontoBookDialog = dynamic(
   () => import('@/components/skattekonto/SkattekontoBookDialog'),
+  { loading: DialogLoadingSkeleton },
+)
+
+const SkattekontoBulkBookDialog = dynamic(
+  () => import('@/components/skattekonto/SkattekontoBulkBookDialog'),
   { loading: DialogLoadingSkeleton },
 )
 
@@ -138,7 +148,8 @@ export default function SkattekontoPage() {
   )
   const [saldo, setSaldo] = useState<SaldoEnvelope | null>(null)
   // The company's bank payments to the skattekonto that the saldo may not
-  // show yet, each with its signing (members read payment_orders and
+  // show yet, each with its signing and the columns that tell one a stopped
+  // signing kept at the bank unsigned (members read payment_orders and
   // payment_order_batches; a failed read counts nothing).
   const companyId = useCompany().company?.id ?? null
   const [skattekontoOrders, setSkattekontoOrders] = useState<SkattekontoPaymentOrderCover[]>([])
@@ -147,7 +158,9 @@ export default function SkattekontoPage() {
     let cancelled = false
     createClient()
       .from('payment_orders')
-      .select('amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)')
+      .select(
+        'amount, status, requested_execution_date, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)',
+      )
       .eq('company_id', companyId)
       .eq('purpose', 'skattekonto')
       .in('status', [...SKATTEKONTO_PAYMENT_COVER_STATUSES])
@@ -197,6 +210,14 @@ export default function SkattekontoPage() {
   const [groupMatchRows, setGroupMatchRows] = useState<StoredSkattekontoTransaction[] | null>(
     null,
   )
+  // "Bokför N" in the bulk bar: the confirm, the run while it goes (its rows
+  // and how many are answered), and the server's refusals, shown on the rows
+  // until the page is left.
+  const [bulkBookOpen, setBulkBookOpen] = useState(false)
+  const [bulkRun, setBulkRun] = useState<{ rows: SkattekontoTransactionWithSuggestion[]; done: number } | null>(null)
+  const bulkRunningRef = useRef(false)
+  const [bulkRefusals, setBulkRefusals] = useState<ReadonlyMap<string, SkattekontoBatchRowResult>>(new Map())
+  const { toastOutcome: toastBulkOutcome } = useSkattekontoBulkOutcome()
   // Ignored rows are always fetched (include_ignored=1) but rendered only on
   // demand: the count line below the table toggles the "Ignorerade" band.
   const [showIgnored, setShowIgnored] = useState(false)
@@ -626,6 +647,45 @@ export default function SkattekontoPage() {
     await reload()
   }
 
+  /**
+   * Books the ticked rows that have a proposal (splitSkattekontoBulk), after
+   * the one confirm. The dialog stays up with the progress until every row is
+   * answered, so nothing can be pressed twice. Booked rows leave the
+   * selection; a refused row keeps its tick and says why, and so do the rows
+   * that were left out.
+   */
+  async function bookSelected() {
+    if (bulkRunningRef.current) return
+    const rows = bulkSplit.bookable
+    if (rows.length === 0) {
+      setBulkBookOpen(false)
+      return
+    }
+    bulkRunningRef.current = true
+    setBulkRun({ rows, done: 0 })
+    let results: SkattekontoBatchRowResult[] = []
+    try {
+      results = await bookSkattekontoRows(rows.map((r) => r.id), (done) => setBulkRun({ rows, done }))
+    } finally {
+      bulkRunningRef.current = false
+      setBulkRun(null)
+      setBulkBookOpen(false)
+    }
+    setBulkRefusals((prev) => {
+      const next = new Map(prev)
+      for (const r of results) {
+        if (r.ok) next.delete(r.id)
+        else next.set(r.id, r)
+      }
+      return next
+    })
+    // A kept draft (COMMIT_FAILED) holds its row like a posted verifikat does.
+    selection.deselect(results.filter((r) => r.journal_entry_id).map((r) => r.id))
+    toastBulkOutcome(results)
+    refreshWorklistBadges()
+    await reload()
+  }
+
   // Next charge (concept attn line): the earliest upcoming due date and the
   // sum of everything Skatteverket draws that day. Ignored rows stay out of
   // the work-list buckets, but SKV draws an upcoming charge regardless of our
@@ -675,15 +735,37 @@ export default function SkattekontoPage() {
   )
   const canMatchSelection =
     selectedSettledRows.length >= 2 && selectedSettledRows.length === activeSelectedIds.size
+  // What "Bokför N" takes of the ticked rows and what it leaves out. A row the
+  // server refused is not offered again; one that got no answer (UNKNOWN) is.
+  const bulkSplit = useMemo(() => {
+    const refused = new Set(
+      [...bulkRefusals.values()].filter((r) => (r.error_code ?? 'UNKNOWN') !== 'UNKNOWN').map((r) => r.id),
+    )
+    return splitSkattekontoBulk(
+      [...(tx?.booked ?? []), ...(tx?.overdue ?? []), ...(tx?.upcoming ?? [])].filter((r) => activeSelectedIds.has(r.id)),
+      tx?.opening_balance_date ?? null,
+      refused,
+    )
+  }, [tx, activeSelectedIds, bulkRefusals])
+  // "2 saknar bokföringsförslag, 1 är en möjlig dublett"
+  const bulkHeldReasons = bulkSplit.held.map(({ reason, count }) => t(`bulk_held_${reason}`, { count })).join(', ')
   const toggleSelect = selection.toggle
 
   const saldoNow = saldo?.data ? saldo.data.saldoSkatteverket : null
-  // A bank payment to the skattekonto is not in the saldo until the next
-  // sync: the shortfall counts it, by the rule Hem and the payment dialog use
-  // (lib/payments/orders/skattekonto-underway.ts), so this line never asks for
-  // money already on its way.
+  // A bank payment to the skattekonto is not in the saldo until Skatteverket
+  // books its deposit: the shortfall counts it, by the rule Hem and the
+  // payment dialog use (lib/payments/orders/skattekonto-underway.ts), so this
+  // line never asks for money already on its way. The booked rows say which
+  // deposits Skatteverket has booked; before they load, only a payment
+  // executed after the fetch counts.
   const fetchedAtMs = saldo?.fetchedAt ? Date.parse(saldo.fetchedAt) : Number.NaN
-  const paymentsCovering = skattekontoPaymentsCovering(skattekontoOrders, Number.isFinite(fetchedAtMs) ? fetchedAtMs : null)
+  const paymentsCovering = skattekontoPaymentsCovering(
+    skattekontoOrders,
+    nextCharge?.due ?? null,
+    Number.isFinite(fetchedAtMs) ? fetchedAtMs : null,
+    Date.now(),
+    tx ? tx.booked : null,
+  )
   const missing =
     nextCharge && saldoNow !== null && saldoNow < nextCharge.amount
       ? Math.round((nextCharge.amount - saldoNow - paymentsCovering) * 100) / 100
@@ -743,6 +825,17 @@ export default function SkattekontoPage() {
   }
 
   const data = saldo?.data ?? null
+  // Betalningsuppgifter's bank-app code: what the next charge lacks, with the
+  // company's OCR, on the banking day before Skatteverket draws. Nothing
+  // missing, no code.
+  const bankAppQr =
+    data && nextCharge && shortfall !== null
+      ? skattekontoBankAppQr({
+          ocr: data.ocrNummer,
+          amount: shortfall,
+          date: skattekontoBankAppQrDay(nextCharge.due, todayIsoStockholm()),
+        })
+      : null
   // The page's one ochre line (convention 6). The shortfall outranks the
   // ledger proposals: it has a date and costs kostnadsränta if missed, while
   // linking the imported rows can wait. The proposals then stay as a quiet
@@ -838,7 +931,11 @@ export default function SkattekontoPage() {
           <>
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="rounded-lg p-4 bg-control shadow-raised">
-                <p className="text-xs text-muted-foreground">Saldo hos Skatteverket</p>
+                <div className="flex items-center gap-2">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/logos/skatteverket_color.svg" alt="" className="h-4 w-4 shrink-0 rounded-sm object-contain dark:bg-white" />
+                  <p className="text-xs text-muted-foreground">Saldo hos Skatteverket</p>
+                </div>
                 <p
                   className={cn(
                     'mt-2 font-display text-2xl tabular-nums tracking-tight',
@@ -944,7 +1041,8 @@ export default function SkattekontoPage() {
       )}
 
       {/* Bulkbar (transactions-page pattern): hidden until at least one
-          ignorable row is selected via the hover checkboxes. */}
+          ignorable row is selected via the hover checkboxes. Outside the
+          books no row is selectable, so there is no bar. */}
       <BulkSelectionBar
         selection={selection}
         selectableCount={selectableIds.length}
@@ -952,7 +1050,17 @@ export default function SkattekontoPage() {
         selectAllLabel={t('bulk_select_all', { count: selectableIds.length })}
         clearLabel={t('bulk_clear')}
       >
-        <Button onClick={() => void ignoreSelected([...activeSelectedIds])}>
+        {bulkSplit.bookable.length > 0 ? (
+          <Button onClick={() => setBulkBookOpen(true)}>
+            {t('bulk_book_cta', { count: bulkSplit.bookable.length })}
+          </Button>
+        ) : (
+          // No ticked row can be booked: the count says why, in Bokför's place.
+          <span className="min-w-0 whitespace-normal text-muted-foreground">
+            {t('bulk_book_none', { reasons: bulkHeldReasons })}
+          </span>
+        )}
+        <Button variant="outline" onClick={() => void ignoreSelected([...activeSelectedIds])}>
           {t('bulk_ignore_cta', { count: activeSelectedIds.size })}
         </Button>
         {canMatchSelection && (
@@ -975,6 +1083,7 @@ export default function SkattekontoPage() {
       <SkattekontoTable
         tx={tx}
         showIgnored={showIgnored}
+        refusals={bulkRefusals}
         selectedIds={activeSelectedIds}
         onToggleSelect={toggleSelect}
         onBokfor={bokfor}
@@ -999,6 +1108,28 @@ export default function SkattekontoPage() {
       )}
 
       <DestructiveConfirmDialog {...ignoreConfirmProps} />
+
+      {bulkBookOpen && (
+        <SkattekontoBulkBookDialog
+          rows={bulkRun?.rows ?? bulkSplit.bookable}
+          isSubmitting={bulkRun !== null}
+          progress={bulkRun && { done: bulkRun.done, total: bulkRun.rows.length }}
+          note={
+            bulkSplit.held.length > 0
+              ? t('bulk_book_held', {
+                  held: activeSelectedIds.size - bulkSplit.bookable.length,
+                  total: activeSelectedIds.size,
+                  reasons: bulkHeldReasons,
+                })
+              : undefined
+          }
+          // Held open while the run goes: it closes with the last answer.
+          onOpenChange={(open) => {
+            if (!open && !bulkRunningRef.current) setBulkBookOpen(false)
+          }}
+          onConfirm={() => void bookSelected()}
+        />
+      )}
 
       {bookTarget && (
         <SkattekontoBookDialog
@@ -1098,6 +1229,7 @@ export default function SkattekontoPage() {
               </div>
             )}
           </dl>
+          <BankAppQrDisclosure qr={bankAppQr} />
           {bankPaymentsAvailable && (
             <DialogFooter>
               <Button
@@ -1134,6 +1266,12 @@ type TableSection = {
   rows: SkattekontoTransactionWithSuggestion[]
 }
 
+/** The server's answer to a row a bulk booking could not book: short, and in full. */
+interface RowRefusal {
+  text: string
+  detail?: string
+}
+
 /**
  * The date this row shows in the Datum column. Upcoming and overdue rows lead
  * with their due date; genomförda rows lead with the transaction date.
@@ -1150,6 +1288,7 @@ function rowDisplayDate(
 function SkattekontoTable({
   tx,
   showIgnored,
+  refusals,
   selectedIds,
   onToggleSelect,
   onBokfor,
@@ -1159,6 +1298,8 @@ function SkattekontoTable({
 }: {
   tx: TransaktionerEnvelope['data'] | null
   showIgnored: boolean
+  /** What the server answered the rows a bulk booking could not book. */
+  refusals: ReadonlyMap<string, SkattekontoBatchRowResult>
   selectedIds: Set<string>
   onToggleSelect: (id: string, extend?: boolean) => void
   onBokfor: (id: string) => void
@@ -1167,6 +1308,14 @@ function SkattekontoTable({
   onUnignore: (row: StoredSkattekontoTransaction) => void
 }) {
   const t = useTranslations('skattekonto')
+  const { refusalReason } = useSkattekontoBulkOutcome()
+  function refusalOf(row: StoredSkattekontoTransaction): RowRefusal | null {
+    const refusal = refusals.get(row.id)
+    // A row booked or linked since has its answer; a kept draft is still not posted.
+    if (!refusal || (row.journal_entry_id && refusal.error_code !== 'COMMIT_FAILED')) return null
+    const text = refusalReason(refusal.error_code) ?? t('chip_refused')
+    return { text: text.charAt(0).toUpperCase() + text.slice(1), detail: refusal.error_message }
+  }
   // Unbooked rows dated before the ingående balans on the skattekonto
   // account are carried by it: no work, so the band count leaves them out
   // and the row says so (isOpenSkattekontoRow, the reading Att göra counts).
@@ -1255,6 +1404,7 @@ function SkattekontoTable({
                   onUnignore={onUnignore}
                   showInterestDate={section.interestDateRowIds.has(row.id)}
                   inOpeningBalance={section.key === 'booked' && isSkattekontoRowBeforeHistory(row, openingDate)}
+                  refusal={section.key === 'booked' ? refusalOf(row) : null}
                   inBooks={inBooks}
                 />
               ))}
@@ -1277,6 +1427,7 @@ function SkattekontoRow({
   onUnignore,
   showInterestDate,
   inOpeningBalance,
+  refusal,
   inBooks,
 }: {
   row: SkattekontoTransactionWithSuggestion
@@ -1290,6 +1441,8 @@ function SkattekontoRow({
   showInterestDate: boolean
   /** Unbooked but dated before the ingående balans, which carries it. */
   inOpeningBalance: boolean
+  /** Why the last bulk booking did not book the row; null when it has no such answer. */
+  refusal: RowRefusal | null
   /** false: the skattekonto is kept outside the books; the row is shown, never worked. */
   inBooks: boolean
 }) {
@@ -1343,7 +1496,18 @@ function SkattekontoRow({
           )}
           {/* Chips mark exceptions: only a *genomförd* row that is still
               unbooked deviates; upcoming rows are unbooked by nature. */}
-          {inBooks && section === 'booked' && !isBooked && (
+          {refusal ? (
+            /* The server's own sentence sits in the title; it can carry
+               user data, hence data-ph-mask. The chip wraps on a phone. */
+            <Badge
+              variant="warning"
+              className="h-auto min-h-5.5 whitespace-normal font-normal"
+              title={refusal.detail}
+              data-ph-mask=""
+            >
+              {refusal.text}
+            </Badge>
+          ) : inBooks && section === 'booked' && !isBooked && (
             row.match_suggestion ? (
               /* data-ph-mask: the voucher reference is user data */
               <Badge variant="warning" className="font-normal" data-ph-mask="">

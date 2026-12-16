@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
+import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, isRevenueAccountReadByNumber, vmbBasRate, vmbSalesAccountOf, vmbSoldGoodsAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
 import { isAccountVatBox, isVatBoxAccount, vatBoxRutaMapping } from '@/lib/vat/account-vat-box'
 import {
   defaultRateForVatTreatment,
@@ -9,6 +9,7 @@ import {
   resolveVatTreatmentRuta,
   type AccountVatRutaMapping,
 } from '@/lib/vat/account-vat-treatment'
+import type { VmbMarginGroup, VmbRate } from './vat-vmb-forenklad'
 
 const TAXABLE_RATES = [0.25, 0.12, 0.06]
 export const RUTA_05_EXCLUDED_ACCOUNTS = new Set([
@@ -85,6 +86,19 @@ export function isUnclassifiedRevenueAccount(row: VatAccountClassificationRow): 
 }
 
 /**
+ * Whether a class 3 account needs a momskod before the declaration can read
+ * it: no momskod, no momssats (configured, or inferred from its number and
+ * name), not summed by its number and not an account without omsättning. The
+ * account's half of revenueAccountsWithoutRuta, which adds the period's
+ * balance: the same resolution fetchDynamicVatAccounts runs, for a caller
+ * that holds the kontoplan and no period (the import's mapping step, the
+ * import result of the books act).
+ */
+export function revenueAccountNeedsVatCode(row: VatAccountClassificationRow): boolean {
+  return isUnclassifiedRevenueAccount(row) && !isRevenueAccountReadByNumber(row.account_number)
+}
+
+/**
  * The momsdeklaration box a revenue (class 3) account feeds: a configured
  * treatment wins (its ruta, or null for OSS which is declared outside the
  * momsdeklaration), otherwise the static BAS map. Null when neither
@@ -157,31 +171,55 @@ const emptyDynamicVatAccounts = (): DynamicVatAccounts => ({
   unconfiguredVatAccounts: new Map(),
 })
 
+/** A chart_of_accounts row as the VAT classification reads it. */
+export interface DynamicVatAccountRow {
+  account_number: string
+  account_name: string
+  account_class: number
+  default_vat_rate: number | string | null
+  default_vat_treatment: string | null
+  vat_box?: string | null
+}
+
 /** Explicit account treatments win; accounts without one keep BAS fallback. */
 export async function fetchDynamicVatAccounts(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<DynamicVatAccounts> {
-  const rows = await fetchAllRows<{
-    account_number: string
-    account_name: string
-    account_class: number
-    default_vat_rate: number | string | null
-    default_vat_treatment: string | null
-    vat_box?: string | null
-  }>(
+  return dynamicVatAccountsFromRows(await fetchDynamicVatAccountRows(supabase, companyId))
+}
+
+/**
+ * The kontoplan rows fetchDynamicVatAccounts classifies, for a caller that
+ * classifies the kontoplan as a change it judges will leave it (an SIE
+ * import's reviewed momskoder).
+ */
+export async function fetchDynamicVatAccountRows(
+  supabase: SupabaseClient,
+  companyId: string,
+): Promise<DynamicVatAccountRow[]> {
+  return fetchAllRows<DynamicVatAccountRow>(
     ({ from, to }) => supabase.from('chart_of_accounts')
       .select('account_number, account_name, account_class, default_vat_rate, default_vat_treatment, vat_box')
       .eq('company_id', companyId)
       // Class 2 rides along for the 26xx momsruta override (vat_box); every
-      // other class-2 row is dropped in the loop below.
+      // other class-2 row is dropped in dynamicVatAccountsFromRows.
       .in('account_class', [2, 3, 4, 5, 6])
       .order('account_number', { ascending: true })
       .range(from, to),
   )
+}
 
+/**
+ * The company's VAT classification from chart rows already read, for a caller
+ * that holds the whole chart (the kontoplan export): the resolution
+ * fetchDynamicVatAccounts applies to the rows it reads. Rows outside classes 2
+ * to 6 classify nothing, as the read above never selects them.
+ */
+export function dynamicVatAccountsFromRows(rows: readonly DynamicVatAccountRow[]): DynamicVatAccounts {
   const result = emptyDynamicVatAccounts()
   for (const row of rows) {
+    if (row.account_class < 2 || row.account_class > 6) continue
     const account = row.account_number
 
     if (row.account_class === 2) {
@@ -245,5 +283,46 @@ export async function fetchDynamicVatAccounts(
     result.mappingByAccount.set(account, { box: 'ruta05', side: 'credit' })
     result.rateByAccount.set(account, rate)
   }
+  addVmbSoldGoodsAccounts(result)
   return result
+}
+
+/**
+ * Ruta 07 is the margin, not the sale: a VMB sales account in ruta 07 brings
+ * the BAS account its sold goods are costed on (3211: 4211, vmbSoldGoodsAccount)
+ * into the same ruta on the credit side, so the purchase price lowers the box.
+ * Run after every row is read: the cost account sorts after its sales account,
+ * and one with a momskod of its own keeps it.
+ */
+function addVmbSoldGoodsAccounts(result: DynamicVatAccounts): void {
+  for (const [account, mapping] of [...result.mappingByAccount]) {
+    if (mapping.box !== 'ruta07') continue
+    const soldGoods = vmbSoldGoodsAccount(account)
+    if (!soldGoods || result.explicitAccounts.has(soldGoods) || result.mappingByAccount.has(soldGoods)) continue
+    result.mappingByAccount.set(soldGoods, { box: 'ruta07', side: 'credit' })
+    result.accounts.push(soldGoods)
+  }
+}
+
+/**
+ * Each ruta 07 account's margin group under förenklad vinstmarginalbeskattning
+ * (./vat-vmb-forenklad.ts): margins are set off, and an excess carried, only
+ * within one momssats (ML 2023:200 20 kap. 14 and 15 §§). The momssats set on
+ * the account (`statedRate`) counts, else the one BAS names it by (vmbBasRate,
+ * 3211: 25 %), else the account is a group of its own. A sold-goods account
+ * (4211) joins the group of the sales account it is costed for.
+ */
+export function vmbMarginGroups(
+  ruta07Accounts: readonly string[],
+  statedRate: (account: string) => VmbRate | null,
+): Map<string, VmbMarginGroup> {
+  const groupOf = (salesAccount: string): VmbMarginGroup => {
+    const rate = statedRate(salesAccount) ?? vmbBasRate(salesAccount)
+    return rate === null
+      ? { key: `konto:${salesAccount}`, rate: null }
+      : { key: `sats:${Math.round(rate * 100)}`, rate }
+  }
+  const groups = new Map<string, VmbMarginGroup>()
+  for (const account of ruta07Accounts) groups.set(account, groupOf(vmbSalesAccountOf(account) ?? account))
+  return groups
 }

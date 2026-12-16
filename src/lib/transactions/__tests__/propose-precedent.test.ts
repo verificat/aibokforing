@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTableMockSupabase, makeCategorizationTemplate, makeTransaction } from '@/tests/helpers'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CounterpartyTemplateMatch } from '@/lib/bookkeeping/counterparty-templates'
-import { accountProposal, type BookingProposal } from '@/lib/bookkeeping/proposal'
+import { accountProposal, businessAccount, type BookingProposal } from '@/lib/bookkeeping/proposal'
 import type { PrecedentBooking, PrecedentLine } from '../booking-precedent'
 
 const { counterparts, clearingPropose } = vi.hoisted(() => ({ counterparts: vi.fn(), clearingPropose: vi.fn() }))
@@ -124,6 +124,10 @@ interface Scene {
   /** The books' answer per counterparty text. */
   booked?: Record<string, PrecedentBooking[]>
   precedentError?: boolean
+  /** The source_type of each earlier verifikat by id; manual when not named. */
+  sources?: Record<string, string>
+  /** The company's bank accounts; none when not named. */
+  cashAccounts?: unknown[]
 }
 
 function ledger(scene: Scene) {
@@ -134,6 +138,12 @@ function ledger(scene: Scene) {
     }),
     company_settings: { data: { entity_type: 'aktiebolag', direct_booking_enabled: true }, error: null },
     transaction_assistant_reads: { data: scene.reads ?? [], error: null },
+    journal_entries: (chain) => {
+      const ids = (chain.find((c) => c.method === 'in')?.args[1] ?? []) as string[]
+      return { data: ids.map((id) => ({ id, source_type: scene.sources?.[id] ?? 'manual' })), error: null }
+    },
+    // No bank account of the company: a row without one settles on 1930.
+    cash_accounts: { data: scene.cashAccounts ?? [], error: null },
     categorization_templates: scene.switchedOffError
       ? { data: null, error: { message: 'rls denied' } }
       : { data: scene.switchedOff ?? [], error: null },
@@ -151,9 +161,9 @@ function ledger(scene: Scene) {
   })
 }
 
-async function propose(scene: Scene, rows = [nordverk]) {
+async function propose(scene: Scene, rows = [nordverk], opts: { withPrecedentLines?: boolean } = {}) {
   const mock = ledger(scene)
-  const out = await proposeForTransactions(mock.supabase as unknown as SupabaseClient, COMPANY, rows)
+  const out = await proposeForTransactions(mock.supabase as unknown as SupabaseClient, COMPANY, rows, opts)
   return { out, mock, list: out.proposals[rows[0].id] ?? [] }
 }
 
@@ -316,6 +326,21 @@ describe('switch on: the earlier booking leads where no rule proposes', () => {
   it('a clearing proposal still leads above it', async () => {
     // Money in: the rows a clearing proposer is asked about.
     const payout = bankRow('tx-nordverk', 'Nordverk', { amount: 500 })
+    const transfer = earlier([line('1930', 500, 0), line('2893', 0, 500)], { amount: 500 })
+    const clearing: BookingProposal = {
+      ...accountProposal({ id: 'clearing:pos:card', source: 'clearing', account: '1686', label: 'Kort från kassan', category: 'income_other', vat_treatment: 'exempt', amount: 500, confidence: 0.9 }),
+      requires_review: true,
+    }
+    clearingPropose.mockResolvedValue(new Map([['tx-nordverk', clearing]]))
+    const { list } = await propose({ booked: { Nordverk: [transfer] } }, [payout])
+    expect(list.map((p) => [p.source, p.template_id])).toEqual([
+      ['clearing', 'clearing:pos:card'],
+      ['precedent', 'precedent:2893'],
+    ])
+  })
+
+  it('an earlier booking as revenue leaves a row a clearing proposal leads: the money is already booked as sales', async () => {
+    const payout = bankRow('tx-nordverk', 'Nordverk', { amount: 500 })
     const sale = earlier([line('1930', 500, 0), line('3001', 0, 400), line('2611', 0, 100)], { amount: 500 })
     const clearing: BookingProposal = {
       ...accountProposal({ id: 'clearing:pos:card', source: 'clearing', account: '1686', label: 'Kort från kassan', category: 'income_other', vat_treatment: 'exempt', amount: 500, confidence: 0.9 }),
@@ -323,10 +348,7 @@ describe('switch on: the earlier booking leads where no rule proposes', () => {
     }
     clearingPropose.mockResolvedValue(new Map([['tx-nordverk', clearing]]))
     const { list } = await propose({ booked: { Nordverk: [sale] } }, [payout])
-    expect(list.map((p) => [p.source, p.template_id])).toEqual([
-      ['clearing', 'clearing:pos:card'],
-      ['precedent', 'precedent:3001'],
-    ])
+    expect(list.map((p) => [p.source, p.template_id])).toEqual([['clearing', 'clearing:pos:card']])
   })
 
   it('asks the books once for all the rows, and only about rows no rule answers', async () => {
@@ -491,4 +513,209 @@ describe('a row with a described rule, a counterparty rule and an earlier bookin
       expect(evaluating.supabase.rpc).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('precedent lines: the MCP tool asks, for any company', () => {
+  const pension = (amount = 14614) => {
+    const slp = Math.round(amount * 0.2426)
+    return earlier([line('7412', amount, 0), line('7533', slp, 0), line('2514', 0, slp), line('1930', 0, amount)], { amount: -amount })
+  }
+  const livbolaget = bankRow('tx-liv', 'Livbolaget', { amount: -14614 })
+  const lines = async (scene: Scene, rows = [livbolaget]) => propose(scene, rows, { withPrecedentLines: true })
+
+  it('answers the earlier verifikat’s lines beside the proposals, which stay as they were', async () => {
+    const nov = pension()
+    const before = (await propose({ booked: { Livbolaget: [nov] } }, [livbolaget])).out
+    const { out } = await lines({ booked: { Livbolaget: [nov, pension()] } })
+
+    expect(before.precedent_lines).toBeUndefined()
+    expect(out.proposals).toEqual(before.proposals)
+    expect(out.precedent_lines).toEqual({
+      'tx-liv': {
+        journal_entry_id: nov.journal_entry_id,
+        transaction_id: nov.transaction_id,
+        date: nov.date,
+        lines: nov.lines,
+        bank_account: '1930',
+        seen_count: 2,
+      },
+    })
+  })
+
+  it('beside a learned counterpart too, but never where the company’s own rule, a switched-off rule or a clearing stands', async () => {
+    const counterpart = bankRow('tx-cp', 'Sydkraft', { amount: -14614 })
+    const owned = bankRow('tx-owned', 'Nordverk', { amount: -14614 })
+    const silenced = bankRow('tx-silenced', 'Vattenverket', { amount: -14614 })
+    // Money in: the rows a clearing proposer is asked about.
+    const payout = bankRow('tx-payout', 'Kassan', { amount: 1000 })
+    const daySales = earlier([line('1930', 1000, 0), line('3001', 0, 700), line('3002', 0, 100), line('2611', 0, 200)], { amount: 1000 })
+    counterparts.mockResolvedValue(new Map([['tx-cp', matchOf(rule('sydkraft'))]]))
+    const clearing: BookingProposal = {
+      ...accountProposal({ id: 'clearing:pos:card', source: 'clearing', account: '1686', label: 'Kort', category: 'income_other', vat_treatment: 'exempt', amount: 1000 }),
+      requires_review: true,
+    }
+    clearingPropose.mockResolvedValue(new Map([['tx-payout', clearing]]))
+    const off = makeCategorizationTemplate({ counterparty_name: 'vattenverket', counterparty_aliases: ['vattenverket'], mode: 'paused', is_active: false })
+
+    const { out, mock } = await lines(
+      {
+        company: [described()],
+        switchedOff: [off],
+        booked: { Livbolaget: [pension()], Sydkraft: [pension()], Nordverk: [pension()], Vattenverket: [pension()], Kassan: [daySales] },
+      },
+      [livbolaget, counterpart, owned, silenced, payout],
+    )
+
+    expect(Object.keys(out.precedent_lines ?? {}).sort()).toEqual(['tx-cp', 'tx-liv'])
+    expect(asked(mock)).toEqual([['Livbolaget', 'Sydkraft']])
+    // With the switch off, no one-account precedent is proposed.
+    expect(Object.values(out.proposals).flat().some((p) => p.source === 'precedent')).toBe(false)
+  })
+
+  it('none where a booking review rule matches the lines: bulk booking would refuse them', async () => {
+    const rule7533 = {
+      id: 'r-1',
+      rule_id: 'r-1',
+      version: 1,
+      accounts: ['7533'],
+      counterparty_key: null,
+      counterparty_label: null,
+      amount_from_sek: null,
+      vat_treatment: null,
+      note: null,
+      valid_from: '2026-10-29T00:00:00Z',
+      created_by: 'u-1',
+      created_at: '2026-10-29T00:00:00Z',
+      revoked_at: null,
+      revoked_by: null,
+      revoked_reason: null,
+    }
+    const mock = ledger({ booked: { Livbolaget: [pension()] } })
+    mock.setTable('booking_review_rules', { data: [rule7533], error: null })
+    const out = await proposeForTransactions(mock.supabase as unknown as SupabaseClient, COMPANY, [livbolaget], { withPrecedentLines: true })
+    expect(out.precedent_lines).toEqual({})
+
+    // A rule on another account leaves them.
+    mock.setTable('booking_review_rules', { data: [{ ...rule7533, accounts: ['6110'] }], error: null })
+    const other = await proposeForTransactions(mock.supabase as unknown as SupabaseClient, COMPANY, [livbolaget], { withPrecedentLines: true })
+    expect(Object.keys(other.precedent_lines ?? {})).toEqual(['tx-liv'])
+  })
+
+  it('none when a salary run made the newest same-amount booking', async () => {
+    const run = pension()
+    const { out } = await lines({ booked: { Livbolaget: [run, pension()] }, sources: { [run.journal_entry_id]: 'salary_payment' } })
+    expect(out.precedent_lines).toEqual({})
+  })
+
+  it('with the switch on, beside the one-account precedent of an older booking, from one read of the books', async () => {
+    vi.stubEnv('BOOKING_PRECEDENT_COMPANY_IDS', COMPANY)
+    const older = earlier([line('7412', 14614, 0), line('1930', 0, 14614)], { amount: -14614 })
+    const { out, list, mock } = await lines({ booked: { Livbolaget: [pension(), older] } })
+    expect(sources(list)).toEqual(['precedent'])
+    expect(out.precedent_lines?.['tx-liv']?.seen_count).toBe(1)
+    expect(asked(mock)).toEqual([['Livbolaget']])
+  })
+
+  it('a failed read of the verifikat leaves the proposals and answers no lines', async () => {
+    const mock = createTableMockSupabase({
+      mapping_rules: { data: [], error: null },
+      company_settings: { data: { entity_type: 'aktiebolag', direct_booking_enabled: true }, error: null },
+      transaction_assistant_reads: { data: [], error: null },
+      categorization_templates: { data: [], error: null },
+      journal_entries: { data: null, error: { message: 'timeout' } },
+      'rpc:booking_precedents': { data: { names: { Livbolaget: 'livbolaget' }, bookings: { livbolaget: [pension()] } }, error: null },
+    })
+    const out = await proposeForTransactions(mock.supabase as unknown as SupabaseClient, COMPANY, [livbolaget], { withPrecedentLines: true })
+    expect(out.precedent_lines).toEqual({})
+  })
+})
+
+describe('a transfer between two own accounts: the MCP tool asks, for any company', () => {
+  // Money set aside on a savings account, under a text no rule knows.
+  const aside = (kr = 900) => earlier([line('1935', kr, 0), line('1930', 0, kr)], { amount: -kr })
+  const buffer = bankRow('tx-buffer', 'Buffert')
+  const transfers = async (scene: Scene, rows = [buffer]) => propose(scene, rows, { withPrecedentLines: true })
+
+  it('leads the row with the other account, at any amount, from one read of the books', async () => {
+    const { list, mock } = await transfers({ booked: { Buffert: [aside(900), aside(300)] } })
+    expect(list[0]).toMatchObject({
+      template_id: 'precedent:1935',
+      source: 'precedent',
+      transfer_account: '1935',
+      booking: { kind: 'account', account: '1935', vat_treatment: 'exempt' },
+      seen_count: 2,
+    })
+    expect(asked(mock)).toEqual([['Buffert']])
+  })
+
+  it('only where it is asked for: the app’s list is unchanged', async () => {
+    const { list } = await propose({ booked: { Buffert: [aside()] } }, [buffer])
+    expect(list.some((p) => p.source === 'precedent')).toBe(false)
+  })
+
+  it('nothing when the newest booking is something else', async () => {
+    const bought = earlier([line('6110', 500, 0), line('1930', 0, 500)])
+    const { list } = await transfers({ booked: { Buffert: [bought, aside()] } })
+    expect(list.some((p) => p.source === 'precedent')).toBe(false)
+  })
+
+  it('with the switch on, ahead of the one-account precedent of an older booking', async () => {
+    vi.stubEnv('BOOKING_PRECEDENT_COMPANY_IDS', COMPANY)
+    const { list } = await transfers({ booked: { Buffert: [aside(), software()] } })
+    expect(list.filter((p) => p.source === 'precedent').map((p) => p.template_id)).toEqual(['precedent:1935', 'precedent:5420'])
+  })
+
+  it('never where a counterparty rule, the company’s own rule, a switched-off rule or a clearing stands', async () => {
+    const ruled = bankRow('tx-ruled', 'Sydkraft')
+    const owned = bankRow('tx-owned', 'Nordverk')
+    const silenced = bankRow('tx-silenced', 'Vattenverket')
+    const payout = bankRow('tx-payout', 'Kassan', { amount: 1000 })
+    counterparts.mockResolvedValue(new Map([['tx-ruled', matchOf(rule('sydkraft'))]]))
+    clearingPropose.mockResolvedValue(
+      new Map([['tx-payout', { ...accountProposal({ id: 'clearing:pos:card', source: 'clearing', account: '1686', label: 'Kort', category: 'income_other', vat_treatment: 'exempt', amount: 1000 }), requires_review: true }]]),
+    )
+    const off = makeCategorizationTemplate({ counterparty_name: 'vattenverket', counterparty_aliases: ['vattenverket'], mode: 'paused', is_active: false })
+    const back = earlier([line('1930', 1000, 0), line('1935', 0, 1000)], { amount: 1000 })
+
+    const { out } = await transfers(
+      {
+        company: [described()],
+        switchedOff: [off],
+        booked: { Sydkraft: [aside()], Nordverk: [aside()], Vattenverket: [aside()], Kassan: [back], Buffert: [aside()] },
+      },
+      [ruled, owned, silenced, payout, buffer],
+    )
+
+    const proposed = Object.entries(out.proposals).filter(([, list]) => list.some((p) => p.source === 'precedent'))
+    expect(proposed.map(([id]) => id)).toEqual(['tx-buffer'])
+  })
+
+  it('is never offered as lines too: bulk booking refuses a transfer', async () => {
+    const { out, list } = await transfers({ booked: { Buffert: [aside(500)] } })
+    expect(list[0]?.transfer_account).toBe('1935')
+    expect(out.precedent_lines).toEqual({})
+  })
+
+  it('a transfer a rule has learned names the other account, whichever way it was learned', async () => {
+    const learnedPair = (debit: string, credit: string) =>
+      makeCategorizationTemplate({ id: 'tpl-buffert', counterparty_name: 'buffert', counterparty_aliases: ['buffert'], debit_account: debit, credit_account: credit, vat_treatment: null, vat_account: null, category: null })
+    const account = { id: 'cash-1930', company_id: COMPANY, ledger_account: '1930', currency: 'SEK', kind: 'bank', enabled: true, iban: null, bank_connection_id: null }
+    for (const [debit, credit] of [['1935', '1930'], ['1930', '1935']] as const) {
+      for (const amount of [-500, 500]) {
+        // A row that names its bank account, and one that names none: the company's only one.
+        for (const cash_account_id of ['cash-1930', null]) {
+          const row = bankRow('tx-buffer', 'Buffert', { amount, cash_account_id })
+          counterparts.mockResolvedValue(new Map([['tx-buffer', matchOf(learnedPair(debit, credit))]]))
+          const { list } = await transfers({ cashAccounts: [account] }, [row])
+          const [first] = list
+          expect([debit, amount, cash_account_id, first?.source, first && businessAccount(first)]).toEqual([debit, amount, cash_account_id, 'counterparty', '1935'])
+        }
+      }
+    }
+  })
+
+  it('a row in another currency is proposed no transfer: its exchange difference is the person’s to book', async () => {
+    const { list } = await transfers({ booked: { Buffert: [aside()] } }, [bankRow('tx-buffer', 'Buffert', { currency: 'EUR' })])
+    expect(list.some((p) => p.transfer_account)).toBe(false)
+  })
 })

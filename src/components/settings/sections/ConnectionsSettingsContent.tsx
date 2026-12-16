@@ -3,13 +3,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import Link from 'next/link'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import {
   ArrowUpTrayIcon,
   BanknotesIcon,
   BuildingLibraryIcon,
   BuildingStorefrontIcon,
   CheckIcon,
+  CreditCardIcon,
   EllipsisHorizontalIcon,
   EnvelopeIcon,
   ExclamationTriangleIcon,
@@ -26,10 +27,14 @@ import { useBankConnectResume } from '@/components/bank-feed/use-bank-connect-re
 import { useOpenPaymentsAvailability } from '@/components/bank-feed/use-open-payments-availability'
 import { useOpenPaymentsConnections } from '@/components/bank-feed/use-open-payments-connections'
 import { useBankSwitchCampaign } from '@/components/bank-feed/use-bank-switch-campaign'
+import { replacedAccountContext } from '@/components/bank-feed/connection-kind'
+import { usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
 import { BANK_FILE_IMPORT_PATH, SWITCH_DEEP_LINK_PARAM } from '@/lib/bank-feed/switch-link'
 import { bankCoveredByOpenPayments } from '@/lib/bank-feed/bank-coverage'
 import { useFormat } from '@/lib/hooks/use-format'
 import { bankLogoUrl } from '@/lib/cash-accounts/bank-logos'
+import { PaymentProviderMark } from '@/components/payment-feeds/PaymentProviderMark'
+import { ImgLogo, LogoTile } from '@/components/settings/ConnectionLogo'
 import { collectionsEntryShown, useCollectionsAvailability } from '@/components/collections/collections-client'
 import { GoogleMark } from '@/components/ui/provider-marks'
 import { HelpPopover } from '@/components/ui/help-popover'
@@ -55,7 +60,7 @@ import {
   SettingsSectionHeader,
 } from '@/components/settings/SettingsRows'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
-import { useCompany } from '@/contexts/CompanyContext'
+import { useCompany, useInboxHref } from '@/contexts/CompanyContext'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { createClient } from '@/lib/supabase/client'
 import { fetchPaymentsAvailability } from '@/components/payments/payments-client'
@@ -64,22 +69,6 @@ import { isSelfHosted } from '@/lib/env/public-flags'
 import { skvConnectionState, type SkvStatusLike } from '@/lib/notices/predicates'
 import { peppolConnectionState } from '@/lib/invoices/peppol-access'
 import { firstSentence } from '@/lib/settings/first-sentence'
-
-// Bank logos shipped in public/logos/banks, matched against the connected
-// bank's display name (lowercased, spaces removed).
-/** 28px tile holding a brand mark, so every connection row starts the same way. */
-function LogoTile({ children }: { children: React.ReactNode }) {
-  return (
-    <span className="grid h-7 w-7 shrink-0 place-items-center overflow-hidden bg-secondary">
-      {children}
-    </span>
-  )
-}
-
-function ImgLogo({ src }: { src: string }) {
-  // eslint-disable-next-line @next/next/no-img-element
-  return <img src={src} alt="" className="h-full w-full bg-white object-contain p-1" />
-}
 
 /**
  * A provider's square mark filling the tile: the collections provider's from
@@ -170,6 +159,10 @@ interface Status {
   mail: MailboxSummary | null
   /** The connected POS venue(s); null when none. */
   pos: { label: string; attention: boolean } | null
+  /** The connected spend platform(s); null when none, 'unknown' when they could not be read. */
+  spend: { label: string; attention: boolean } | null | 'unknown'
+  /** The connected payment provider(s); null when none, 'unknown' when they could not be read. */
+  paymentFeeds: { label: string; provider: string; attention: boolean } | null | 'unknown'
 }
 
 /**
@@ -182,10 +175,14 @@ interface Status {
  */
 export function ConnectionsSettingsContent() {
   const t = useTranslations('settings_connections')
+  const locale = useLocale()
   const tNav = useTranslations('settings_nav')
   const tIntro = useTranslations('settings_intro')
   const { company, isSandbox, role, entitlementState } = useCompany()
+  const inboxPageHref = useInboxHref()
   const companyId = company?.id ?? null
+  // A switch starts on the account type the Enable Banking row read under (a sole trader's private one).
+  const soleTrader = company ? usesPersonnummerAsOrgNumber(company.entity_type) : false
   const [status, setStatus] = useState<Status | null>(null)
   // Påminnelser och inkasso shows only where the installation offers it to
   // this company, or where a connection already exists.
@@ -245,13 +242,13 @@ export function ConnectionsSettingsContent() {
     const row = enableBankingRows.find((r) => r.id === switchId)
     const timer = setTimeout(() => {
       switchHandled.current = true
-      if (row) openBankFlow('switch', { bank: { bic: '', name: row.bank_name ?? '' }, replaceConnectionId: row.id, deadline: switchDeadline })
+      if (row) openBankFlow('switch', { bank: { bic: '', name: row.bank_name ?? '' }, replaceConnectionId: row.id, context: replacedAccountContext(row, soleTrader), deadline: switchDeadline })
       const url = new URL(window.location.href)
       url.searchParams.delete(SWITCH_DEEP_LINK_PARAM)
       window.history.replaceState(window.history.state, '', url.pathname + url.search)
     }, 0)
     return () => clearTimeout(timer)
-  }, [opAvailable, switchId, rowsLoaded, campaignLoaded, enableBankingRows, openBankFlow, switchDeadline])
+  }, [opAvailable, switchId, rowsLoaded, campaignLoaded, enableBankingRows, openBankFlow, switchDeadline, soleTrader])
   const hasSkatteverket = ENABLED_EXTENSION_IDS.has('skatteverket') && !isSandbox
   const hasWhatsApp = ENABLED_EXTENSION_IDS.has('whatsapp-inbox') && !isSandbox
   const hasMail = ENABLED_EXTENSION_IDS.has('mail') && !isSandbox
@@ -297,7 +294,17 @@ export function ConnectionsSettingsContent() {
         .select('venue_name, provider_name, health')
         .eq('company_id', companyId)
         .eq('status', 'active'),
-    ]).then(([bank, skv, peppol, mail, pos]) => {
+      supabase
+        .from('spend_connections')
+        .select('provider_name, provider_company_name, health')
+        .eq('company_id', companyId)
+        .eq('status', 'active'),
+      supabase
+        .from('payment_feed_connections')
+        .select('provider_name, merchant_name, status, health')
+        .eq('company_id', companyId)
+        .in('status', ['active', 'reconnect_required']),
+    ]).then(([bank, skv, peppol, mail, pos, spend, paymentFeeds]) => {
       if (cancelled) return
       // A failed read (rejected, or an error with no rows) is unknown: the row
       // must not offer Koppla to a company whose bank may be connected.
@@ -323,6 +330,27 @@ export function ConnectionsSettingsContent() {
           return {
             label: venues.length === 1 ? `${venues[0].venue_name} (${venues[0].provider_name})` : venues.map((v) => v.venue_name).join(', '),
             attention: venues.some((v) => v.health === 'action_required'),
+          }
+        })(),
+        spend: (() => {
+          // A failed read is unknown, as for the bank: the row must not offer Koppla to a company that may be connected.
+          if (spend.status !== 'fulfilled' || spend.value.error) return 'unknown' as const
+          const rows = (spend.value.data ?? []) as Array<{ provider_name: string; provider_company_name: string | null; health: string }>
+          if (rows.length === 0) return null
+          return {
+            label: rows.map((r) => (r.provider_company_name ? `${r.provider_name} (${r.provider_company_name})` : r.provider_name)).join(', '),
+            attention: rows.some((r) => r.health === 'action_required'),
+          }
+        })(),
+        paymentFeeds: (() => {
+          // A failed read is unknown, as for the bank: the row must not offer Koppla to a company that may be connected.
+          if (paymentFeeds.status !== 'fulfilled' || paymentFeeds.value.error) return 'unknown' as const
+          const rows = (paymentFeeds.value.data ?? []) as Array<{ provider_name: string; merchant_name: string | null; status: string; health: string }>
+          if (rows.length === 0) return null
+          return {
+            label: rows.map((r) => (r.merchant_name ? `${r.provider_name} (${r.merchant_name})` : r.provider_name)).join(', '),
+            provider: rows[0].provider_name,
+            attention: rows.some((r) => r.status === 'reconnect_required' || r.health === 'action_required'),
           }
         })(),
       })
@@ -391,7 +419,54 @@ export function ConnectionsSettingsContent() {
     }
   }, [companyId])
 
+  // Kortköp is offered once Accounted Connect lists a spend provider for this
+  // company (the switch-on lives there, with the provider's credentials); a
+  // company that already has a connection keeps the row whatever Connect says.
+  const [spendOffered, setSpendOffered] = useState(false)
+  useEffect(() => {
+    if (!companyId) return
+    let cancelled = false
+    fetch('/api/spend/providers')
+      .then(async (res) => {
+        const json = (await res.json()) as { data?: { providers?: unknown[] } }
+        if (!cancelled) setSpendOffered(res.ok && (json.data?.providers?.length ?? 0) > 0)
+      })
+      .catch(() => {
+        if (!cancelled) setSpendOffered(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [companyId])
+
+  // Betaltjänster is offered once Accounted Connect lists a payment provider
+  // for this company; a company that already has a connection keeps the row
+  // whatever Connect says. The names say which, so a person sees theirs here.
+  const [paymentFeedsOffered, setPaymentFeedsOffered] = useState<string[]>([])
+  useEffect(() => {
+    if (!companyId) return
+    let cancelled = false
+    fetch('/api/webshop-orders/payment-feeds/providers')
+      .then(async (res) => {
+        const json = (await res.json()) as { data?: { providers?: Array<{ displayName: string }> } }
+        if (!cancelled) setPaymentFeedsOffered(res.ok ? (json.data?.providers ?? []).map((p) => p.displayName) : [])
+      })
+      .catch(() => {
+        if (!cancelled) setPaymentFeedsOffered([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [companyId])
+
   const bankLogo = bankLogoUrl(status?.bankName)
+  // The connected provider's mark; before that, the offered one's while there is only one to choose.
+  const paymentFeedsMarkName =
+    status?.paymentFeeds && status.paymentFeeds !== 'unknown'
+      ? status.paymentFeeds.provider
+      : paymentFeedsOffered.length === 1
+        ? paymentFeedsOffered[0]
+        : null
 
   function row(opts: {
     logo: React.ReactNode
@@ -520,7 +595,7 @@ export function ConnectionsSettingsContent() {
             <Button
               disabled={!canWrite}
               title={lockedTitle}
-              onClick={() => bankFlow.open('switch', { bank: { bic: '', name: connection.bank_name ?? '' }, replaceConnectionId: connection.id, deadline: switchDeadline })}
+              onClick={() => bankFlow.open('switch', { bank: { bic: '', name: connection.bank_name ?? '' }, replaceConnectionId: connection.id, context: replacedAccountContext(connection, soleTrader), deadline: switchDeadline })}
             >
               {t('switch_connection')}
             </Button>
@@ -637,7 +712,7 @@ export function ConnectionsSettingsContent() {
             })}
           {hasSkatteverket &&
             row({
-              logo: <BuildingLibraryIcon className="h-4 w-4 text-foreground" aria-hidden="true" />,
+              logo: <ImgLogo src="/logos/skatteverket_color.svg" />,
               name: t('skatteverket'),
               help: t('skatteverket_help'),
               state: status
@@ -722,7 +797,7 @@ export function ConnectionsSettingsContent() {
                   )}
                 </Button>
                 <Button variant="outline" asChild>
-                  <Link href="/e/general/invoice-inbox">{t('open')}</Link>
+                  <Link href={inboxPageHref}>{t('open')}</Link>
                 </Button>
               </SettingsRowEnd>
             </SettingsRow>
@@ -732,7 +807,7 @@ export function ConnectionsSettingsContent() {
               name: t('inbox_address'),
               help: t('inbox_address_help'),
               state: t('inbox_address_off'),
-              href: '/e/general/invoice-inbox',
+              href: inboxPageHref,
               connected: false,
             })
           ))}
@@ -764,7 +839,7 @@ export function ConnectionsSettingsContent() {
           })}
         {/* Connected here, in the row: Kivra and Billo have no settings page of their own. */}
         {offersBillo && <BilloRow {...digitalMailboxes.rowProps('billo')} Row={DigitalMailboxConnectionRow} connectVariant="outline" />}
-        {offersKivra && <KivraRow {...digitalMailboxes.rowProps('kivra')} Row={DigitalMailboxConnectionRow} connectVariant="outline" />}
+        {offersKivra && <KivraRow {...digitalMailboxes.rowProps('kivra')} Row={DigitalMailboxConnectionRow} connectVariant="outline" refusalInRow />}
       </SettingsGroup>
 
       {!isSandbox || hasStripe || hasShopify || hasWooCommerce || hasZettle || showCollections ? (
@@ -779,6 +854,45 @@ export function ConnectionsSettingsContent() {
               href: '/settings/pos',
               connected: status ? status.pos !== null : null,
               attention: status?.pos?.attention ?? false,
+            })}
+          {/* Kortköp: core, not an extension (provider code lives in Accounted Connect). */}
+          {!isSandbox &&
+            (spendOffered || (status?.spend && status.spend !== 'unknown')) &&
+            row({
+              logo: <CreditCardIcon className="h-4 w-4 text-muted-foreground" aria-hidden="true" />,
+              name: t('spend'),
+              help: t('spend_help'),
+              state:
+                status?.spend && status.spend !== 'unknown'
+                  ? status.spend.attention
+                    ? t('spend_state_attention', { provider: status.spend.label })
+                    : status.spend.label
+                  : null,
+              href: '/settings/spend',
+              // Unknown while the connections cannot be read: Öppna, never Koppla.
+              connected: status && status.spend !== 'unknown' ? status.spend !== null : null,
+              attention: status?.spend && status.spend !== 'unknown' ? status.spend.attention : false,
+            })}
+          {/* Betaltjänster: core, not an extension (provider code lives in Accounted Connect). */}
+          {!isSandbox &&
+            (paymentFeedsOffered.length > 0 || (status?.paymentFeeds && status.paymentFeeds !== 'unknown')) &&
+            row({
+              logo: <PaymentProviderMark name={paymentFeedsMarkName} />,
+              name: t('payment_feeds'),
+              help:
+                paymentFeedsOffered.length > 0
+                  ? t('payment_feeds_help_named', { providers: new Intl.ListFormat(locale, { type: 'conjunction' }).format(paymentFeedsOffered) })
+                  : t('payment_feeds_help'),
+              state:
+                status?.paymentFeeds && status.paymentFeeds !== 'unknown'
+                  ? status.paymentFeeds.attention
+                    ? t('payment_feeds_state_attention', { provider: status.paymentFeeds.label })
+                    : status.paymentFeeds.label
+                  : null,
+              href: '/settings/payment-feeds',
+              // Unknown while the connections cannot be read: Öppna, never Koppla.
+              connected: status && status.paymentFeeds !== 'unknown' ? status.paymentFeeds !== null : null,
+              attention: status?.paymentFeeds && status.paymentFeeds !== 'unknown' ? status.paymentFeeds.attention : false,
             })}
           {showCollections &&
             row({

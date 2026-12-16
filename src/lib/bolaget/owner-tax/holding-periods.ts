@@ -19,7 +19,7 @@
  * stops there: the shares not traced by then count as held all year, and
  * `renumbered` says so. Pure: no I/O.
  */
-import { compareEvents, voidedEventIds } from '../register-state'
+import { compareEvents, eventDay, voidedEventIds } from '../register-state'
 import type { HoldingRange, ShareEvent, TransferReason } from '../types'
 
 /** Entries that start a new holding for the receiver. */
@@ -110,7 +110,7 @@ export function holdingPeriodsInYear(args: {
       } else if (e.kind === 'overlatelse' && e.from_party_id && e.transfer_reason && CONTINUITY_REASONS.includes(e.transfer_reason)) {
         next.push({ ...inside, party: e.from_party_id })
       } else {
-        const day = e.occurred_on && e.occurred_on < e.event_date ? e.occurred_on : e.event_date
+        const day = eventDay(e)
         add(day > yearStart ? day : yearStart, n)
       }
     }
@@ -122,4 +122,34 @@ export function holdingPeriodsInYear(args: {
     periods: [...byFrom.entries()].map(([from, shares]) => ({ shares, from })).sort((a, b) => a.from.localeCompare(b.from)),
     renumbered,
   }
+}
+
+/** Shares that left the owner by a transfer (överlåtelse) to someone else, from the aktiebok. */
+export interface TransferOut {
+  /** The day it happened (eventDay). */
+  date: string
+  shares: number
+  reason: TransferReason | null
+  /** The price the aktiebok gives for the transfer, when it gives one. */
+  price_total: number | null
+}
+
+/**
+ * The owner's transfers of shares to someone else in `year`, by the day
+ * each happened, earliest first: the K10 of that year has a gränsbelopp
+ * for the transferred shares (p. 1.5 or 2.5) and, for a sale, section C.
+ */
+export function transfersOutInYear(args: { partyId: string; events: readonly ShareEvent[]; year: number }): TransferOut[] {
+  const yearStart = `${args.year}-01-01`
+  const yearEnd = `${args.year}-12-31`
+  const voided = voidedEventIds(args.events)
+  const out: TransferOut[] = []
+  for (const e of args.events) {
+    if (e.kind !== 'overlatelse' || voided.has(e.id) || e.from_party_id !== args.partyId || e.to_party_id === args.partyId) continue
+    if (e.range_start === null || e.range_end === null) continue
+    const date = eventDay(e)
+    if (date < yearStart || date > yearEnd) continue
+    out.push({ date, shares: e.range_end - e.range_start + 1, reason: e.transfer_reason, price_total: e.price_total })
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date))
 }

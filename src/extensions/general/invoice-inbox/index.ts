@@ -31,7 +31,8 @@ import { readingRetryOf } from './lib/provider-retry'
 import { readInboxPairings, type ListedItem } from '@/lib/operations/inbox-pairings'
 import { sameInvoiceItems, type SameInvoiceItem } from '@/lib/inkorg/same-invoice'
 import { readSameFileOnEntry, type SameFileOnEntry } from '@/lib/inkorg/same-file'
-import { readInboxBankMatch, readInboxBankMatches, type BankMatch, type BankMatchItemRow } from '@/lib/documents/inbox-bank-match'
+import { readInboxBankMatch, readInboxBankMatches, storedNoMatchReason, type BankMatch, type BankMatchItemRow } from '@/lib/documents/inbox-bank-match'
+import { NO_ATTACHMENTS_ERROR, rejectedTypeError } from '@/lib/documents/inbox-error-text'
 import { readCardKnown, readCardOf, readKnownCards } from '@/lib/documents/bank-match/known-cards'
 import type { ReadingItemRow } from '@/lib/documents/reading/resolve'
 import type { DocumentReading } from '@/lib/documents/reading/types'
@@ -62,6 +63,7 @@ import {
   verifyInboundWebhook,
   fetchReceivingEmail,
   fetchInboundAttachment,
+  inboundRecipients,
   extractSharedRecipientsForDomain,
   groupSharedRecipientsByInbox,
   resolveKindHintForTags,
@@ -85,7 +87,10 @@ import {
   composeInboxAddress,
 } from './lib/inbox-provisioning'
 import { inboxAddressCarriesName } from '@/lib/documents/inbox-address'
+import { hasSIEFileExtension } from '@/lib/import/sie-file-extensions'
+import { declaredDocumentType } from '@/lib/documents/upload-types'
 import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { toError } from '@/lib/errors/to-error'
 import { roundOre } from '@/lib/money'
 import { CreateSupplierInvoiceSchema, BookInboxItemDirectlySchema, DashboardBulkBookInboxSchema } from '@/lib/api/schemas'
 import { bulkBookMatchedInboxItems } from '@/lib/transactions/categorize-core'
@@ -96,7 +101,7 @@ import { CAPABILITY } from '@/lib/entitlements/keys'
 import { evaluateMappingRules } from '@/lib/bookkeeping/mapping-engine'
 import { resolveSekAmountOrNull } from '@/lib/bookkeeping/currency-utils'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { chunk } from '@/lib/utils'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
 import { buildFallbackKonteringLines } from './lib/fallback-kontering'
 import { buildTransactionEntryLines } from '@/lib/bookkeeping/transaction-entries'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
@@ -125,6 +130,7 @@ import { carriedPersonFields, keepPersonChoices } from '@/lib/documents/person-c
 import { mirrorCorrectedReadingToDocument } from '@/lib/documents/reading-correction'
 import { resolveInboxKind, type InboxKindSource } from '@/lib/documents/inbox-kind'
 import { resolveInboxCreditTarget } from '@/lib/supplier-invoices/credit-target'
+import { canRegisterOwnCredit } from '@/lib/invoices/supplier-credit-setoff/book'
 import { releasedEntries } from '@/lib/supplier-invoices/released-underlag'
 import { resolvePortal } from '@/lib/receipt-hunt/company-portals'
 import { readCompanyPortals } from '@/lib/receipt-hunt/company-portals-read'
@@ -137,7 +143,14 @@ import {
 import { checkInboxUploadRateLimit, type InboxLimitResult } from '@/lib/rate-limits/inbox'
 import type { InvoiceExtractionResult } from '@/types'
 
+/** Documents downloaded and extracted per mail. */
 const MAX_ATTACHMENTS_PER_EMAIL = 20
+/**
+ * Parts looked at per mail, signature images included. They cost no download,
+ * but each leaves an outcome in the mail's history event, so a mail of
+ * thousands of tiny images is bounded here.
+ */
+const MAX_PARTS_PER_EMAIL = 100
 
 /** POST /inbox/rotate: an empty body rotates; keep_previous renames. */
 const RotateInboxSchema = z.object({ keep_previous: z.boolean().optional() }).strict()
@@ -213,43 +226,43 @@ async function findInboxItemForDocument(
 }
 
 /**
- * Map a failure in the signed-upload steps to the error envelope. Coded
- * failures get their own status and copy: a viewer-role member's 42501 on
- * the document insert (the storage policy admits the bytes on membership
- * alone), an expired or never-written reservation, and the document
- * service's content verdicts (empty object, over the cap, bytes that are
- * not the declared type; that last one carries its authored Swedish
- * sentence as `messageSv`). Everything else lands on INBOX_UPLOAD_FAILED
- * with the registry copy: the raw message goes to the log only.
+ * Map a failed upload to the error envelope: the multipart upload and both
+ * signed-upload steps. Coded failures get their own status and copy: a
+ * viewer-role member's 42501 on the document insert (the storage policy
+ * admits the bytes on membership alone), an expired or never-written
+ * reservation, and the document service's content verdicts (empty object,
+ * over the cap, bytes that are not the declared type; from a signed upload
+ * that last one carries its authored Swedish sentence as `messageSv`).
+ * Everything else lands on INBOX_UPLOAD_FAILED with the registry copy: the
+ * raw message goes to the log only. Only a fault of ours (a 5xx) is logged
+ * as an error; a refusal of the person's own file or role is a 4xx, which
+ * errorResponseFromCode logs as a warning.
  */
-function signedUploadFailureResponse(
+function uploadFailureResponse(
   error: unknown,
   ctx: ExtensionContext,
-  step: 'upload/create' | 'upload/complete',
+  step: 'upload' | 'upload/create' | 'upload/complete',
 ): NextResponse {
   const reason = error instanceof Error ? error.message : String(error)
-  ctx.log.error(`[invoice-inbox/${step}] Failed`, error)
   const coded = (typeof error === 'object' && error !== null ? error : {}) as {
     code?: unknown
     messageSv?: unknown
   }
   const code = typeof coded.code === 'string' ? coded.code : null
-  if (code === '42501') {
-    return errorResponseFromCode('INBOX_UPLOAD_NOT_PERMITTED', ctx.log, {
-      requestId: ctx.requestId,
-      reason,
-    })
-  }
-  if (code && hasErrorEntry(code)) {
-    return errorResponseFromCode(code, ctx.log, {
-      requestId: ctx.requestId,
-      reason,
-      ...(typeof coded.messageSv === 'string' && coded.messageSv.trim()
-        ? { messageSv: coded.messageSv }
-        : {}),
-    })
-  }
-  return errorResponseFromCode('INBOX_UPLOAD_FAILED', ctx.log, { requestId: ctx.requestId, reason })
+  const response =
+    code === '42501'
+      ? errorResponseFromCode('INBOX_UPLOAD_NOT_PERMITTED', ctx.log, { requestId: ctx.requestId, reason })
+      : code && hasErrorEntry(code)
+        ? errorResponseFromCode(code, ctx.log, {
+            requestId: ctx.requestId,
+            reason,
+            ...(typeof coded.messageSv === 'string' && coded.messageSv.trim()
+              ? { messageSv: coded.messageSv }
+              : {}),
+          })
+        : errorResponseFromCode('INBOX_UPLOAD_FAILED', ctx.log, { requestId: ctx.requestId, reason })
+  if (response.status >= 500) ctx.log.error(`[invoice-inbox/${step}] Failed`, error)
+  return response
 }
 
 // ── Admin/owner check helper ──────────────────────────────────
@@ -334,8 +347,8 @@ export const invoiceInboxExtension: Extension = {
           )
         }
 
-        const formData = await request.formData()
-        const file = formData.get('file') as File | null
+        const formData = await request.formData().catch(() => null) // unreadable multipart has no file: the 400 below
+        const file = formData?.get('file') as File | null
 
         if (!file) return errorResponseFromCode('INBOX_UPLOAD_NO_FILE', ctx.log)
         if (file.size > MAX_FILE_SIZE) {
@@ -378,22 +391,9 @@ export const invoiceInboxExtension: Extension = {
           })
           return NextResponse.json({ data: result })
         } catch (error) {
-          console.error('[invoice-inbox/upload] Failed:', error)
-          // Pass the thrown message through: the document service raises its
-          // user-facing failures (magic-byte mismatch, corrupt content) in
-          // Swedish, and getErrorMessage substitutes the registry copy for
-          // this code when the message is internal English.
-          const message = error instanceof Error && error.message.trim() ? error.message : null
-          return NextResponse.json(
-            {
-              error: {
-                code: 'INBOX_UPLOAD_FAILED',
-                message: message ?? 'Uppladdningen misslyckades. Försök igen.',
-                message_en: message ?? 'Upload failed.',
-              },
-            },
-            { status: 500 }
-          )
+          // A file whose bytes are not the type it claims is the person's,
+          // a 400 (DOC_UPLOAD_INVALID_CONTENT), not a failure of ours.
+          return uploadFailureResponse(error, ctx, 'upload')
         }
       },
     },
@@ -474,7 +474,7 @@ export const invoiceInboxExtension: Extension = {
             },
           })
         } catch (error) {
-          return signedUploadFailureResponse(error, ctx, 'upload/create')
+          return uploadFailureResponse(error, ctx, 'upload/create')
         }
       },
     },
@@ -543,7 +543,7 @@ export const invoiceInboxExtension: Extension = {
           })
           return NextResponse.json({ data: result })
         } catch (error) {
-          return signedUploadFailureResponse(error, ctx, 'upload/complete')
+          return uploadFailureResponse(error, ctx, 'upload/complete')
         }
       },
     },
@@ -593,6 +593,7 @@ export const invoiceInboxExtension: Extension = {
             data = page ?? []
           }
         } catch (error) {
+          ctx.log.error('inbox list read failed', toError(error))
           return NextResponse.json({ error: (error as { message?: string }).message ?? String(error) }, { status: 500 })
         }
 
@@ -610,18 +611,6 @@ export const invoiceInboxExtension: Extension = {
           created_at: string
         }
         const rows = ((data ?? []) as ItemRow[]).map(withDocumentHold)
-        const bookedState = await resolveInboxBookedState(ctx.supabase, ctx.companyId, rows)
-
-        // Match on arrival, for the whole list in a few reads (never one per
-        // item): the bank row each open item looks already paid by, checked
-        // again now, as the detail read below does. Read from the rows as
-        // stored, before the document's reading stands in.
-        let bankMatches = new Map<string, BankMatch>()
-        try {
-          bankMatches = await readInboxBankMatches(ctx.supabase, ctx.companyId, rows as unknown as BankMatchItemRow[])
-        } catch (err) {
-          extensionLog.warn('inbox list bank match read failed', { err: err instanceof Error ? err.message : String(err) })
-        }
 
         // Items filed before match on arrival existed (or whose bank rows
         // came before it) were never checked: the newest few are checked
@@ -638,14 +627,6 @@ export const invoiceInboxExtension: Extension = {
           }
         }
 
-        const items = rows.map((r) => ({
-          ...r,
-          matched_transaction_journal_entry_id: bookedState.get(r.id)?.journalEntryId ?? null,
-          underlag_status: bookedState.get(r.id)?.underlag ?? null,
-          bank_match: bankMatches.get(r.id) ?? null,
-          reading_retry: null as ReadingRetry | null,
-        }))
-
         // A receipt dropped into Dokument is routed here the moment the
         // classifier types it, before its reading has landed: the item was
         // created with none and stayed "Inte AI-tolkad" although the document
@@ -657,29 +638,52 @@ export const invoiceInboxExtension: Extension = {
         // (failed:provider_unavailable), reading_retry says whether the sweep
         // reads it again, so the Inkorg shows an outage as one instead of as
         // a document nobody read (2026-10-26).
-        const unread = items
+        const unread = rows
           .filter(
-            (i) =>
-              i.document_id &&
-              (i.extracted_data == null ||
-                (i.extraction_skipped !== true &&
-                  !i.created_supplier_invoice_id &&
-                  !i.created_journal_entry_id &&
-                  nothingRead(i.extracted_data as unknown as InkorgItem['extracted_data']))),
+            (r) =>
+              r.document_id &&
+              (r.extracted_data == null ||
+                (r.extraction_skipped !== true &&
+                  !r.created_supplier_invoice_id &&
+                  !r.created_journal_entry_id &&
+                  nothingRead(r.extracted_data as unknown as InkorgItem['extracted_data']))),
           )
-          .map((i) => i.document_id as string)
-        if (unread.length > 0) {
+          .map((r) => r.document_id as string)
+
+        // The reads that need only the rows as stored, at once.
+        const [bookedState, bankMatches, documents] = await Promise.all([
+          resolveInboxBookedState(ctx.supabase, ctx.companyId, rows),
+          // Match on arrival, for the whole list in a few reads (never one per
+          // item): the bank row each open item looks already paid by, checked
+          // again now, as the detail read below does. Read from the rows as
+          // stored, before the document's reading stands in.
+          readInboxBankMatches(ctx.supabase, ctx.companyId, rows as unknown as BankMatchItemRow[]).catch((err) => {
+            extensionLog.warn('inbox list bank match read failed', { err: err instanceof Error ? err.message : String(err) })
+            return new Map<string, BankMatch>()
+          }),
           // In slices: the list is no longer capped, so the id list is not either.
-          const docs: Array<{ id: string; extracted_data: Record<string, unknown> | null; extraction_model: string | null }> = []
-          for (const ids of chunk(unread, 200)) {
-            const { data: part, error: docsError } = await ctx.supabase.from('document_attachments').select('id, extracted_data, extraction_model').in('id', ids)
-            if (docsError) return NextResponse.json({ error: docsError.message }, { status: 500 })
-            docs.push(...((part ?? []) as typeof docs))
-          }
+          readInSlices<{ id: string; extracted_data: Record<string, unknown> | null; extraction_model: string | null }>(unread, (ids) =>
+            ctx.supabase.from('document_attachments').select('id, extracted_data, extraction_model').in('id', ids),
+          ),
+        ])
+        if (documents.error) {
+          ctx.log.error('inbox document readings read failed', toError(documents.error))
+          return NextResponse.json({ error: documents.error.message }, { status: 500 })
+        }
+
+        const items = rows.map((r) => ({
+          ...r,
+          matched_transaction_journal_entry_id: bookedState.get(r.id)?.journalEntryId ?? null,
+          underlag_status: bookedState.get(r.id)?.underlag ?? null,
+          bank_match: bankMatches.get(r.id) ?? null,
+          reading_retry: null as ReadingRetry | null,
+        }))
+
+        if (unread.length > 0) {
           const readingOf = new Map(
-            docs.filter((d) => d.extracted_data).map((d) => [d.id, d.extracted_data]),
+            documents.data.filter((d) => d.extracted_data).map((d) => [d.id, d.extracted_data]),
           )
-          const stampOf = new Map(docs.map((d) => [d.id, d.extraction_model]))
+          const stampOf = new Map(documents.data.map((d) => [d.id, d.extraction_model]))
           const now = Date.now()
           for (const item of items) {
             if (!item.document_id) continue
@@ -691,44 +695,40 @@ export const invoiceInboxExtension: Extension = {
           }
         }
 
-        // The vendor's own icon, when the logo cron stored one (lib/vendor-logos): resolved from
-        // the supplier as read and the sender, served from our bucket. No icon is no logo_url.
-        const logos = await vendorLogoUrls(
-          items.map((i) => {
-            const supplier = (i.extracted_data as { supplier?: { name?: unknown } } | null)?.supplier?.name
-            const row = i as { email_from?: string | null; email_subject?: string | null }
-            return {
-              key: i.id,
-              name: (typeof supplier === 'string' && supplier.trim()) || row.email_subject || null,
-              emails: [row.email_from],
-            }
+        // The reads that need the documents' readings standing in, at once.
+        const [logos, pairings, knownCards] = await Promise.all([
+          // The vendor's own icon, when the logo cron stored one (lib/vendor-logos): resolved from
+          // the supplier as read and the sender, served from our bucket. No icon is no logo_url.
+          vendorLogoUrls(
+            items.map((i) => {
+              const supplier = (i.extracted_data as { supplier?: { name?: unknown } } | null)?.supplier?.name
+              const row = i as { email_from?: string | null; email_subject?: string | null }
+              return {
+                key: i.id,
+                name: (typeof supplier === 'string' && supplier.trim()) || row.email_subject || null,
+                emails: [row.email_from],
+              }
+            }),
+          ),
+          // An invoice and its receipt from the same arrival are one purchase
+          // (lib/inkorg/pairs.ts): each row says which one it came with. An
+          // invoice registered and still unpaid keeps its receipt with it, and
+          // an open half whose other half is booked already is that booking's
+          // companion, with its verifikat (lib/operations/inbox-pairings.ts).
+          // A pairing that cannot be read is none: the rows stand alone.
+          readInboxPairings(ctx.supabase, ctx.companyId, items as unknown as ListedItem[]).catch((err) => {
+            extensionLog.warn('inbox list pairing read failed', { err: err instanceof Error ? err.message : String(err) })
+            return new Map<string, InboxPairing>()
           }),
-        )
-
-        // An invoice and its receipt from the same arrival are one purchase
-        // (lib/inkorg/pairs.ts): each row says which one it came with, read
-        // after the documents' readings stand in. An invoice registered and
-        // still unpaid keeps its receipt with it, and an open half whose
-        // other half is booked already is that booking's companion, with its
-        // verifikat (lib/operations/inbox-pairings.ts). A pairing that cannot
-        // be read is none: the rows stand alone.
-        let pairings = new Map<string, InboxPairing>()
-        try {
-          pairings = await readInboxPairings(ctx.supabase, ctx.companyId, items as unknown as ListedItem[])
-        } catch (err) {
-          extensionLog.warn('inbox list pairing read failed', { err: err instanceof Error ? err.message : String(err) })
-        }
-
-        // A card number read off a receipt is a reading, not a fact (crm#1534):
-        // each row says whether it is one of the company's own cards, after
-        // the documents' readings stand in. A check that cannot be read is
-        // none known: the number shows as read.
-        let knownCards = new Set<string>()
-        try {
-          knownCards = await readKnownCards(ctx.supabase, ctx.companyId, items.map((i) => readCardOf(i.extracted_data)))
-        } catch (err) {
-          extensionLog.warn('inbox list known cards read failed', { err: err instanceof Error ? err.message : String(err) })
-        }
+          // A card number read off a receipt is a reading, not a fact
+          // (crm#1534): each row says whether it is one of the company's own
+          // cards. A check that cannot be read is none known: the number shows
+          // as read.
+          readKnownCards(ctx.supabase, ctx.companyId, items.map((i) => readCardOf(i.extracted_data))).catch((err) => {
+            extensionLog.warn('inbox list known cards read failed', { err: err instanceof Error ? err.message : String(err) })
+            return new Set<string>()
+          }),
+        ])
 
         // A multi-page paper invoice photographed a page at a time is one
         // item per page: each open row names the others read as the same
@@ -804,7 +804,8 @@ export const invoiceInboxExtension: Extension = {
           return NextResponse.json({ data: { is_credit_note: false, credit_target: null } })
         }
         const creditTarget = await resolveInboxCreditTarget(ctx.supabase, ctx.companyId, row)
-        return NextResponse.json({ data: { is_credit_note: true, credit_target: creditTarget } })
+        const registersOwn = await canRegisterOwnCredit(ctx.supabase, ctx.companyId, row.extracted_data)
+        return NextResponse.json({ data: { is_credit_note: true, credit_target: creditTarget, registers_own: registersOwn } })
       },
     },
 
@@ -817,15 +818,22 @@ export const invoiceInboxExtension: Extension = {
         const id = url.searchParams.get('_id')
         if (!id) return NextResponse.json({ error: 'Missing id' }, { status: 400 })
 
+        // maybeSingle: an id that names no item of the company reads as no
+        // row, where .single() made it an error answered as a 500.
         const { data: stored, error } = await ctx.supabase
           .from('invoice_inbox_items')
           .select(`*, ${INBOX_ITEM_DOCUMENT_HOLD}`)
           .eq('id', id)
           .eq('company_id', ctx.companyId)
-          .single()
+          .maybeSingle()
 
-        if (error) return NextResponse.json({ error: error.message }, { status: 500 })
-        if (!stored) return NextResponse.json({ error: 'Not found' }, { status: 404 })
+        // 22P02: an id that is not a UUID, which Postgres refuses as one,
+        // names no item either.
+        if (error && error.code !== '22P02') {
+          ctx.log.error('inbox item read failed', toError(error))
+          return NextResponse.json({ error: error.message }, { status: 500 })
+        }
+        if (!stored) return sessionFailureResponse({ ok: false, code: 'INBOX_ITEM_NOT_FOUND' }, extensionLog, ctx.requestId ?? '')
         const data = withDocumentHold(stored as unknown as DocumentHoldRow) as Record<string, unknown>
 
         // Same enrichment as the list: the detail rail must not offer to
@@ -851,7 +859,7 @@ export const invoiceInboxExtension: Extension = {
           try {
             documentReading = await loadDocumentReading(ctx.supabase, ctx.companyId, { item: { ...(data as unknown as ReadingItemRow) } }, peppolReader)
           } catch (err) {
-            extensionLog.warn('inbox item reading failed', { inboxItemId: id, err: err instanceof Error ? err.message : String(err) })
+            extensionLog.error('inbox item reading failed', toError(err), { inboxItemId: id })
             return NextResponse.json({ error: 'Kunde inte läsa underlagets fält' }, { status: 500 })
           }
         }
@@ -867,7 +875,7 @@ export const invoiceInboxExtension: Extension = {
           if (checked.includes(id)) {
             const { data: fresh } = await ctx.supabase
               .from('invoice_inbox_items')
-              .select('bank_match_transaction_id, bank_match_basis, bank_match_evidence_level, bank_match_checked_at, bank_match_source_key')
+              .select('bank_match_transaction_id, bank_match_basis, bank_match_evidence_level, bank_match_checked_at, bank_match_source_key, bank_match_no_match_reason')
               .eq('id', id)
               .eq('company_id', ctx.companyId)
               .maybeSingle()
@@ -881,6 +889,9 @@ export const invoiceInboxExtension: Extension = {
         } catch (err) {
           extensionLog.warn('inbox item bank match read failed', { inboxItemId: id, err: err instanceof Error ? err.message : String(err) })
         }
+        // Why the bank check found none, while that still holds (the stored
+        // column alone may be stale): read from the row as stored, too.
+        const noMatchReason = bankMatch ? null : storedNoMatchReason({ ...(data as unknown as BankMatchItemRow) })
 
         // The same file on a posted verifikat already (lib/inkorg/same-file.ts):
         // the focus view offers to take this copy out. Only for an item still
@@ -940,6 +951,7 @@ export const invoiceInboxExtension: Extension = {
             purchase_category_alternatives: purchaseCategory.alternatives,
             account_by_words: accountByWords,
             bank_match: bankMatch,
+            bank_match_no_match_reason: noMatchReason,
             same_file_on_entry: sameFileOnEntry,
             ...(documentReading ? { reading: documentReading } : {}),
           },
@@ -1209,6 +1221,7 @@ export const invoiceInboxExtension: Extension = {
                 .eq('company_id', ctx.companyId)
 
           if (updateError) {
+            ctx.log.error('inbox item extraction save failed', toError(updateError))
             return NextResponse.json({ error: updateError.message }, { status: 500 })
           }
 
@@ -1294,6 +1307,7 @@ export const invoiceInboxExtension: Extension = {
             },
           })
         } catch (err) {
+          ctx.log.error('inbox address read failed', toError(err))
           return NextResponse.json(
             { error: err instanceof Error ? err.message : 'Failed to load inbox' },
             { status: 500 }
@@ -1444,7 +1458,7 @@ export const invoiceInboxExtension: Extension = {
         let sharedInboxStatus: string | null = null
         let localPart: string | null = null
 
-        const sharedRecipients = extractSharedRecipientsForDomain(to, domain)
+        const sharedRecipients = extractSharedRecipientsForDomain(inboundRecipients(event.data), domain)
         for (const group of groupSharedRecipientsByInbox(sharedRecipients)) {
           localPart ??= group.localPart
           const { data: inbox } = await serviceSupabase
@@ -1493,7 +1507,15 @@ export const invoiceInboxExtension: Extension = {
           if (sharedInboxStatus && sharedInboxStatus !== 'active') {
             return NextResponse.json({ error: 'Address no longer active' }, { status: 410 })
           }
-          console.warn('[invoice-inbox/inbound] No recipient matched', { to, domain })
+          // Counts for the other fields: enough to tell a mail that named no
+          // inbox from one whose delivery address Resend did not list.
+          console.warn('[invoice-inbox/inbound] No recipient matched', {
+            to,
+            domain,
+            cc: event.data.cc?.length ?? 0,
+            bcc: event.data.bcc?.length ?? 0,
+            receivedFor: event.data.received_for?.length ?? 0,
+          })
           return NextResponse.json(
             { error: localPart ? 'Address not found' : 'No matching recipient' },
             { status: 404 }
@@ -1527,12 +1549,14 @@ export const invoiceInboxExtension: Extension = {
         const bodyText = fullEmail.text ?? null
         const rawAttachments = fullEmail.attachments ?? []
 
-        // Per-email attachment cap. 20 covers any legitimate batched
+        // Per-email caps. 20 documents covers any legitimate batched
         // supplier email; an attacker stuffing 500 PDFs into one message
-        // gets truncated and a single history event records the drop.
+        // gets truncated and a single history event records the drop. The
+        // document cap is applied after the signature images below are set
+        // aside: they are never downloaded, and counting them let a mail's
+        // logos push its last receipts past the cap.
         const totalAttachments = rawAttachments.length
-        const attachments = rawAttachments.slice(0, MAX_ATTACHMENTS_PER_EMAIL)
-        const truncatedCount = totalAttachments - attachments.length
+        const attachments = rawAttachments.slice(0, MAX_PARTS_PER_EMAIL)
 
         // Signature-sized inline images (logos, tracking pixels, mail-client
         // decorations) are never underlag on their own (#2751). Resend lists
@@ -1562,7 +1586,11 @@ export const invoiceInboxExtension: Extension = {
         const isSignature = (att: (typeof attachments)[number]) =>
           isSignatureImage({ ...att, embedded: embeddedIds.has(normaliseContentId(att.content_id)) })
         const signatureImages = attachments.filter(isSignature)
-        const documentAttachments = attachments.filter((att) => !isSignature(att))
+        const documentAttachments = attachments
+          .filter((att) => !isSignature(att))
+          .slice(0, MAX_ATTACHMENTS_PER_EMAIL)
+        const processedCount = signatureImages.length + documentAttachments.length
+        const truncatedCount = totalAttachments - processedCount
 
         // The body rendering does not depend on the receiving inbox: one mail
         // addressed to several inboxes renders once.
@@ -1583,7 +1611,14 @@ export const invoiceInboxExtension: Extension = {
             { requireSubstantive: signatureImages.length > 0 },
           ))
 
-        type AttachmentResult = { attachment_id: string; inbox_item_id?: string; error?: string; duplicate?: boolean }
+        type AttachmentResult = {
+          attachment_id: string
+          inbox_item_id?: string
+          /** The proposal an SIE file became, in Att godkänna; it has no inbox item. */
+          pending_operation_id?: string
+          error?: string
+          duplicate?: boolean
+        }
         /**
          * What became of one attachment, for the mail's history event. Codes
          * only: the free-text error and the filename stay out of
@@ -1591,14 +1626,19 @@ export const invoiceInboxExtension: Extension = {
          * 'ignored' is a signature image, or a text/plain part or a part the
          * mail carries for its own sake (an invite, a mail signature) next to
          * other parts (reason says which): never downloaded, never a row.
+         * 'proposed' is an SIE file whose verifikat wait in Att godkänna.
+         * 'filed' with reason 'already_on_verifikat' is a file the company had
+         * on a verifikat before, outside the inbox: its item is booked at
+         * birth, so only the mail's history can name it.
          */
         type AttachmentOutcome = {
           id: string
-          outcome: 'filed' | 'duplicate' | 'rejected' | 'failed' | 'ignored'
+          outcome: 'filed' | 'proposed' | 'duplicate' | 'rejected' | 'failed' | 'ignored'
           inbox_item_id?: string
+          pending_operation_id?: string
           reason?: string
           mime?: string
-          /** The transient error row a redelivery replaced (BFL 5 kap 5 §: the replacement leaves a trace). */
+          /** The error row this filing replaced: a redelivery's, or an overlapping delivery's (BFL 5 kap 5 §: the replacement leaves a trace). */
           replaced_item_id?: string
         }
         type TargetOutcome = {
@@ -1682,7 +1722,7 @@ export const invoiceInboxExtension: Extension = {
                 // Counts only, for the same reason as RateLimitedDropped above.
                 payload: {
                   total: totalAttachments,
-                  processed: attachments.length,
+                  processed: processedCount,
                   dropped: truncatedCount,
                 },
                 actor: { type: 'system', id: 'resend-inbound' },
@@ -1784,7 +1824,7 @@ export const invoiceInboxExtension: Extension = {
               error_message:
                 signatureImages.length > 0
                   ? 'Mejlet innehöll bara signaturbilder och ingen mejltext att spara som underlag'
-                  : 'Email had no attachments',
+                  : NO_ATTACHMENTS_ERROR,
               raw_email_payload: { messageId: message_id },
             })
             return { processed: 0, reason: 'no_attachments', attachments: ignoredOutcomes }
@@ -1800,10 +1840,17 @@ export const invoiceInboxExtension: Extension = {
           // 'duplicate_content' is a file the company already had: it joined
           // that earlier item (often booked long ago) and nothing new was
           // filed, so the mail's history must not say it was (PH 225).
+          // 'already_on_verifikat' is a file the company had outside the
+          // inbox on a verifikat: an item was filed, booked at birth, and no
+          // inbox list shows it, so the reason lets Inkommande name it.
+          // The error row a filing replaced is named either way: the one a
+          // redelivery took away before it started (the loop below), or the
+          // one an overlapping delivery left at the key while this one was
+          // reading the file (insertDeliveryItem names it on the result).
           const recordUpload = (
             attachmentId: string,
-            result: { inbox_item_id: string; skip_reason?: string | null },
-            replacedItemId?: string,
+            result: { inbox_item_id: string; skip_reason?: string | null; replaced_item_id?: string; already_on_verifikat?: boolean },
+            replacedItemId: string | undefined = result.replaced_item_id,
           ) => {
             const duplicate = result.skip_reason === 'duplicate_delivery' || result.skip_reason === 'duplicate_content'
             results.push({
@@ -1815,7 +1862,11 @@ export const invoiceInboxExtension: Extension = {
               id: attachmentId,
               outcome: duplicate ? 'duplicate' : 'filed',
               inbox_item_id: result.inbox_item_id,
-              ...(result.skip_reason === 'duplicate_content' ? { reason: 'duplicate_content' } : {}),
+              ...(result.skip_reason === 'duplicate_content'
+                ? { reason: 'duplicate_content' }
+                : !duplicate && result.already_on_verifikat
+                  ? { reason: 'already_on_verifikat' }
+                  : {}),
               ...(replacedItemId ? { replaced_item_id: replacedItemId } : {}),
             })
           }
@@ -1869,13 +1920,60 @@ export const invoiceInboxExtension: Extension = {
             }
           }
 
+          // An SIE file (a cash register's or a card provider's verifikat) is
+          // no underlag to read: its verifikat become a proposal in Att
+          // godkänna, and it leaves no inbox row. One the import would not
+          // take leaves an error row that says why. False when the file is
+          // not SIE despite its name: it is then refused like any other.
+          // The sender shown is who mailed it here, also for a file inside a
+          // forwarded mail: the inner From is only text in an attachment.
+          const takeSIEFile = async (
+            attachment: { id: string; name: string; mime: string; bytes: ArrayBuffer; replacedItemId?: string },
+          ): Promise<boolean> => {
+            // Loaded here, on a mail that carries one: the import's modules
+            // are no part of the inbox's other routes.
+            const { proposeMailedSIEFile } = await import('@/lib/import/sie-mail-proposal')
+            const result = await proposeMailedSIEFile(serviceSupabase, companyId, userId, {
+              filename: attachment.name,
+              bytes: attachment.bytes,
+              emailId: email_id,
+              attachmentId: attachment.id,
+              from,
+              subject,
+            })
+            if (result.outcome === 'not_sie') return false
+            if (result.outcome === 'refused') {
+              const rejectedId = await logRejection(attachment.id, attachment.name, attachment.mime, `SIE-filen lästes inte in. ${result.message}`)
+              results.push({ attachment_id: attachment.id, error: 'SIE file refused' })
+              attachmentOutcomes.push({ id: attachment.id, outcome: 'rejected', reason: 'sie_refused', inbox_item_id: rejectedId })
+              return true
+            }
+            const duplicate = result.outcome === 'duplicate'
+            results.push({
+              attachment_id: attachment.id,
+              pending_operation_id: result.operationId,
+              ...(duplicate ? { duplicate: true } : {}),
+            })
+            attachmentOutcomes.push({
+              id: attachment.id,
+              outcome: duplicate ? 'duplicate' : 'proposed',
+              reason: 'sie_file',
+              pending_operation_id: result.operationId,
+              ...(attachment.replacedItemId ? { replaced_item_id: attachment.replacedItemId } : {}),
+            })
+            return true
+          }
+
           // A text/plain part next to any other part of the mail is the mail's
           // plain-text alternative (or an ATT00001.txt). The inbox never takes
           // it, and the rejection row it got was one line of noise per
           // forwarded mail (crm#1783). Every other part leaves a row of its
           // own (filed, duplicate, rejected or failed), so the mail stays
-          // visible; a text/plain part alone keeps its rejection row.
-          const hasNonTextPart = documentAttachments.some((att) => !isPlainTextPart(att.content_type))
+          // visible; a text/plain part alone keeps its rejection row. An SIE
+          // file is text too, and some systems declare it so: its name tells.
+          const isTextAlternative = (type: string | null | undefined, name: string | null | undefined) =>
+            isPlainTextPart(type) && !hasSIEFileExtension(name ?? '')
+          const hasNonTextPart = documentAttachments.some((att) => !isTextAlternative(att.content_type, att.filename))
           // The same for the parts a mail carries for its own sake (a calendar
           // invite, an S/MIME signature, a contact card): never a document,
           // and next to a part that can be one, their rejection row was a
@@ -1883,11 +1981,11 @@ export const invoiceInboxExtension: Extension = {
           // (crm#1809). That other part leaves a row whatever becomes of it,
           // so the mail stays visible; alone, they keep their rejection row.
           const hasDocumentPart = documentAttachments.some(
-            (att) => !isPlainTextPart(att.content_type) && !isMailMachineryPart(att.content_type),
+            (att) => !isTextAlternative(att.content_type, att.filename) && !isMailMachineryPart(att.content_type),
           )
 
           for (const att of documentAttachments) {
-            if (hasNonTextPart && isPlainTextPart(att.content_type)) {
+            if (hasNonTextPart && isTextAlternative(att.content_type, att.filename)) {
               attachmentOutcomes.push({ id: att.id, outcome: 'ignored', reason: 'text_part', mime: 'text/plain' })
               continue
             }
@@ -1925,7 +2023,15 @@ export const invoiceInboxExtension: Extension = {
                 replacedItemId = existing.id
               }
 
-              const download = await fetchInboundAttachment(email_id, att.id)
+              const fetched = await fetchInboundAttachment(email_id, att.id)
+              // The type the sender's mail client declared, read the way the
+              // upload doors read it: a JPEG declared image/jpg is a JPEG, and
+              // a known file sent as application/octet-stream is what its
+              // extension says. The upload checks the bytes against it.
+              const download = {
+                ...fetched,
+                contentType: declaredDocumentType({ name: fetched.filename, type: fetched.contentType }),
+              }
 
               // Gmail "Forward as attachment" wraps the original email as message/rfc822.
               // Unwrap it and process the inner attachments as if they had arrived
@@ -2030,15 +2136,17 @@ export const invoiceInboxExtension: Extension = {
                 // Same text/plain rule as the outer mail, among the forwarded
                 // mail's own parts.
                 const innerHasNonTextPart = innerAttachments.some(
-                  (inner, i) => !innerIsSignature[i] && !isPlainTextPart(inner.contentType),
+                  (inner, i) => !innerIsSignature[i] && !isTextAlternative(inner.contentType, inner.filename),
                 )
                 const innerHasDocumentPart = innerAttachments.some(
                   (inner, i) =>
-                    !innerIsSignature[i] && !isPlainTextPart(inner.contentType) && !isMailMachineryPart(inner.contentType),
+                    !innerIsSignature[i] &&
+                    !isTextAlternative(inner.contentType, inner.filename) &&
+                    !isMailMachineryPart(inner.contentType),
                 )
                 for (let i = 0; i < innerAttachments.length; i++) {
                   const inner = innerAttachments[i]
-                  const innerType = sanitiseMime(inner.contentType)
+                  const innerType = declaredDocumentType({ name: inner.filename, type: sanitiseMime(inner.contentType) })
                   const innerName = sanitiseFilename(inner.filename, `attachment-${i}`)
                   const innerBuffer = inner.content
                   if (!innerBuffer) continue
@@ -2047,7 +2155,7 @@ export const invoiceInboxExtension: Extension = {
                     attachmentOutcomes.push({ id: innerId, outcome: 'ignored', reason: 'signature_image', mime: innerType })
                     continue
                   }
-                  if (innerHasNonTextPart && isPlainTextPart(inner.contentType)) {
+                  if (innerHasNonTextPart && isTextAlternative(inner.contentType, inner.filename)) {
                     attachmentOutcomes.push({ id: innerId, outcome: 'ignored', reason: 'text_part', mime: 'text/plain' })
                     continue
                   }
@@ -2062,7 +2170,13 @@ export const invoiceInboxExtension: Extension = {
                     continue
                   }
                   if (!EMAIL_ALLOWED_MIME_TYPES.has(innerType)) {
-                    const rejectedId = await logRejection(innerId, innerName, innerType, `Avvisad bilaga från vidarebefordrat mejl: filtypen ${innerType} stöds inte`)
+                    if (
+                      hasSIEFileExtension(innerName) &&
+                      (await takeSIEFile({ id: innerId, name: innerName, mime: innerType, bytes: new Uint8Array(innerBuffer).buffer }))
+                    ) {
+                      continue
+                    }
+                    const rejectedId = await logRejection(innerId, innerName, innerType, rejectedTypeError(innerType, { forwarded: true }))
                     results.push({ attachment_id: innerId, error: `Unsupported type ${innerType}` })
                     attachmentOutcomes.push({ id: innerId, outcome: 'rejected', reason: 'unsupported_type', mime: innerType, inbox_item_id: rejectedId })
                     continue
@@ -2100,7 +2214,21 @@ export const invoiceInboxExtension: Extension = {
               }
 
               if (!EMAIL_ALLOWED_MIME_TYPES.has(download.contentType)) {
-                const rejectedId = await logRejection(att.id, download.filename, download.contentType, `Avvisad: filtypen ${download.contentType} stöds inte`)
+                // Only a file the inbox takes as nothing else: "faktura-bolaget.se"
+                // declared as a PDF is a PDF.
+                if (
+                  hasSIEFileExtension(download.filename) &&
+                  (await takeSIEFile({
+                    id: att.id,
+                    name: sanitiseFilename(download.filename, 'sie-fil.se'),
+                    mime: download.contentType,
+                    bytes: download.buffer,
+                    replacedItemId,
+                  }))
+                ) {
+                  continue
+                }
+                const rejectedId = await logRejection(att.id, download.filename, download.contentType, rejectedTypeError(download.contentType, { forwarded: false }))
                 results.push({ attachment_id: att.id, error: `Unsupported type ${download.contentType}` })
                 attachmentOutcomes.push({ id: att.id, outcome: 'rejected', reason: 'unsupported_type', mime: sanitiseMime(download.contentType), inbox_item_id: rejectedId })
                 continue
@@ -2145,7 +2273,9 @@ export const invoiceInboxExtension: Extension = {
               // 200, Resend never retried, and the attachment was gone (#2181,
               // the reporter's second PDF). An error row keeps it in the inbox
               // where the user can see it and send it again. Skipped when the
-              // upload got as far as its own row before throwing.
+              // upload got as far as its own row before throwing. A delivery
+              // that has the file takes the row's place: a redelivery above,
+              // an overlapping one when it files its item (insertDeliveryItem).
               let failedItemId: string | undefined
               try {
                 const { data: partial } = await serviceSupabase
@@ -2341,6 +2471,7 @@ export const invoiceInboxExtension: Extension = {
         try {
           return NextResponse.json({ data: await readInboundMailHistory(ctx.supabase, ctx.companyId, days) })
         } catch (error) {
+          ctx.log.error('inbound mail history read failed', toError(error))
           const message = (error as { message?: string } | null)?.message ?? String(error)
           return NextResponse.json({ error: message }, { status: 500 })
         }
@@ -2376,9 +2507,12 @@ export const invoiceInboxExtension: Extension = {
         if (!id) return NextResponse.json({ error: 'Missing id' }, { status: 400 })
 
         let body: ReturnType<typeof CreateSupplierInvoiceSchema.parse>
+        let ownCredit: boolean
         try {
           const json = await request.json()
           body = CreateSupplierInvoiceSchema.parse(json)
+          // The editor's own flag: no field of a supplier invoice, so it is not in the shared schema.
+          ownCredit = z.object({ own_credit: z.boolean().optional() }).parse(json).own_credit === true
         } catch (err) {
           const message = err instanceof Error ? err.message : 'Invalid request body'
           return NextResponse.json({ error: message }, { status: 400 })
@@ -2386,6 +2520,7 @@ export const invoiceInboxExtension: Extension = {
 
         const outcome = await convertInboxItemToSupplierInvoice(operationContext(ctx), id, body, {
           emit: (event) => ctx.emit(event),
+          ownCredit,
         })
         if (!outcome.ok) return sessionFailureResponse(outcome, extensionLog, ctx.requestId ?? '')
         if (outcome.dryRun) return NextResponse.json({ data: outcome.preview })
@@ -2550,7 +2685,8 @@ export const invoiceInboxExtension: Extension = {
           .eq('company_id', ctx.companyId)
           .maybeSingle()
 
-        if (itemError) {
+        // 22P02: an id that is not a UUID names no item (as GET /items/:id).
+        if (itemError && itemError.code !== '22P02') {
           ctx.log.error('suggest-booking: inbox lookup failed', { itemId: id, error: itemError.message })
           return NextResponse.json({ error: 'Kunde inte läsa posten' }, { status: 500 })
         }

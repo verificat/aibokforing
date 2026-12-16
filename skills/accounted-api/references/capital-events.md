@@ -21,6 +21,7 @@ Records the decision and the change of aktiekapital (kvotvärde x shares when om
 - The allotment must add up to share_count.
 - Fondemission and minskning shares are entered in the aktiebok after registration.
 - CAPITAL_BOARD_APPROVAL_MISSING: a nyemission the board decided enters the aktiebok only with stamma_approved_on (ABL 13:32); record it without allotments until then.
+- CAPITAL_REPAYMENT_NOT_REPORTED (warning): a minskning för återbetalning is reported to Skatteverket, on KU31 without indragning of shares (utdelning) or on KU32 with it (inlösen); Accounted makes neither, nor the K10 lines, yet.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -125,6 +126,7 @@ step payment (nyemission only): D bank / K 2082 Ej registrerat aktiekapital, 208
 
 **Pitfalls:**
 - CAPITAL_CHANGE_NOT_PAID: book the payment before the registration.
+- CAPITAL_REPAYMENT_NOT_REPORTED (warning) on the registration of a minskning för återbetalning: KU31 or KU32 and the K10 lines for it are not made by Accounted yet.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -586,6 +588,7 @@ The dividends with a betalningsdag in the year (booked or paid), each recipient 
 - KU31_PERSONNUMMER_MISSING: the person's personnummer is added in Accounted (Aktiebok), never through the API.
 - A recipient with reason foreign_resident is taxed by kupongskatt and left out of the file without blocking it.
 - KU31_UNBOOKED_DIVIDEND: a dividend with a betalningsdag in the year is only decided; book or cancel it first.
+- KU31_LEDGER_PAYOUT: a payout on 2898 in the year (ledger_payouts) has no recipients; accounted_record_ledger_dividend stages who received it, starting from the aktiebok's split (or Bolaget, Kapital in Accounted).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -602,12 +605,15 @@ Response `200`:
     file_supported: boolean,
     dividends: { dividend_id: string, decided_on: string, payment_date: string, status: string, total_amount: number, origin: string }[],
     unbooked_dividends: number,
+    ledger_payouts: { journal_entry_id: string, voucher: string, entry_date: string, description: string, amount: number }[],
     recipients: { party_id: string, name: string, kind: "person" | "company", identity: string | null, amount: number, reported_amount: number, reported: boolean, reason: "legal_person" | "foreign_resident" | "personnummer_missing" | null }[],
+    withdrawals: { specification_number: number, identity: string, name: string, party_id: string | null, last_in_file_at: string, withdrawn_in_file_at: string | null, never_filed: boolean }[],
     famansforetag: boolean | null,
     famansforetag_derivation: { derived: boolean, top_four_votes_pct: number, holders: number },
     contact: { name: string | null, phone: string | null, email: string | null },
     last_generated_at: string | null,
     blockers: { code: string, message_sv: string, party_id?: string }[],
+    warnings: { code: string, message_sv: string }[],
     ready: boolean
   },
   meta: {
@@ -627,7 +633,7 @@ Example response `200`:
 {
   "data": {
     "income_year": 2026,
-    "deadline": "2027-01-31",
+    "deadline": "2027-02-01",
     "ready": false,
     "blockers": [
       {

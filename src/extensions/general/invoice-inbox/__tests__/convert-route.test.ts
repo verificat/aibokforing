@@ -187,6 +187,53 @@ describe('POST /items/:id/convert', () => {
     expect(findCall('supplier_invoices', 'insert')).toBeUndefined()
   })
 
+  it('refuses a credit note registered on its own with amounts above zero: it would be a payable', async () => {
+    const { supabase, enqueue, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueue({
+      data: makeInvoiceInboxItem({ status: 'received', extracted_data: { documentKind: 'credit_note' } as never }),
+    })
+    enqueueMany([
+      { data: makeSupplier({ id: SUPPLIER_UUID, supplier_type: 'swedish_business' }) },
+      { data: makeCompanySettings({ accounting_method: 'accrual' }) },
+    ])
+    const request = createMockRequest('/items/item-1/convert', {
+      method: 'POST',
+      body: { ...VALID_CONVERT_BODY, own_credit: true },
+      searchParams: { _id: 'item-1' },
+    })
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await route.handler(request, buildCtx(supabase)))
+    expect(status).toBe(422)
+    expect(body.error.code).toBe('SI_OWN_CREDIT_NOT_NEGATIVE')
+    expect(findCall('supplier_invoices', 'insert')).toBeUndefined()
+  })
+
+  it('registers a credit note on its own, below zero, when the editor says so', async () => {
+    const { supabase, enqueue, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueue({
+      data: makeInvoiceInboxItem({ status: 'received', extracted_data: { documentKind: 'credit_note' } as never }),
+    })
+    enqueueMany([
+      { data: makeSupplier({ id: SUPPLIER_UUID, supplier_type: 'swedish_business' }) },
+      { data: makeCompanySettings({ accounting_method: 'accrual' }) },
+    ])
+    const request = createMockRequest('/items/item-1/convert', {
+      method: 'POST',
+      body: {
+        ...VALID_CONVERT_BODY,
+        own_credit: true,
+        items: [{ description: 'Retur', amount: -10000, account_number: '6200', vat_rate: 0.25 }],
+      },
+      searchParams: { _id: 'item-1' },
+    })
+    await route.handler(request, buildCtx(supabase))
+    expect(findCall('supplier_invoices', 'insert')?.[0]).toMatchObject({
+      subtotal: -10000,
+      vat_amount: -2500,
+      total: -12500,
+      remaining_amount: -12500,
+    })
+  })
+
   it('returns 400 when required fields missing', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: makeInvoiceInboxItem({ status: 'received' }) })
@@ -299,7 +346,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: createdInvoice })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -345,7 +392,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -377,7 +424,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -409,7 +456,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -439,7 +486,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -463,7 +510,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -489,7 +536,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
     enqueue({ data: null, error: null })
 
     const ctx = buildCtx(supabase)
@@ -520,6 +567,7 @@ describe('POST /items/:id/convert', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered', default_dimensions: { '1': 'KS01', '6': 'P001' } } })
     enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
 
     const ctx = buildCtx(supabase)
     const request = createMockRequest('/items/item-1/convert', {
@@ -610,7 +658,7 @@ describe('POST /items/:id/convert: exchange rate + SEK amounts', () => {
   /**
    * Queued mock with insert capture, wired for the convert happy path:
    * inbox item → supplier → company_settings → arrival number → invoice
-   * insert → items insert → inbox-item update.
+   * insert → items insert → inbox item claim.
    */
   function setup() {
     const { supabase, enqueue } = createQueuedMockSupabase()
@@ -629,7 +677,7 @@ describe('POST /items/:id/convert: exchange rate + SEK amounts', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-fx', status: 'registered' } })
     enqueue({ data: [], error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
   }
 
   function request(overrides: Record<string, unknown> = {}) {
@@ -792,7 +840,7 @@ describe('POST /items/:id/convert honours defer_invoice_booking (#967)', () => {
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null })
-    enqueue({ data: null, error: null })
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
     enqueue({ data: null, error: null })
 
     const ctx = buildCtx(supabase)
@@ -904,8 +952,8 @@ describe('POST /items/:id/convert for a non-VAT-registered company (feedback 708
     enqueue({ data: 42 })
     enqueue({ data: { id: 'invoice-1', status: 'registered' } })
     enqueue({ data: null, error: null }) // items insert
+    enqueue({ data: [{ id: 'item-1' }] }) // the inbox item claimed for the invoice
     enqueue({ data: null, error: null }) // registration JE id on the invoice
-    enqueue({ data: null, error: null }) // inbox item update
 
     const request = createMockRequest('/items/item-1/convert', { method: 'POST', body, searchParams: { _id: 'item-1' } })
     const { status } = await parseJsonResponse(await route.handler(request, buildCtx(supabase)))

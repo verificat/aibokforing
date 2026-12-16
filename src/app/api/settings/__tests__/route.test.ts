@@ -74,6 +74,18 @@ vi.mock('@/lib/stripe/client', () => ({
   }),
 }))
 
+// Every log line the route and its wrapper write, as the logger builds them,
+// so a test can read what a refused save leaves in the logs.
+const logRecords = vi.hoisted(() => [] as Array<Record<string, unknown>>)
+vi.mock('@/lib/logger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/logger')>()
+  return {
+    ...actual,
+    createLogger: (module: string, base = {}) =>
+      actual.createTestLogger(module, logRecords as never, base),
+  }
+})
+
 import { PUT } from '../route'
 import { regenerateTaxDeadlinesForUser } from '@/lib/tax/deadline-generator'
 import { STANDARD_VOUCHER_SERIES_MAP } from '@/lib/bookkeeping/voucher-series-resolver'
@@ -322,6 +334,43 @@ describe('PUT /api/settings', () => {
     expect(findCall('company_settings', 'update')?.[0]).toEqual({
       default_voucher_series_per_source_type: standard,
     })
+  })
+
+  it('stores the receipts series, and an empty one as null', async () => {
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', onboarding_complete: true } }, // fetch oldSettings
+      { data: { id: 's1', receipt_voucher_series: 'K' } }, // update ... returning
+      { data: null, count: 5 }, // deadlines count
+    ])
+    const response = await PUT(
+      createMockRequest('/api/settings', { method: 'PUT', body: { receipt_voucher_series: 'K' } }),
+      { params: Promise.resolve({}) },
+    )
+    const { status, body } = await parseJsonResponse<{ data: { receipt_voucher_series: string | null } }>(response)
+    expect(status).toBe(200)
+    expect(body.data.receipt_voucher_series).toBe('K')
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ receipt_voucher_series: 'K' })
+
+    reset()
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', onboarding_complete: true } },
+      { data: { id: 's1', receipt_voucher_series: null } },
+      { data: null, count: 5 },
+    ])
+    const cleared = await PUT(
+      createMockRequest('/api/settings', { method: 'PUT', body: { receipt_voucher_series: '' } }),
+      { params: Promise.resolve({}) },
+    )
+    expect(cleared.status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ receipt_voucher_series: null })
+  })
+
+  it('rejects a receipts series that is not a single uppercase letter', async () => {
+    const response = await PUT(
+      createMockRequest('/api/settings', { method: 'PUT', body: { receipt_voucher_series: 'kv' } }),
+      { params: Promise.resolve({}) },
+    )
+    expect(response.status).toBe(400)
   })
 
   it('rejects a voucher_series_labels key that is not a single uppercase letter', async () => {
@@ -630,6 +679,90 @@ describe('PUT /api/settings', () => {
 
     expect(status).toBe(200)
     expect(supabase.rpc).not.toHaveBeenCalledWith('invoice_number_series_status', expect.anything())
+  })
+
+  // The offert series: a next quote number the series already has, or one
+  // under its highest number, gives the next quote a taken number.
+  it('refuses a next quote number the offert series already has, naming the number to use', async () => {
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', next_quote_number: 13 } }, // oldSettings
+      { data: [{ id: 'q1', invoice_number: 'OF-011' }, { id: 'q2', invoice_number: 'OF-012' }, { id: 'q3', invoice_number: 'OF-12A' }] }, // the OF- numbers
+    ])
+
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { next_quote_number: 5 },
+    }), { params: Promise.resolve({}) })
+    const { status, body } = await parseJsonResponse<{ error: string }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error).toContain('upp till OF-012')
+    expect(body.error).toContain('13 eller högre')
+    expect(findCall('invoices', 'like')).toEqual(['invoice_number', 'OF-%'])
+    expect(findCall('invoices', 'eq')).toEqual(['company_id', 'company-1'])
+    // Refused before the update: no company_settings write ran.
+    expect(findCalls('company_settings', 'update')).toHaveLength(0)
+  })
+
+  it('saves a next quote number past the highest one, to continue a series from another system', async () => {
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', next_quote_number: 1 } }, // oldSettings
+      { data: [] }, // no OF- numbers yet
+      { data: { id: 's1', next_quote_number: 250 } }, // update ... returning
+      { data: null, count: 5 }, // deadlines count
+    ])
+
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { next_quote_number: 250 },
+    }), { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toMatchObject({ next_quote_number: 250 })
+  })
+
+  it('leaves the offert series alone when the save keeps the next quote number', async () => {
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', next_quote_number: 13 } }, // oldSettings
+      { data: { id: 's1', company_name: 'Nytt namn' } }, // update ... returning
+      { data: null, count: 5 }, // deadlines count
+    ])
+
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { company_name: 'Nytt namn', next_quote_number: 13 },
+    }), { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    expect(findCalls('invoices', 'like')).toHaveLength(0)
+  })
+
+  it('fails closed when the offert series cannot be read', async () => {
+    enqueueMany([
+      { data: { entity_type: 'aktiebolag', next_quote_number: 13 } }, // oldSettings
+      { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } },
+    ])
+
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { next_quote_number: 40 },
+    }), { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBeGreaterThanOrEqual(500)
+    expect(findCalls('company_settings', 'update')).toHaveLength(0)
+  })
+
+  it('rejects a next quote number that is not a positive whole number', async () => {
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { next_quote_number: 0 },
+    }), { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(400)
   })
 
   it('rejects clearing only one half of a stored share-capital pair', async () => {
@@ -984,6 +1117,25 @@ describe('PUT /api/settings', () => {
     expect(findCall('company_settings', 'update')).toBeUndefined()
   })
 
+  // A sole trader's own GLN is its identity on the Peppol network: support
+  // sets it once it has checked the GLN is the firm's (lib/invoices/peppol-gln.ts).
+  it('never writes the GLN from a settings save', async () => {
+    enqueueMany([
+      { data: { entity_type: 'enskild_firma', onboarding_complete: true } }, // fetch oldSettings
+      { data: { id: 's1', company_name: 'Firma' } },                          // update ... returning
+      { data: null, count: 5 },                                               // deadlines count
+    ])
+    const response = await PUT(createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { company_name: 'Firma', peppol_gln: '7300010000001' },
+    }), { params: Promise.resolve({}) })
+
+    expect((await parseJsonResponse(response)).status).toBe(200)
+    const update = findCall('company_settings', 'update')?.[0] as Record<string, unknown>
+    expect(update).toMatchObject({ company_name: 'Firma' })
+    expect(update.peppol_gln).toBeUndefined()
+  })
+
   it('rejects invalid invoice recipients with otherwise valid payment accounts', async () => {
     enqueue({ data: { entity_type: 'aktiebolag', onboarding_complete: true } })
 
@@ -1157,6 +1309,132 @@ describe('PUT /api/settings', () => {
 
     expect(status).toBe(200)
     expect(deadlineMocks.regenerate).toHaveBeenCalledOnce()
+  })
+
+  it('stores the small-business exemption for a company outside the VAT register', async () => {
+    enqueueMany([
+      { data: { entity_type: 'enskild_firma', vat_registered: false, onboarding_complete: true } }, // oldSettings
+      { data: { company_id: 'company-1', vat_registered: false, vat_small_business_exemption: true } }, // update
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_small_business_exemption: true },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status, body } = await parseJsonResponse<{ data: { vat_small_business_exemption: boolean } }>(response)
+
+    expect(status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ vat_small_business_exemption: true })
+    expect(body.data.vat_small_business_exemption).toBe(true)
+  })
+
+  it('rejects a small-business exemption that is not a boolean', async () => {
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_small_business_exemption: 'yes' },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+
+    expect(response.status).toBe(400)
+  })
+
+  it('turns the small-business exemption off when the company registers for VAT', async () => {
+    const settings = {
+      company_id: 'company-1',
+      entity_type: 'enskild_firma',
+      vat_registered: false,
+      vat_small_business_exemption: true,
+      onboarding_complete: true,
+    }
+    enqueueMany([
+      { data: settings },
+      { data: { ...settings, id: 's1', vat_registered: true, vat_small_business_exemption: false } },
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_registered: true, vat_number: 'SE556012579001', moms_period: 'quarterly' },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toMatchObject({ vat_registered: true, vat_small_business_exemption: false })
+  })
+
+  it('never turns the small-business exemption on for a VAT-registered company', async () => {
+    const settings = { company_id: 'company-1', entity_type: 'aktiebolag', vat_registered: true, vat_small_business_exemption: false, onboarding_complete: true }
+    enqueueMany([
+      { data: settings },
+      { data: { ...settings, id: 's1' } },
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_small_business_exemption: true },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    // Written off, so the save is never an empty update (PostgREST returns no row for one).
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ vat_small_business_exemption: false })
+  })
+
+  it('does not name an off while the stored row has no such column yet, so that database takes the save', async () => {
+    const settings = { company_id: 'company-1', entity_type: 'enskild_firma', vat_registered: false, onboarding_complete: true }
+    enqueueMany([
+      { data: settings },
+      { data: { ...settings, id: 's1', f_skatt: true } },
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { f_skatt: true, vat_small_business_exemption: false },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ f_skatt: true })
+  })
+
+  it('writes off over a stored on for a company outside the VAT register', async () => {
+    const settings = { company_id: 'company-1', entity_type: 'enskild_firma', vat_registered: false, vat_small_business_exemption: true, onboarding_complete: true }
+    enqueueMany([
+      { data: settings },
+      { data: { ...settings, id: 's1', vat_small_business_exemption: false } },
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_small_business_exemption: false },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    expect(findCall('company_settings', 'update')?.[0]).toEqual({ vat_small_business_exemption: false })
+  })
+
+  it('does not name the exemption on a registration save when it was never on', async () => {
+    const settings = { company_id: 'company-1', entity_type: 'enskild_firma', vat_registered: false, onboarding_complete: true }
+    enqueueMany([
+      { data: settings },
+      { data: { ...settings, id: 's1', vat_registered: true } },
+    ])
+
+    const request = createMockRequest('/api/settings', {
+      method: 'PUT',
+      body: { vat_registered: true, vat_number: 'SE556012579001', moms_period: 'quarterly' },
+    })
+    const response = await PUT(request, { params: Promise.resolve({}) })
+    const { status } = await parseJsonResponse(response)
+
+    expect(status).toBe(200)
+    // undefined is left out of the request body, as JSON drops it.
+    expect((findCall('company_settings', 'update')?.[0] as Record<string, unknown>).vat_small_business_exemption).toBeUndefined()
   })
 
   it('still rejects explicitly enabling the EU sales list without EU trade', async () => {
@@ -1811,6 +2089,28 @@ describe('PUT /api/settings: org number', () => {
     expect(findCall('companies', 'update')).toBeUndefined()
   })
 
+  // A refused save left only "op completed ... 409": which rule refused it
+  // could not be read. The line names the code, and neither number.
+  it('logs the refusal code at warn, without the org number', async () => {
+    logRecords.length = 0
+    enqueueMany([{ data: { entity_type: 'aktiebolag', onboarding_complete: false, org_number: '556012-5790' } }])
+
+    const response = await put({ org_number: '202100-5489', city: 'Malmö' })
+
+    expect(response.status).toBe(409)
+    expect(logRecords).toContainEqual(expect.objectContaining({
+      level: 'warn',
+      msg: 'settings save refused',
+      code: 'SETTINGS_ORG_NUMBER_LOCKED',
+      status: 409,
+    }))
+    const logged = JSON.stringify(logRecords)
+    for (const digits of ['5560125790', '556012-5790', '2021005489', '202100-5489']) {
+      expect(logged).not.toContain(digits)
+    }
+    expect(logged).not.toContain('Malmö')
+  })
+
   it('refuses a number with a wrong check digit (400)', async () => {
     enqueueMany([
       { data: { entity_type: 'aktiebolag', onboarding_complete: true, org_number: '' } },
@@ -1894,12 +2194,17 @@ describe('PUT /api/settings: accounting method mid-year', () => {
       { data: null, count: 0 },                              // open supplier invoices without verifikat
       { data: null, count: 112 },                            // posted verifikat
     ])
+    logRecords.length = 0
     const response = await put({ accounting_method: 'cash' })
     const { status, body } = await parseJsonResponse<{ error: string }>(response)
     expect(status).toBe(409)
     expect(body.error).toContain('rättelse')
     expect(findCall('company_settings', 'update')).toBeUndefined()
     expect(auditInsert).not.toHaveBeenCalled()
+    // The code alone: the sentence the person reads stays out of the log.
+    const refusal = logRecords.find((r) => r.msg === 'settings save refused')
+    expect(refusal).toMatchObject({ level: 'warn', code: 'ACCOUNTING_METHOD_CHANGE_MID_YEAR', status: 409 })
+    expect(JSON.stringify(refusal)).not.toContain('rättelse')
   })
 
   it('saves a stated correction and records the reason in audit_log', async () => {

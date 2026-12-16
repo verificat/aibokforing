@@ -70,6 +70,7 @@ const HEADERLESS_DETECT_ROWS = 3
 export const LANSFORSAKRINGAR_EXPECTED_COLUMNS: ExpectedColumns = {
   date: ['Bokföringsdag', 'Bokföringsdatum', 'Transaktionsdatum', 'Datum'],
   amount: ['Belopp', 'Insättning + Uttag'],
+  required: [],
   optional: ['Text', 'Meddelande', 'Saldo'],
 }
 
@@ -398,7 +399,7 @@ export const lansforsakringarFormat: BankFileFormat = {
         date,
         description: (text || type || 'Unknown').trim(),
         amount: amount.value,
-        currency: 'SEK',
+        currency: null,
         balance: parseLansforsakringarAmount(balanceRaw),
         reference: null,
         counterparty: null,

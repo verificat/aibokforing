@@ -24,7 +24,6 @@ import {
   createNextPeriod,
   fiscalYearInTheWay,
   findNextPeriod,
-  resolvePreviousFiscalPeriod,
 } from './period-service'
 import { resolvePeriodLockForDate } from './period-status'
 import { unfinishedSieImportMessage } from './sie-import-hold'
@@ -34,16 +33,23 @@ import {
   executeCurrencyRevaluation,
   syncCurrencyRevaluationReversals,
 } from '@/lib/bookkeeping/currency-revaluation'
+import {
+  assessForeignCashAccounts,
+  cashAccountExclusionWarning,
+} from '@/lib/bookkeeping/cash-account-revaluation'
 import { validateBalanceContinuity } from '@/lib/reports/continuity-check'
 import {
   assessKontantmetodCutoff,
   legacyKontantmetodVandningWarning,
+  overpaidInvoicesNote,
   rowlessSupplierInvoicesMessage,
+  uncarriableInvoicesMessage,
   undatedSettlementsNote,
   type KontantmetodCutoffAssessment,
 } from './kontantmetod-cutoff'
+import { namedReferences } from './kontantmetod-cutoff-texts'
 import {
-  ENTITY_TYPES,
+  ARETS_RESULTAT_ACCOUNTS,
   fiscalYearLockedToCalendar,
   resolveCompanyEntityType,
   resultClosingAccounts,
@@ -51,9 +57,17 @@ import {
 import { checkPeriodDuration } from '@/lib/bookkeeping/validate-period-duration'
 import { nextFiscalYearRange } from '@/lib/bookkeeping/suggest-fiscal-period'
 import { formatCurrency } from '@/lib/utils'
-import { overDisposedAmount, resultAccountLeftover, resultAccountResidual } from './prior-result-guard'
-import { isAretsResultatAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
-import { priorResultCarry } from './prior-result-carry'
+import {
+  bookedOnResultAccount,
+  carryStandsOnAccount,
+  overDisposedAmount,
+  resultAccountLeftover,
+  resultAccountResidual,
+  resultMismatchSentences,
+} from './prior-result-guard'
+import { ARETS_RESULTAT_CLOSING_ACCOUNT, isAretsResultatAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
+import { priorResultCarry, type PriorResultCarry } from './prior-result-carry'
+import { previousYearStillOpen, type OpenPreviousYear } from './previous-year-open'
 import { buildOpeningBalanceLines, fetchObjectClosingBalances } from './opening-balance-split'
 import { listVoucherGaps } from './voucher-gaps'
 import {
@@ -79,17 +93,9 @@ import type {
   JournalEntry,
   VoucherGap,
   SequenceMismatch,
+  TrialBalanceRow,
 } from '@/types'
 import { hasEnded, todayIsoStockholm } from '@/lib/dates/iso'
-
-/** At most this many invoice references are named in one readiness message. */
-const CUTOFF_REFERENCES_NAMED = 10
-
-function namedReferences(references: readonly string[]): string {
-  const shown = references.slice(0, CUTOFF_REFERENCES_NAMED).join(', ')
-  const rest = references.length - Math.min(references.length, CUTOFF_REFERENCES_NAMED)
-  return rest > 0 ? `${shown} och ${rest} till` : shown
-}
 
 /**
  * The year-end blockers of a kontantmetoden cut-off (BFL 5 kap 2 §), one per
@@ -135,6 +141,8 @@ export function kontantmetodCutoffBlockers(
         'Förhandsgranska och bokför avgränsningen innan bokslut.',
     )
   }
+  const uncarriable = uncarriableInvoicesMessage(collection.uncarriable)
+  if (uncarriable) push(uncarriable)
   if (collection.rowlessSupplierInvoices.length > 0) {
     push(rowlessSupplierInvoicesMessage(collection.rowlessSupplierInvoices))
   }
@@ -196,6 +204,74 @@ async function nextYearBlocker(
       `Nästa räkenskapsår kan inte skapas: tolv månader från ${next.start} går in i räkenskapsåret som börjar ${later.period_start}. ` +
       'Lägg till året mellan dem under Inställningar → Bokföring → Räkenskapsår, så att det slutar dagen före.',
   }
+}
+
+/**
+ * The next year's balances for the measure of what is booked on its result
+ * account (bookedOnResultAccount). The year's own resultatavslut is left out,
+ * also one an earlier system booked straight from the result accounts
+ * ('exclude-final'): that is the next year's result, not this one's.
+ */
+async function nextYearRows(supabase: SupabaseClient, companyId: string, nextPeriodId: string): Promise<TrialBalanceRow[]> {
+  return (await generateTrialBalance(supabase, companyId, nextPeriodId, { closingEntry: 'exclude-final' })).rows
+}
+
+/**
+ * Why the close would leave the result account wrong in the next year, or
+ * null: something is booked straight against it there (a dividend Dr 2099 /
+ * Cr 2898), so step 11's omföring would move an amount the account does not
+ * hold. The close has posted its entry, closed the year and booked the next
+ * year's ingående balans by then, so it stops here instead. The amounts are
+ * the preview's own (ResultAppropriationPreview.mismatch). Fails closed: a
+ * check that could not be made stops the close too.
+ */
+async function nextYearResultBlocker(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  fiscalPeriodId: string,
+  nextPeriodId: string,
+): Promise<YearEndBlocker | null> {
+  try {
+    // Nothing on the account there is the usual case: one read and no preview.
+    const rows = await nextYearRows(supabase, companyId, nextPeriodId)
+    if ([...ARETS_RESULTAT_ACCOUNTS].every((account) => bookedOnResultAccount(rows, account) === null)) return null
+
+    const preview = await previewYearEndClosing(supabase, companyId, userId, fiscalPeriodId)
+    // A year with no result left to close: the close refuses it on its own and
+    // books no omföring (typically one closed in the previous system).
+    if (preview.closingLines.length === 0 && !preview.currencyRevaluation) return null
+    const sentences = preview.resultAppropriation && resultMismatchSentences(preview.resultAppropriation)
+    return sentences ? { code: 'NEXT_PERIOD_RESULT_MOVED', message: sentences.sv } : null
+  } catch (err) {
+    log.error('year-end readiness: next year result check failed, blocking', err as Error, { companyId, fiscalPeriodId })
+    return {
+      code: 'NEXT_PERIOD_RESULT_CHECK_FAILED',
+      message: 'Kontrollen av vad som är bokfört på årets resultat i nästa räkenskapsår kunde inte genomföras: försök igen',
+    }
+  }
+}
+
+/**
+ * The PRIOR_RESULT_NOT_DISPOSED sentence when the result account does not hold
+ * what is left to move of the prior result (carryStandsOnAccount): usually
+ * part of it was booked straight off the account, and the rest is booked by
+ * hand. Both amounts are named.
+ */
+function priorResultByHandMessage(carry: PriorResultCarry, residual: number): string {
+  const account = `${carry.resultAccount} ${carry.resultAccountName}`
+  const targets = `${carry.priorResultAccount} eller ${carry.retainedAccount}`
+  const partLeft = Math.sign(residual) === Math.sign(carry.remaining) && Math.abs(residual) < Math.abs(carry.remaining)
+  if (partLeft) {
+    return (
+      `En del av föregående års resultat, ${formatCurrency(Math.abs(carry.remaining - residual))}, är redan bokförd direkt från konto ${account}, till exempel som utdelning. ` +
+      `Resten, ${formatCurrency(Math.abs(residual))}, bokför du för hand till ${targets} (resultatdisposition) innan bokslutet, annars räknas det in i årets resultat.`
+    )
+  }
+  return (
+    `Konto ${account} visar ${formatCurrency(Math.abs(residual))} utöver årets resultat, men ${formatCurrency(Math.abs(carry.remaining))} av föregående års resultat är inte flyttat till ${targets}. ` +
+    'Beloppen ska vara lika. Gå igenom bokningarna på kontot och rätta dem för hand innan bokslutet, annars räknas skillnaden in i årets resultat.'
+  )
 }
 
 export async function validateYearEndReadiness(
@@ -456,13 +532,8 @@ export async function validateYearEndReadiness(
   // pre-check on the trial balance keeps the form lookup off the common path:
   // only a leftover on one of the forms' result accounts, or one that shows
   // once this year's hand-closed result is taken off, is worth resolving.
-  const resultAccountCandidates = [
-    ...new Set(
-      ENTITY_TYPES.map((t) => resultClosingAccounts(t))
-        .filter((a) => a.priorYearCarry)
-        .map((a) => a.closing),
-    ),
-  ]
+  const resultAccountCandidates = [...ARETS_RESULTAT_ACCOUNTS]
+  let priorResultByHand = false
   if (
     !period.closing_entry_id &&
     resultAccountCandidates.some(
@@ -484,12 +555,15 @@ export async function validateYearEndReadiness(
       // left of the ingående balans after the omföring and hand-booked
       // dispositions counts.
       const carry = await priorResultCarry(supabase, companyId, period, entityType)
+      const residual = carry ? resultAccountResidual(trialBalance.rows, carry.resultAccount) : 0
       if (carry && carry.remaining !== 0) {
+        priorResultByHand = !carryStandsOnAccount(carry.remaining, residual)
         blockers.push({
           code: 'PRIOR_RESULT_NOT_DISPOSED',
-          message:
-            `Konto ${carry.resultAccount} ${carry.resultAccountName} bär fortfarande ${formatCurrency(Math.abs(carry.remaining))} från föregående års resultat. ` +
-            `Flytta det till ${carry.priorResultAccount} eller ${carry.retainedAccount} (resultatdisposition) innan bokslutet, annars räknas det in i årets resultat.`,
+          message: priorResultByHand
+            ? priorResultByHandMessage(carry, residual)
+            : `Konto ${carry.resultAccount} ${carry.resultAccountName} bär fortfarande ${formatCurrency(Math.abs(carry.remaining))} från föregående års resultat. ` +
+              `Flytta det till ${carry.priorResultAccount} eller ${carry.retainedAccount} (resultatdisposition) innan bokslutet, annars räknas det in i årets resultat.`,
         })
       }
       // The other way round (an SIE-migrated aktiebolag, 2026-09-29): the
@@ -500,9 +574,7 @@ export async function validateYearEndReadiness(
       // year's result already closed onto the account by hand (899x), so the
       // amount is what a correction must move back and the block clears once
       // one is booked.
-      const excess = carry
-        ? overDisposedAmount(carry.overMoved, resultAccountResidual(trialBalance.rows, carry.resultAccount))
-        : 0
+      const excess = carry ? overDisposedAmount(carry.overMoved, residual) : 0
       if (carry && excess !== 0) {
         const amount = formatCurrency(Math.abs(excess))
         const dispositionAccounts = `${carry.priorResultAccount} eller ${carry.retainedAccount}`
@@ -598,6 +670,26 @@ export async function validateYearEndReadiness(
     )
   }
 
+  // Check: valutakonton the balansdag valuation leaves out (ÅRL 4 kap. 13 §).
+  // The close values every avstämt one in step 2; one that is not avstämt, or
+  // whose balance in its currency cannot be read, stays at its kronor, so it
+  // is named here while the remedy is still open. Warnings, like the invoice
+  // states above.
+  try {
+    const { excluded } = await assessForeignCashAccounts(supabase, companyId, period.period_end)
+    for (const account of excluded) warnings.push(cashAccountExclusionWarning(account, period.period_end))
+  } catch (err) {
+    log.error('year-end: could not assess the foreign-currency cash accounts at balansdagen', err as Error, {
+      operation: 'year_end.fx_cash_account_readiness',
+      companyId,
+      entityType: 'fiscal_period',
+      entityId: fiscalPeriodId,
+    })
+    warnings.push(
+      'Kontrollen av valutakonton (ÅRL 4 kap. 13 §) kunde inte genomföras: stäm av dem manuellt innan bokslut'
+    )
+  }
+
   // Check: continuity_verified flag from prior year-end
   if (period.continuity_verified === false) {
     blockers.push({
@@ -606,34 +698,25 @@ export async function validateYearEndReadiness(
     })
   }
 
-  // Check: the year before no longer takes verifikat. This year's opening
-  // balances are that year's closing balances, and nothing carries a verifikat
-  // posted there after this close into them. A warning, never a blocker.
-  // "Takes verifikat" is the write verdict for that year's last day
-  // (period-status.ts): a closed year, a locked year and a company lock date
-  // on or after that day all refuse it. The previous year is the adjacent one
-  // only (resolvePreviousFiscalPeriod); a first year, or one after a gap, has
-  // none. The year is named by its dates, not its name (see the note on the
-  // next-period check below). A check that could not be made says so.
+  // Check: the year before no longer takes verifikat (previousYearStillOpen).
+  // This year's opening balances are that year's closing balances, and nothing
+  // carries a verifikat posted there after this close into them. A warning,
+  // never a blocker. The year is named by its dates, not its name (see the
+  // note on the next-period check below). A check that could not be made says
+  // so.
   const previousYearCheckFailed =
     'Kontrollen av om föregående räkenskapsår är stängt eller låst kunde inte genomföras: kontrollera det manuellt innan bokslut'
+  let openPreviousYear: OpenPreviousYear | null = null
   try {
-    const previous = await resolvePreviousFiscalPeriod<{ id: string; period_start: string; period_end: string }>(
-      supabase,
-      companyId,
-      period,
-      'id, period_start, period_end',
-    )
-    if (previous) {
-      const { status } = await resolvePeriodLockForDate(supabase, companyId, previous.period_end)
-      if (status.lookup_failed) {
-        warnings.push(previousYearCheckFailed)
-      } else if (status.status === 'open') {
-        warnings.push(
-          `Föregående räkenskapsår (${previous.period_start} till ${previous.period_end}) är varken stängt eller låst: verifikat som bokförs där ändrar det här årets ingående balanser efter bokslutet. ` +
-            'Stäng eller lås det året först, eller klarmarkera det om bokslutet gjordes i ett tidigare program.'
-        )
-      }
+    const previous = await previousYearStillOpen(supabase, companyId, period)
+    if (previous === 'unknown') {
+      warnings.push(previousYearCheckFailed)
+    } else if (previous) {
+      openPreviousYear = previous
+      warnings.push(
+        `Föregående räkenskapsår (${previous.period_start} till ${previous.period_end}) är varken stängt eller låst: verifikat som bokförs där ändrar det här årets ingående balanser efter bokslutet. ` +
+          'Stäng eller lås det året först, eller klarmarkera det om bokslutet gjordes i ett tidigare program.'
+      )
     }
   } catch (err) {
     log.error('year-end readiness: previous fiscal year check failed', err as Error, { companyId, fiscalPeriodId })
@@ -662,6 +745,10 @@ export async function validateYearEndReadiness(
       })
     } else {
       warnings.push('Nästa räkenskapsperiod finns redan: ingående balanser bokförs i den')
+      if (!period.is_closed && !period.closing_entry_id && !nextPeriod.is_closed) {
+        const blocker = await nextYearResultBlocker(supabase, companyId, userId, fiscalPeriodId, nextPeriod.id)
+        if (blocker) blockers.push(blocker)
+      }
     }
   }
 
@@ -713,6 +800,12 @@ export async function validateYearEndReadiness(
           period.period_end,
         )
         if (undatedNote) warnings.push(undatedNote)
+
+        // A warning too: nothing is owed on an invoice paid beyond its
+        // amount, so nothing is carried, but a payment registered twice is
+        // for the user to check.
+        const overpaidNote = overpaidInvoicesNote(assessment.collection.overpaid)
+        if (overpaidNote) warnings.push(overpaidNote)
 
         // An earlier year end (or this one) closed with a legacy cut-off with
         // vändning: its figures stand, and its vändningar must not be stornoed.
@@ -775,6 +868,8 @@ export async function validateYearEndReadiness(
     sequenceMismatches,
     trialBalanceBalanced,
     unbookedTransactionCount,
+    openPreviousYear,
+    priorResultByHand,
   }
 }
 
@@ -808,9 +903,12 @@ export async function previewYearEndClosing(
     (r) => r.account_class >= 3 && r.account_class <= 8
   )
 
-  // Build closing lines: zero each result account
-  const closingLines: CreateJournalEntryLineInput[] = []
+  // The year's result per account, for the summary card and the tax check.
+  // The accounts themselves are not closed: the closing entry books only the
+  // result, through 8999 Årets resultat, so every account keeps its balance
+  // and the huvudbok agrees with the resultaträkning after the close.
   const resultAccountSummary: { account_number: string; account_name: string; amount: number }[] = []
+  let signedResult = 0
 
   for (const account of resultAccounts) {
     const netBalance = account.closing_debit - account.closing_credit
@@ -823,62 +921,41 @@ export async function previewYearEndClosing(
       amount: netBalance,
     })
 
-    // To zero this account: reverse its net balance
-    if (netBalance > 0) {
-      // Account has debit balance → credit it to zero
-      closingLines.push({
-        account_number: account.account_number,
-        debit_amount: 0,
-        credit_amount: roundOre(netBalance),
-        line_description: `Closing: ${account.account_name}`,
-      })
-    } else {
-      // Account has credit balance → debit it to zero
-      closingLines.push({
-        account_number: account.account_number,
-        debit_amount: roundOre(Math.abs(netBalance)),
-        credit_amount: 0,
-        line_description: `Closing: ${account.account_name}`,
-      })
-    }
+    // A credit balance (revenue) adds to the result, a debit balance (cost)
+    // takes from it. Each account rounded first, as it is booked.
+    signedResult += roundOre(-netBalance)
   }
 
-  // Final line: transfer net result to closing account (2099/2010)
-  // Net result = revenue - expenses + financial
-  // If positive (profit): credit to equity (2099/2010)
-  // If negative (loss): debit to equity (2099/2010)
-  const totalClosingDebit = closingLines.reduce((sum, l) => sum + l.debit_amount, 0)
-  const totalClosingCredit = closingLines.reduce((sum, l) => sum + l.credit_amount, 0)
-
-  // netResult must equal, by construction, the signed amount transferred to the
-  // closing account (2099/2010) by the balancing line below: positive = credit
-  // = vinst, negative = debit = forlust. It is deliberately NOT taken from
+  // netResult is the net of every class 3-8 account, 8999 included: positive
+  // = vinst, negative = forlust. It is deliberately NOT taken from
   // generateIncomeStatement: that report excludes source_type='year_end'
   // entries, and bokslut-flow entries (annual depreciation, dispositioner)
   // carry that tag, so the income-statement figure misses them and the
   // summary card would mismatch the bokslutsverifikation table (issue #766).
-  const netResult = roundOre(totalClosingDebit - totalClosingCredit)
+  // A result already moved to equity by hand (Dr 8999 / Cr 2099) nets to 0
+  // here, so it is never booked twice.
+  const netResult = roundOre(signedResult)
+  const resultAmount = roundOre(Math.abs(netResult))
 
-  const balancingAmount = roundOre(Math.abs(totalClosingDebit - totalClosingCredit))
-
-  if (balancingAmount > ORE_TOLERANCE) {
-    if (totalClosingDebit > totalClosingCredit) {
-      // More debits than credits → need credit on closing account
-      closingLines.push({
+  // The closing entry (resultatavslut): Dr 8999 / Cr the closing account
+  // (2099/2010) for a profit, the reverse for a loss.
+  const closingLines: CreateJournalEntryLineInput[] = []
+  if (resultAmount > ORE_TOLERANCE) {
+    const profit = netResult > 0
+    closingLines.push(
+      {
+        account_number: ARETS_RESULTAT_CLOSING_ACCOUNT,
+        debit_amount: profit ? resultAmount : 0,
+        credit_amount: profit ? 0 : resultAmount,
+        line_description: 'Årets resultat',
+      },
+      {
         account_number: closingAccount,
-        debit_amount: 0,
-        credit_amount: balancingAmount,
+        debit_amount: profit ? 0 : resultAmount,
+        credit_amount: profit ? resultAmount : 0,
         line_description: `Årets resultat → ${closingAccountName}`,
-      })
-    } else {
-      // More credits than debits → need debit on closing account
-      closingLines.push({
-        account_number: closingAccount,
-        debit_amount: balancingAmount,
-        credit_amount: 0,
-        line_description: `Årets resultat → ${closingAccountName}`,
-      })
-    }
+      },
+    )
   }
 
   // Fetch fiscal period for closing date
@@ -930,6 +1007,7 @@ export async function previewYearEndClosing(
         projectedIbNet: roundOre(
           resultAccountLeftover(rows, closingAccount) + netResult + (currencyRevaluation?.netEffect ?? 0),
         ),
+        readPeriodRows: (nextPeriodId) => nextYearRows(supabase, companyId, nextPeriodId),
       })
     : null
 
@@ -949,10 +1027,10 @@ export async function previewYearEndClosing(
  * Execute year-end closing for a fiscal period.
  *
  * 1. Validate readiness
- * 2. Run currency revaluation (FX gains/losses to 3960/7960)
+ * 2. Run currency revaluation (FX gains/losses to 3960/7960, valutakonton to 8331/8336)
  * 2a. Turn it back (återföring) on the next year's first day
  * 3. Generate closing preview and check öre balance
- * 4. Create closing entry (zeros class 3-8 accounts)
+ * 4. Create closing entry (books årets resultat: Dr 8999 / Cr 2099 or 2010 for a profit)
  * 5. Set closing_entry_id on the period
  * 6. Resolve next fiscal period (reuse existing or create new)
  * 7. Lock the period
@@ -1003,8 +1081,9 @@ export async function executeYearEndClosing(
   }
 
   // 2. Execute currency revaluation BEFORE closing entry
-  //    Revaluation posts to 3960/7960 (class 3/7 result accounts) which
-  //    the closing entry then zeros out.
+  //    Revaluation posts to 3960/7960 and, for the valutakonton, 8331/8336
+  //    (class 3, 7 and 8 result accounts), which the closing entry then
+  //    carries into årets resultat.
   const revaluationResult = await executeCurrencyRevaluation(
     supabase,
     companyId,
@@ -1047,7 +1126,12 @@ export async function executeYearEndClosing(
   })
 
   if (preview.closingLines.length === 0) {
-    throw new Error('No result accounts to close: period has no activity')
+    if (preview.resultAccountSummary.length === 0) {
+      throw new Error('No result accounts to close: period has no activity')
+    }
+    // The result accounts net to 0: nothing to carry into equity, typically
+    // because the result was already moved there by hand through 8999.
+    throw new Error('Result is zero: nothing to carry into equity')
   }
 
   // 3a. INVARIANT: closing entry must balance to the öre before commit.
@@ -1087,7 +1171,8 @@ export async function executeYearEndClosing(
   })
 
   // 4a. INVARIANT: after the closing entry, class 3-8 net must be exactly 0
-  // (to the öre). If not, we have a logic bug: fail loud rather than
+  // (to the öre): 8999 carries the negated result of 3000-8989. If not, we
+  // have a logic bug: fail loud rather than
   // proceed into IB generation with a corrupt trial balance.
   // createJournalEntry has no transactional grouping with the next call;
   // the engine commits atomically per-entry via commit_journal_entry RPC,
@@ -1103,7 +1188,7 @@ export async function executeYearEndClosing(
     resultNet = roundOre(resultNet)
     if (Math.abs(resultNet) > ORE_TOLERANCE) {
       throw new Error(
-        `Resultatkonton (klass 3-8) saknar nollställning efter bokslut: nettot är ${resultNet} SEK`
+        `Resultatkonton (klass 3-8) går inte jämnt ut efter bokslutet: nettot är ${resultNet} SEK`
       )
     }
   } catch (err) {

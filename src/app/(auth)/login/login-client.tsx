@@ -7,6 +7,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/ui/use-toast'
@@ -75,7 +76,9 @@ import type { BankIdResult } from '@/components/auth/BankIdAuth'
 
 const BankIdAuth = dynamic(
   () => import('@/components/auth/BankIdAuth').then((module) => module.BankIdAuth),
-  { ssr: false },
+  // The button is loaded in the browser: its height is kept until then, so
+  // what stands under it does not move.
+  { ssr: false, loading: () => <Skeleton className="animate-late h-11 w-full rounded-md" /> },
 )
 
 /**
@@ -301,7 +304,8 @@ export function LoginClient({
 
     if (result.error === 'email_unconfirmed') {
       // The BankID identity exists but its e-mail was never confirmed: the
-      // server re-sent the confirmation mail and explains what to do.
+      // server tries to re-send the confirmation mail, and its message says
+      // what came of it.
       setFormError({ kind: 'bankid', message: result.message ?? tAuth('bankid_email_unconfirmed') })
       return
     }

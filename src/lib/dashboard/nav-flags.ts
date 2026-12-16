@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { OPEN_EXPENSE_REPORT_STATUSES } from '@/lib/documents/expense-report-hold'
 
 export interface DashboardNavFlags {
   /** An active WooCommerce/Shopify connection or already-imported webshop orders. */
@@ -17,6 +18,12 @@ export interface DashboardNavFlags {
    * row: days fetched from a since-disconnected venue stay reachable.
    */
   hasPosSales: boolean
+  /**
+   * A spend connection, live or ended (lib/spend). Gates the Kortköp row:
+   * expenses received from a since-disconnected platform stay reachable. A
+   * connection still at the provider's consent page does not count.
+   */
+  hasSpend: boolean
 }
 
 const FALLBACK_CODES = new Set(['PGRST202', '42883', '42501'])
@@ -39,10 +46,11 @@ export async function getDashboardNavFlags(
   // The expense probe runs beside the RPC rather than inside it: extending
   // get_dashboard_nav_flags would need a migration for one limit-1 read, and
   // the two waves overlap so the layout pays no extra round trip.
-  const [rpc, expenseClaims, posSales] = await Promise.all([
+  const [rpc, expenseClaims, posSales, spend] = await Promise.all([
     supabase.rpc('get_dashboard_nav_flags', { p_company_id: companyId }),
     probeExpenseClaims(supabase, companyId),
     probePosConnections(supabase, companyId),
+    probeSpendConnections(supabase, companyId),
   ])
   if (!rpc.error) {
     const row = (Array.isArray(rpc.data) ? rpc.data[0] : rpc.data) as
@@ -54,12 +62,13 @@ export async function getDashboardNavFlags(
       hasMileageTrips: row?.has_mileage_trips === true,
       hasExpenseClaims: expenseClaims,
       hasPosSales: posSales,
+      hasSpend: spend,
     }
   }
   if (!FALLBACK_CODES.has(rpc.error.code ?? '')) {
-    return { hasWebshop: false, hasMileageTrips: false, hasExpenseClaims: expenseClaims, hasPosSales: posSales }
+    return { hasWebshop: false, hasMileageTrips: false, hasExpenseClaims: expenseClaims, hasPosSales: posSales, hasSpend: spend }
   }
-  return { ...(await getDashboardNavFlagsViaProbes(supabase, companyId)), hasExpenseClaims: expenseClaims, hasPosSales: posSales }
+  return { ...(await getDashboardNavFlagsViaProbes(supabase, companyId)), hasExpenseClaims: expenseClaims, hasPosSales: posSales, hasSpend: spend }
 }
 
 async function probePosConnections(supabase: SupabaseClient, companyId: string): Promise<boolean> {
@@ -72,21 +81,42 @@ async function probePosConnections(supabase: SupabaseClient, companyId: string):
   return !error && (data?.length ?? 0) > 0
 }
 
-async function probeExpenseClaims(supabase: SupabaseClient, companyId: string): Promise<boolean> {
+async function probeSpendConnections(supabase: SupabaseClient, companyId: string): Promise<boolean> {
   const { data, error } = await supabase
-    .from('expense_claims')
+    .from('spend_connections')
     .select('id')
     .eq('company_id', companyId)
+    .neq('status', 'connecting')
     .limit(1)
-  // A failed probe hides the row; the page and API work regardless.
+  // A failed probe (or a database without the table yet) hides the row; the page works regardless.
   return !error && (data?.length ?? 0) > 0
+}
+
+/**
+ * Whether the company has anything on the Utlägg page: a registered claim,
+ * or an expense an employee reported through their own login that waits for
+ * a decision there (the first utlägg of a company can arrive that way).
+ */
+async function probeExpenseClaims(supabase: SupabaseClient, companyId: string): Promise<boolean> {
+  const [claims, reports] = await Promise.all([
+    supabase.from('expense_claims').select('id').eq('company_id', companyId).limit(1),
+    supabase
+      .from('employee_expense_reports')
+      .select('id')
+      .eq('company_id', companyId)
+      .in('status', [...OPEN_EXPENSE_REPORT_STATUSES])
+      .limit(1),
+  ])
+  // A failed probe (or a database without the table yet) counts for nothing; the page and API work regardless.
+  const found = (probe: { data: unknown[] | null; error: unknown }) => !probe.error && (probe.data?.length ?? 0) > 0
+  return found(claims) || found(reports)
 }
 
 /** The pre-RPC implementation, kept verbatim as the fallback. */
 export async function getDashboardNavFlagsViaProbes(
   supabase: SupabaseClient,
   companyId: string,
-): Promise<Omit<DashboardNavFlags, 'hasExpenseClaims' | 'hasPosSales'>> {
+): Promise<Omit<DashboardNavFlags, 'hasExpenseClaims' | 'hasPosSales' | 'hasSpend'>> {
   const [woo, shopify, zettle, orders, trips] = await Promise.all([
     supabase.from('woocommerce_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),
     supabase.from('shopify_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),

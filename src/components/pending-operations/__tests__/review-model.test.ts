@@ -7,6 +7,9 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { PendingOperation } from '@/types'
+import { formatCurrency } from '@/lib/utils'
+import en from '@/messages/en.json'
+import sv from '@/messages/sv.json'
 import {
   APPROVAL_PREVIEW_ROWS,
   approvalPreviewOf,
@@ -104,6 +107,14 @@ describe('proposalFacts: the typed fields per operation type', () => {
     expect(voucherFacts(data)[2].value).toEqual({ kind: 'code', text: 'A' })
     // A toEntryPreview payload states no series: the engine picks it at commit.
     expect(labels(voucherFacts(data, false))).toEqual(['Datum', 'Beskrivning'])
+    // A räkenskapsår the approval opens is stated beside the date that opens it.
+    const opens = voucherFacts({ ...data, opens_fiscal_year: { start: '2027-01-01', end: '2027-12-31' } }, false)
+    expect(labels(opens)).toEqual(['Datum', 'preview_opens_fiscal_year', 'Beskrivning'])
+    expect(opens[1].value).toEqual({
+      kind: 'message',
+      key: 'preview_opens_fiscal_year_value',
+      values: { from: '2027-01-01', to: '2027-12-31' },
+    })
     const withVat = { ...data, vat_declaration: { summary: 'Ruta 48 ökar med 600 kr', status: 'ok', counted: true, rutor_change: { '48': 600 } } }
     expect(labels(voucherFacts(withVat))).toContainEqual('preview_vat_declaration')
     expect(vatDeclarationSummary({ summary: 'x', status: 'ok', counted: true, rutor_change: {} })).toBeNull()
@@ -116,6 +127,39 @@ describe('proposalFacts: the typed fields per operation type', () => {
       'Datum',
       'Banktransaktion',
     ])
+  })
+
+  // The approval adds a standard BAS account the chart lacks: the card says
+  // which, for every proposal that names one.
+  it.each(['categorize_transaction', 'bulk_book_transactions', 'create_voucher'])('%s: the accounts the approval adds, by number and name', (type) => {
+    const lines = [
+      { account_number: '2645', account_name: 'Beräknad ingående moms', debit_amount: 25, credit_amount: 0 },
+      { account_number: '6990', account_name: 'Övriga externa kostnader', debit_amount: 100, credit_amount: 0 },
+      { account_number: '1930', debit_amount: 0, credit_amount: 125 },
+    ]
+    const added = (accounts: unknown) => proposalFacts(type, { lines, will_activate_accounts: accounts })![0].find((fact) => fact.id === 'added_accounts')
+    expect(added(['6990'])).toEqual({
+      id: 'added_accounts',
+      label: { key: 'preview_added_accounts' },
+      value: { kind: 'message', key: 'preview_added_accounts_value', values: { count: 1, accounts: '6990 Övriga externa kostnader' } },
+    })
+    expect(added(['2645', '6990'])?.value).toMatchObject({ values: { count: 2, accounts: '2645 Beräknad ingående moms, 6990 Övriga externa kostnader' } })
+    expect(added(undefined)).toBeUndefined()
+    expect(added([])).toBeUndefined()
+  })
+
+  it('says in Swedish and English that the account is added', async () => {
+    const { createTranslator } = await import('next-intl')
+    const say = (locale: 'sv' | 'en', count: number, accounts: string) => {
+      const t = createTranslator({ locale, messages: { sv, en }[locale], namespace: 'pending' as never }) as unknown as (
+        key: string,
+        values: Record<string, string | number>,
+      ) => string
+      return t('preview_added_accounts_value', { count, accounts })
+    }
+    expect(say('sv', 1, '6990 Övriga externa kostnader')).toBe('Kontot 6990 Övriga externa kostnader läggs till i kontoplanen')
+    expect(say('sv', 2, '2645 Moms, 6990 Övrigt')).toBe('Kontona 2645 Moms, 6990 Övrigt läggs till i kontoplanen')
+    expect(say('en', 1, '6990 Other')).toBe('Account 6990 Other is added to the chart of accounts')
   })
 
   it('a samlingsverifikat: a date range when the rows span several days', () => {
@@ -151,6 +195,13 @@ describe('headlineAmount', () => {
     expect(headlineAmount(op({ operation_type: 'create_customer', preview_data: { name: 'A' } }))).toBeNull()
   })
 
+  it("is null for a batch's sum across currencies, never for rows that state no currency", () => {
+    const lines = [{ amount: 100, currency: 'SEK' }, { amount: 200, currency: 'EUR' }]
+    expect(headlineAmount(op({ preview_data: { total_amount: 300, currency: 'SEK', lines } }))).toBeNull()
+    expect(headlineAmount(op({ preview_data: { total_amount: 100, currency: 'SEK', lines: lines.slice(0, 1) } }))).toEqual({ value: 100, currency: 'SEK' })
+    expect(headlineAmount(op({ preview_data: { total_amount: 3000, lines: VOUCHER_LINES } }))).toEqual({ value: 3000, currency: 'SEK' })
+  })
+
   it('is null for a pairing of documents with verifikat: its total counts files, not kronor', () => {
     const preview = {
       total: 2,
@@ -164,6 +215,19 @@ describe('headlineAmount', () => {
       ],
     }
     expect(headlineAmount(op({ operation_type: 'link_documents_to_vouchers', preview_data: preview }))).toBeNull()
+  })
+
+  it('is null for removing an inbox item: the amount read off its document is not something to book', () => {
+    const preview = {
+      inbox_item_deleted: true,
+      document_kept: true,
+      can_be_put_back: true,
+      file_name: 'register.pdf',
+      supplier_name: null,
+      amount: 0.04,
+      currency: 'SEK',
+    }
+    expect(headlineAmount(op({ operation_type: 'delete_inbox_item', preview_data: preview }))).toBeNull()
   })
 })
 
@@ -539,7 +603,7 @@ describe('reviewHistory', () => {
 
   it('says how a resolved proposal ended', () => {
     const at = '2026-11-15T08:00:00.000Z'
-    expect(reviewHistory(op({ status: 'committed', resolved_at: at })).at(-1)).toEqual({ kind: 'approved', at })
+    expect(reviewHistory(op({ status: 'committed', resolved_at: at })).at(-1)).toEqual({ kind: 'approved', at, by: null })
     expect(
       reviewHistory(op({ status: 'rejected', resolved_at: at, rejection_category: 'wrong_amount', rejection_reason: 'Fel belopp ' })).at(-1),
     ).toEqual({ kind: 'rejected', at, category: 'wrong_amount', reason: 'Fel belopp' })
@@ -548,8 +612,34 @@ describe('reviewHistory', () => {
     expect(reviewHistory(expired).at(-1)).toEqual({ kind: 'expired', at })
     expect(
       reviewHistory(op({ status: 'rejected', resolved_at: at, result_data: { auto_rejected: true, reason: 'already_booked' } })).at(-1),
-    ).toEqual({ kind: 'handled_elsewhere', at })
+    ).toEqual({ kind: 'handled_elsewhere', at, reason: 'already_booked' })
+    expect(
+      reviewHistory(op({ status: 'rejected', resolved_at: at, result_data: { auto_rejected: true, reason: 'account_exists' } })).at(-1),
+    ).toEqual({ kind: 'handled_elsewhere', at, reason: 'account_exists' })
     expect(reviewHistory(op({ status: 'failed_partial', resolved_at: at })).at(-1)).toEqual({ kind: 'failed_partial', at })
+  })
+})
+
+describe('reviewHistory: who approved', () => {
+  const at = '2026-11-15T08:00:00.000Z'
+  const PERSON = '22222222-2222-4222-8222-222222222222'
+
+  it("an AI's approval in chat: the AI and the person whose connection it used", () => {
+    const committed = op({
+      status: 'committed',
+      resolved_at: at,
+      result_data: { approver: { actor_type: 'mcp_oauth', actor_label: 'Claude (Anthropic)', user_id: PERSON, door: 'mcp_chat' } },
+    })
+    expect(reviewHistory(committed).at(-1)).toEqual({
+      kind: 'approved',
+      at,
+      by: { kind: 'agent', actorType: 'mcp_oauth', actorLabel: 'Claude (Anthropic)', userId: PERSON },
+    })
+  })
+
+  it('a person approving in the app: the person alone', () => {
+    const committed = op({ status: 'committed', resolved_at: at, result_data: { approver: { actor_type: 'user', actor_label: null, user_id: PERSON } } })
+    expect(reviewHistory(committed).at(-1)).toEqual({ kind: 'approved', at, by: { kind: 'person', userId: PERSON } })
   })
 })
 
@@ -623,6 +713,32 @@ describe('the review template of the types a person checks against a file', () =
       ['subtotal', 'vat_amount', 'total'],
     ])
     expect(groups?.[1][2]).toMatchObject({ strong: true, value: { kind: 'money', amount: 4411, currency: 'SEK' } })
+  })
+
+  it('states the särskild löneskatt pair a supplier invoice from the inbox books on top of its rows', () => {
+    const staged = {
+      extracted_supplier_name: 'Simulerad Pension AB',
+      subtotal: 21143.22,
+      vat_amount: 0,
+      total: 21143.22,
+      currency: 'SEK',
+    }
+    const groups = proposalFacts('create_supplier_invoice_from_inbox', {
+      ...staged,
+      slp: { base: 21143.22, rate: 0.2426, amount: 5129.35, debit_account: '7533', credit_account: '2514' },
+    })
+    expect(groups?.[2]).toEqual([
+      {
+        id: 'slp',
+        label: { key: 'preview_field.slp' },
+        value: {
+          kind: 'message',
+          key: 'preview_slp_value',
+          values: { amount: formatCurrency(5129.35, 'SEK'), debit: '7533', credit: '2514' },
+        },
+      },
+    ])
+    expect(proposalFacts('create_supplier_invoice_from_inbox', staged)).toHaveLength(2)
   })
 
   it('states the invoice of a match: the bank row is the underlag', () => {

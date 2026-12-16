@@ -53,6 +53,7 @@ vi.mock('@/lib/core/documents/supplier-invoice-underlag', () => ({
 }))
 
 import { reanchorOrphanedSupplierInvoiceDocuments } from '@/lib/core/documents/supplier-invoice-underlag'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { loadPaymentEntryLinks, syncInvoiceStatusFromPaymentEntry } from '@/lib/bookkeeping/payment-sync'
 
 import { DELETE } from '../route'
@@ -161,6 +162,118 @@ describe('DELETE /api/bookkeeping/journal-entries/[id]', () => {
     expect(status).toBe(400)
     expect(body.error).toBe(refusal)
     expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+  })
+
+  // Half of a month end's currency revaluation pair is undone only by a storno
+  // of each half on its own date: the RPC refuses the delete
+  // (is_month_end_revaluation_half, migration 20261210021600) with a sentence
+  // that names the pair and the way out, which must reach the user as written.
+  it("answers 400 with the RPC refusal verbatim for half of a month end's currency revaluation pair", async () => {
+    const refusal =
+      'Verifikatet är ena halvan av valutaomvärderingen per månadsskifte och dess återföring, som tar ut varandra över månadsskiftet, och raderas inte ensamt. Makulera båda verifikaten, vart och ett på sitt eget datum.'
+    enqueue({ data: { id: 'je-1', source_type: 'currency_revaluation', source_id: 'je-0' } })
+    enqueue({ data: [] })
+    enqueue({ error: { message: refusal, code: 'P0001', hint: 'fx_monthly_revaluation_pair', details: 'je-1' } })
+
+    const { status, body } = await parseJsonResponse<{ error: string }>(await run())
+
+    expect(status).toBe(400)
+    expect(body.error).toBe(refusal)
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+  })
+
+  // A verifikat dated on or before the company's lock date stays (migration
+  // 20261211075112): the sentence names the lock date and the way out, and
+  // must reach the user as written.
+  it('answers 400 with the RPC refusal verbatim behind the lock date', async () => {
+    const refusal = 'Bokföringen är låst t.o.m. 2026-03-31: använd rättelseverifikat (storno).'
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null } })
+    enqueue({ data: [{ id: 'doc-1' }] })
+    enqueue({ error: { message: refusal, code: 'P0001' } })
+
+    const { status, body } = await parseJsonResponse<{ error: string }>(await run())
+
+    expect(status).toBe(400)
+    expect(body.error).toBe(refusal)
+    expect(getErrorMessage(body, { context: 'journal_entry' })).toBe(refusal)
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+  })
+
+  // The verifikat a K3 transition was booked with is undone by storno, which
+  // opens the transition again: the RPC refuses the delete by its registered
+  // name (PT409, migration 20261210060512), and the route answers that code,
+  // an expected refusal, never an error log.
+  it("answers a typed 409 naming the storno for the K3 transition's verifikat", async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'system', source_id: null, import_batch_id: null, reverses_id: null } })
+    enqueue({ data: [] })
+    enqueue({
+      error: {
+        code: 'PT409',
+        message: 'JOURNAL_ENTRY_DELETE_K3_TRANSITION',
+        hint: 'Reverse the transition voucher (storno): the transition opens again with its component splits and is booked again.',
+        details: 'je-1',
+      },
+    })
+
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; details?: { entry_id?: string }; remediation?: { tool?: string } }
+    }>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_DELETE_K3_TRANSITION')
+    expect(body.error.message).toMatch(/^Verifikatet bokför övergången till K3 och kan inte raderas\./)
+    expect(body.error.message).toContain('Återför det med storno')
+    expect(body.error.details?.entry_id).toBe('je-1')
+    expect(body.error.remediation?.tool).toBe('gnubok_reverse_journal_entry')
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_K3_TRANSITION')).toBe(true)
+  })
+
+  // A card expense's verifikat (migration 20261214161513): the RPC refuses
+  // the one a card expense booked before is linked to, and a storno that
+  // released one, by their registered names (PT409); the route answers each
+  // as an expected refusal that says what to do instead.
+  const spendRefusal = (message: string) => ({
+    error: { code: 'PT409', message, hint: '...', details: 'je-1' },
+  })
+  type RefusalBody = { error: { code: string; message: string; details?: { entry_id?: string }; remediation?: { tool?: string } } }
+
+  it('answers a typed 409 naming the storno for the verifikat a card expense is linked to', async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null, import_batch_id: null, reverses_id: null } })
+    enqueue({ data: [] })
+    enqueue(spendRefusal('JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK'))
+
+    const { status, body } = await parseJsonResponse<RefusalBody>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK')
+    expect(body.error.message).toMatch(/^Verifikatet bokför en kortutgift i Kortköp och kan inte raderas/)
+    expect(body.error.message).toContain('Återför det med storno')
+    expect(body.error.details?.entry_id).toBe('je-1')
+    expect(body.error.remediation?.tool).toBe('gnubok_reverse_journal_entry')
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK')).toBe(true)
+  })
+
+  it('answers a typed 409 for a storno that released a card expense, pointing at the linked verifikat, never at this storno', async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'storno', source_id: null, import_batch_id: null, reverses_id: 'je-0' } })
+    // The SIE pre-check reads the reversed verifikat: no SIE import.
+    enqueue({ data: { import_batch_id: null, status: 'reversed' } })
+    enqueue({ data: [] })
+    enqueue(spendRefusal('JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO'))
+
+    const { status, body } = await parseJsonResponse<RefusalBody>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO')
+    expect(body.error.message).toContain('Stornot står kvar')
+    expect(body.error.message).toContain('återför verifikatet som utgiften är kopplad till')
+    expect(body.error.message).not.toContain('Återför det med storno')
+    expect(body.error.details?.entry_id).toBe('je-1')
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO')).toBe(true)
   })
 
   // The payment row and bank rows are linked by ON DELETE SET NULL FKs, so the

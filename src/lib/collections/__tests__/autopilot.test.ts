@@ -48,8 +48,8 @@ describe('pure rules', () => {
   })
 
   it('titles the staged operation in Swedish', () => {
-    expect(batchTitle('2026-10-06', 1)).toBe('Inkassoomgång 2026-10-06: 1 faktura att granska')
-    expect(batchTitle('2026-10-06', 3)).toBe('Inkassoomgång 2026-10-06: 3 fakturor att granska')
+    expect(batchTitle('2026-10-06', 1).text).toBe('Inkassoomgång 2026-10-06: 1 faktura att granska')
+    expect(batchTitle('2026-10-06', 3).text).toBe('Inkassoomgång 2026-10-06: 3 fakturor att granska')
   })
 })
 
@@ -258,6 +258,23 @@ describe('stageDailyBatch', () => {
     const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
     expect(await runWithTrace(traceId, () => stage(world))).toMatchObject({ status: 'staged' })
     expect(batches(world)[0]).toMatchObject({ operation_type: COLLECTIONS_BATCH_TYPE, trace_id: traceId })
+  })
+
+  it('sends pending_operation.created for the batch, and rejected when it goes undecided', async () => {
+    const sent: Array<[string, string]> = []
+    eventBus.on('pending_operation.created', (p) => void sent.push(['created', p.operationId]))
+    eventBus.on('pending_operation.rejected', (p) => void sent.push([`rejected: ${p.rejectionCategory}`, p.operationId]))
+    const world = await ladderWorld()
+    await stage(world)
+    const first = batches(world)[0]!
+    first.created_at = new Date(world.now().getTime() - 73 * 3_600_000).toISOString()
+    ;(first.params as BatchParams).batch_date = '2026-10-03'
+    await stage(world)
+    expect(sent).toEqual([
+      ['created', first.id],
+      ['rejected: expired', first.id],
+      ['created', batches(world)[1]!.id],
+    ])
   })
 
   it('stages nothing when nothing qualifies', async () => {

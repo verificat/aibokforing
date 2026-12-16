@@ -5,10 +5,21 @@
  * header fields only, an unsettled invoice only, never a field the posted
  * registration verifikat carries, and never a journal table.
  */
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTableMockSupabase, type TableMockResolver } from '@/tests/helpers'
 import type { OperationContext } from '@/lib/operations/types'
+import { anchorSupplierInvoiceDocument } from '@/lib/core/documents/supplier-invoice-underlag'
+import { rejectSupersededInboxConversions } from '@/lib/pending-operations/supersede'
 import { PAYMENT_DAY_NOT_MOVED_WARNING, updateSupplierInvoiceHeader } from '../update-header'
+
+// What follows an attached underlag, pinned by call: the anchoring and the
+// staged-conversion sweep have their own tests.
+vi.mock('@/lib/core/documents/supplier-invoice-underlag', () => ({
+  anchorSupplierInvoiceDocument: vi.fn(async () => null),
+}))
+vi.mock('@/lib/pending-operations/supersede', () => ({
+  rejectSupersededInboxConversions: vi.fn(async () => 0),
+}))
 
 const COMPANY = 'company-1'
 const INVOICE = 'si-1'
@@ -244,6 +255,161 @@ describe('updateSupplierInvoiceHeader: an open bank payment keeps its day', () =
   })
 })
 
+describe('updateSupplierInvoiceHeader: "dras automatiskt" where the app offers it', () => {
+  const UNMARKED = { ...STORED, status: 'approved', approved_at: '2026-07-01T08:00:00Z', total: 1000, credited_invoice_id: null, auto_debit: false }
+  const payments = (batches: unknown[] = [], orders: unknown[] = []) => ({
+    supplier_payment_batch_items: { data: batches },
+    payment_orders: { data: orders },
+  })
+  const ORDER = {
+    id: 'po-1',
+    supplier_invoice_id: INVOICE,
+    status: 'accepted',
+    created_at: '2026-06-01T09:00:00Z',
+    requested_execution_date: FUTURE,
+    supplier_invoice_payment_id: null,
+    provider_status: 'ACSP',
+    provider_error_code: null,
+  }
+  const FILE_ROW = { supplier_invoice_id: INVOICE, batch: { id: 'batch-1', status: 'created', created_at: '2026-06-01T09:00:00Z' } }
+
+  it('marks an unpaid invoice that nothing pays', async () => {
+    const { ctx, written } = setup(invoiceTable(UNMARKED), COMPANY, payments())
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true })
+
+    expect(outcome).toMatchObject({ ok: true, data: { auto_debit: true } })
+    expect(written()).toEqual([{ auto_debit: true }])
+  })
+
+  it('refuses while a bank payment or a payment file carries the invoice, dry run included: it would be paid twice', async () => {
+    const cases: Array<[ReturnType<typeof payments>, Record<string, unknown>]> = [
+      [payments([], [ORDER]), { reason: 'bank_payment', payment_order_id: 'po-1' }],
+      [payments([FILE_ROW]), { reason: 'payment_file', batch_id: 'batch-1' }],
+    ]
+    for (const [others, details] of cases) {
+      for (const dryRun of [true, false]) {
+        const { ctx, written } = setup(invoiceTable(UNMARKED), COMPANY, others)
+        const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true }, { dryRun })
+        expect(outcome).toMatchObject({ ok: false, code: 'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY', details })
+        expect(written()).toEqual([])
+      }
+    }
+  })
+
+  it('a cancelled payment file or a failed bank payment carries nothing', async () => {
+    const { ctx, written } = setup(
+      invoiceTable(UNMARKED),
+      COMPANY,
+      payments([{ ...FILE_ROW, batch: { ...FILE_ROW.batch, status: 'cancelled' } }], [{ ...ORDER, status: 'failed' }]),
+    )
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true })
+
+    expect(outcome.ok).toBe(true)
+    expect(written()).toEqual([{ auto_debit: true }])
+  })
+
+  it('refuses a credit note, by its flag or by its sign', async () => {
+    for (const credit of [
+      { ...UNMARKED, is_credit_note: true, credited_invoice_id: 'si-0', total: -1000 },
+      { ...UNMARKED, total: -1000, remaining_amount: -1000 },
+    ]) {
+      const { ctx, written } = setup(invoiceTable(credit), COMPANY, payments())
+      const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true })
+      expect(outcome).toMatchObject({ ok: false, code: 'SI_AUTO_DEBIT_CREDIT_NOTE' })
+      expect(written()).toEqual([])
+    }
+  })
+
+  it('a failed read of the payments refuses: it is never taken for "no payment"', async () => {
+    const { ctx, written } = setup(invoiceTable(UNMARKED), COMPANY, {
+      supplier_payment_batch_items: { data: [] },
+      payment_orders: { data: null, error: { message: 'boom' } },
+    })
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true })
+
+    expect(outcome).toMatchObject({ ok: false, code: 'UNKNOWN_ERROR' })
+    expect(written()).toEqual([])
+  })
+
+  it('taking the mark off, or sending back a mark already set, reads no payment and is never refused', async () => {
+    for (const [stored, patch] of [
+      [{ ...UNMARKED, auto_debit: true }, { auto_debit: false }],
+      [{ ...UNMARKED, auto_debit: true }, { auto_debit: true }],
+      [{ ...UNMARKED, total: -1000 }, { auto_debit: false }],
+    ] as const) {
+      const { ctx, mock } = setup(invoiceTable(stored), COMPANY, payments([FILE_ROW], [ORDER]))
+      const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, patch)
+      expect(outcome.ok).toBe(true)
+      expect(mock.tables()).not.toContain('payment_orders')
+    }
+  })
+
+  it('the write holds only while the mark is what the checks read: a change made in between is never overwritten', async () => {
+    const pinnedMark = (mock: ReturnType<typeof setup>['mock']) =>
+      mock.findCalls('supplier_invoices', 'eq').filter(([column]) => column === 'auto_debit').map(([, value]) => value)
+    for (const [stored, patch] of [
+      [UNMARKED, { auto_debit: true }],
+      [UNMARKED, { auto_debit: false }],
+      [{ ...UNMARKED, auto_debit: true }, { auto_debit: false }],
+    ] as const) {
+      const { ctx, mock } = setup(invoiceTable(stored), COMPANY, payments())
+      const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, patch)
+      expect(outcome.ok).toBe(true)
+      expect(pinnedMark(mock)).toEqual([stored.auto_debit])
+    }
+
+    // A patch without the mark leaves it out of the write's conditions.
+    const notes = setup(invoiceTable(UNMARKED), COMPANY, payments())
+    await updateSupplierInvoiceHeader(notes.ctx, INVOICE, { notes: 'Autogiro' })
+    expect(pinnedMark(notes.mock)).toEqual([])
+
+    // Set meanwhile by someone else: the stored value sent back matches no row.
+    const { ctx } = setup(invoiceTable(UNMARKED, { writeMatches: false, after: { ...UNMARKED, auto_debit: true } }), COMPANY, payments())
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: false })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_EDIT_CONFLICT' })
+  })
+
+  it('a payment made after the check is refused the mark by the database, answered as the rule refuses it', async () => {
+    const refusal = {
+      code: '23514',
+      message: 'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY',
+      details: JSON.stringify({ reason: 'payment_file', batch_id: 'batch-2', supplier_invoice_id: INVOICE }),
+    }
+    const table: TableMockResolver = (chain) => (isWrite(chain) ? { data: null, error: refusal } : invoiceTable(UNMARKED)(chain))
+    const { ctx } = setup(table, COMPANY, payments())
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { auto_debit: true })
+
+    expect(outcome).toMatchObject({
+      ok: false,
+      code: 'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY',
+      details: { reason: 'payment_file', batch_id: 'batch-2' },
+    })
+
+    // Any other failed write stays a failure.
+    const other: TableMockResolver = (chain) =>
+      isWrite(chain) ? { data: null, error: { code: '23514', message: 'violates check constraint' } } : invoiceTable(UNMARKED)(chain)
+    const failed = setup(other, COMPANY, payments())
+    expect(await updateSupplierInvoiceHeader(failed.ctx, INVOICE, { auto_debit: true })).toMatchObject({ ok: false, code: 'UNKNOWN_ERROR' })
+  })
+
+  it('finds the payment when the id comes in upper case', async () => {
+    const ID = '3b4c5d6e-7f80-4a1b-9c2d-0e1f2a3b4c5d'
+    const stored = { ...UNMARKED, id: ID }
+    const table: TableMockResolver = (chain) =>
+      !isWrite(chain) && String(eqValue(chain, 'id')).toLowerCase() === ID ? { data: stored } : { data: null }
+    const { ctx, written } = setup(table, COMPANY, payments([], [{ ...ORDER, supplier_invoice_id: ID }]))
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, ID.toUpperCase(), { auto_debit: true })
+
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY', details: { reason: 'bank_payment' } })
+    expect(written()).toEqual([])
+  })
+})
+
 describe('updateSupplierInvoiceHeader: what it refuses', () => {
   it('an update with no field is a validation error before anything is read', async () => {
     const { ctx, mock } = setup(invoiceTable(STORED))
@@ -348,5 +514,201 @@ describe('updateSupplierInvoiceHeader: what it refuses', () => {
       ok: false,
       code: 'UNKNOWN_ERROR',
     })
+  })
+})
+
+describe('updateSupplierInvoiceHeader: an underlag attached afterwards (document_id)', () => {
+  const DOC = 'doc-1'
+  const ITEM = 'item-1'
+  const FREE_DOC = {
+    id: DOC,
+    journal_entry_id: null as string | null,
+    is_current_version: true,
+    file_name: 'faktura.pdf',
+    mime_type: 'application/pdf',
+    file_size_bytes: 1000,
+  }
+  const OPEN_ITEM = { id: ITEM, document_id: DOC, source: 'email', created_at: '2026-12-01T08:00:00Z', extracted_data: null }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  /** The invoice table, answering the "another invoice holds it" read with `other`. */
+  function withOtherInvoice(table: TableMockResolver, other: { id: string } | null = null): TableMockResolver {
+    return (chain) => (eqValue(chain, 'document_id') !== undefined && !isWrite(chain) ? { data: other } : table(chain))
+  }
+
+  const hasCall = (chain: Chain, method: string) => chain.some((c) => c.method === method)
+  const updatePayload = (chain: Chain) => chain.find((c) => c.method === 'update')?.args[0] as Record<string, unknown> | undefined
+
+  function underlagSetup(
+    stored: Record<string, unknown> = STORED,
+    options: {
+      document?: Record<string, unknown> | null
+      other?: { id: string } | null
+      /** The open inbox item carrying the document; null when none does. */
+      openItem?: Record<string, unknown> | null
+      pinned?: boolean
+      /** Whether the claim of the item matches it (false: another door took it meanwhile). */
+      claimWins?: boolean
+      write?: { writeMatches?: boolean; after?: Record<string, unknown> | null }
+    } = {},
+  ) {
+    const document = options.document === undefined ? FREE_DOC : options.document
+    const openItem = options.openItem === undefined ? OPEN_ITEM : options.openItem
+    return setup(withOtherInvoice(invoiceTable(stored, options.write), options.other ?? null), COMPANY, {
+      // The check's own read (one row), then the available-documents read (a list).
+      document_attachments: (chain) =>
+        hasCall(chain, 'in') ? { data: document && document.journal_entry_id === null && document.is_current_version ? [document] : [] } : { data: document },
+      transactions: { data: options.pinned ? [{ document_id: DOC }] : [] },
+      invoice_inbox_items: (chain) => {
+        if (isWrite(chain)) {
+          // The claim names the invoice; the release clears it.
+          if (updatePayload(chain)?.created_supplier_invoice_id === INVOICE) return { data: options.claimWins === false ? [] : [{ id: ITEM }] }
+          return { data: [] }
+        }
+        if (hasCall(chain, 'maybeSingle')) return { data: openItem ? { id: openItem.id } : null }
+        return { data: openItem ? [openItem] : [] }
+      },
+    })
+  }
+
+  it('claims the inbox item first, attaches the document, and anchors it', async () => {
+    const { ctx, mock, written } = underlagSetup()
+
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+
+    expect(outcome).toMatchObject({ ok: true, data: { id: INVOICE, document_id: DOC } })
+    expect(written()).toEqual([{ document_id: DOC }])
+    // Never in place of an underlag attached meanwhile.
+    expect(mock.findCalls('supplier_invoices', 'is')).toContainEqual(['document_id', null])
+    // The item is claimed before the invoice is written, only while it is open.
+    const order = mock.tables().filter((table) => table === 'invoice_inbox_items' || table === 'supplier_invoices')
+    expect(order.lastIndexOf('invoice_inbox_items')).toBeLessThan(order.lastIndexOf('supplier_invoices'))
+    expect(mock.payloads('invoice_inbox_items', 'update')).toEqual([{ created_supplier_invoice_id: INVOICE }])
+    const guarded = mock.findCalls('invoice_inbox_items', 'is').map(([column]) => column)
+    expect(guarded).toEqual(
+      expect.arrayContaining(['created_supplier_invoice_id', 'created_journal_entry_id', 'matched_transaction_id', 'routed_to_arkiv_at']),
+    )
+    expect(rejectSupersededInboxConversions).toHaveBeenCalledWith(mock.supabase, COMPANY, ITEM, INVOICE)
+    expect(anchorSupplierInvoiceDocument).toHaveBeenCalledWith(mock.supabase, COMPANY, INVOICE)
+    // Nothing is booked: no journal table, no RPC.
+    expect(mock.tables()).not.toContain('journal_entries')
+    expect(mock.supabase.rpc).not.toHaveBeenCalled()
+  })
+
+  it('refuses when another door took the item between the check and the attach, and writes no invoice', async () => {
+    const { ctx, written } = underlagSetup(STORED, { claimWins: false })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({
+      ok: false,
+      code: 'SI_UNDERLAG_NOT_AVAILABLE',
+      details: { document_id: DOC, reason: 'inbox_item_taken', inbox_item_id: ITEM, race: true },
+    })
+    expect(written()).toEqual([])
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
+  })
+
+  it('gives the item back when the invoice write after the claim loses its race', async () => {
+    const { ctx, mock } = underlagSetup(STORED, { write: { writeMatches: false, after: { ...STORED, document_id: 'doc-9' } } })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_UNDERLAG_ALREADY_ATTACHED', details: { document_id: 'doc-9', reason: 'race' } })
+    expect(mock.payloads('invoice_inbox_items', 'update')).toEqual([
+      { created_supplier_invoice_id: INVOICE },
+      { created_supplier_invoice_id: null },
+    ])
+    // Only while the item still names this invoice.
+    expect(mock.findCalls('invoice_inbox_items', 'eq')).toContainEqual(['created_supplier_invoice_id', INVOICE])
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
+  })
+
+  it('gives the item back when the invoice write fails', async () => {
+    const failing: TableMockResolver = (chain) =>
+      isWrite(chain) ? { data: null, error: { message: 'boom' } } : invoiceTable(STORED)(chain)
+    const { ctx, mock } = setup(withOtherInvoice(failing), COMPANY, {
+      document_attachments: (chain) => (hasCall(chain, 'in') ? { data: [FREE_DOC] } : { data: FREE_DOC }),
+      transactions: { data: [] },
+      invoice_inbox_items: (chain) =>
+        isWrite(chain)
+          ? { data: updatePayload(chain)?.created_supplier_invoice_id === INVOICE ? [{ id: ITEM }] : [] }
+          : hasCall(chain, 'maybeSingle')
+            ? { data: { id: ITEM } }
+            : { data: [OPEN_ITEM] },
+    })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'UNKNOWN_ERROR' })
+    expect(mock.payloads('invoice_inbox_items', 'update')).toEqual([
+      { created_supplier_invoice_id: INVOICE },
+      { created_supplier_invoice_id: null },
+    ])
+  })
+
+  it('never replaces the underlag an invoice has', async () => {
+    const { ctx, mock, written } = underlagSetup({ ...STORED, document_id: 'doc-0' })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_UNDERLAG_ALREADY_ATTACHED', details: { document_id: 'doc-0' } })
+    expect(written()).toEqual([])
+    expect(mock.findCalls('invoice_inbox_items', 'update')).toEqual([])
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
+  })
+
+  it('takes the attached document sent back as no change', async () => {
+    const { ctx, mock } = underlagSetup({ ...STORED, document_id: DOC })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC, notes: 'Kontrollerad' })
+    expect(outcome.ok).toBe(true)
+    expect(mock.tables()).not.toContain('document_attachments')
+    expect(mock.findCalls('invoice_inbox_items', 'update')).toEqual([])
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
+  })
+
+  it('takes only the document of an open inbox item, and says why another is refused', async () => {
+    const cases: Array<[Parameters<typeof underlagSetup>[1], string]> = [
+      [{ document: { ...FREE_DOC, is_current_version: false } }, 'superseded'],
+      [{ document: { ...FREE_DOC, journal_entry_id: 'je-9' } }, 'on_verifikat'],
+      // An utlägg's receipt, a customer invoice's attachment or a taken item: no open inbox item carries it.
+      [{ openItem: null }, 'not_in_inbox'],
+      // Pinned to a bank row: the inbox picker does not offer it either.
+      [{ pinned: true }, 'not_in_inbox'],
+      [{ other: { id: 'si-2' } }, 'other_supplier_invoice'],
+    ]
+    for (const [options, reason] of cases) {
+      const { ctx, mock, written } = underlagSetup(STORED, options)
+      const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+      expect(outcome, reason).toMatchObject({ ok: false, code: 'SI_UNDERLAG_NOT_AVAILABLE', details: { document_id: DOC, reason } })
+      expect(written(), reason).toEqual([])
+      expect(mock.findCalls('invoice_inbox_items', 'update'), reason).toEqual([])
+    }
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
+  })
+
+  it('answers a document of another company, or none, as not found', async () => {
+    const { ctx, written } = underlagSetup(STORED, { document: null })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_UNDERLAG_NOT_FOUND' })
+    expect(written()).toEqual([])
+  })
+
+  it("keeps a self-billing invoice's own document", async () => {
+    const { ctx, written } = underlagSetup({ ...STORED, is_self_billed: true })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_SELF_BILL_IMMUTABLE', details: { fields: ['document_id'] } })
+    expect(written()).toEqual([])
+  })
+
+  it('attaches nothing to a paid invoice: the status rule of the header holds', async () => {
+    const { ctx, written } = underlagSetup({ ...STORED, status: 'paid', remaining_amount: 0 })
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC })
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_EDIT_INVALID_STATUS' })
+    expect(written()).toEqual([])
+  })
+
+  it('a dry run checks the document and claims, writes and anchors nothing', async () => {
+    const { ctx, mock, written } = underlagSetup()
+    const outcome = await updateSupplierInvoiceHeader(ctx, INVOICE, { document_id: DOC }, { dryRun: true })
+    expect(outcome).toMatchObject({ ok: true, dryRun: true, preview: { document_id: DOC, changes: { document_id: { from: null, to: DOC } } } })
+    expect(written()).toEqual([])
+    expect(mock.findCalls('invoice_inbox_items', 'update')).toEqual([])
+    expect(anchorSupplierInvoiceDocument).not.toHaveBeenCalled()
   })
 })

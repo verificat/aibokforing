@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server'
 import { withRouteContext } from '@/lib/api/with-route-context'
 import { getMultiUserState } from '@/lib/entitlements/multi-user'
 import { readClientProfileChoice } from '@/lib/company/client-profile'
+import { toError } from '@/lib/errors/to-error'
 
 /**
  * GET /api/company/members
@@ -32,6 +33,7 @@ export const GET = withRouteContext('company_members.list', async (_request, ctx
       .order('joined_at', { ascending: true })
 
     if (fallbackError) {
+      ctx.log.error('members read failed', toError(fallbackError))
       return NextResponse.json({ error: 'Kunde inte hämta medlemmar.' }, { status: 500 })
     }
     members = (membersFallback || []).map((m) => ({ ...m, source: 'direct' as const }))
@@ -55,7 +57,7 @@ export const GET = withRouteContext('company_members.list', async (_request, ctx
   // Fetch pending company invitations
   const { data: invitations } = await serviceClient
     .from('company_invitations')
-    .select('id, email, role, status, expires_at, created_at')
+    .select('id, email, role, status, expires_at, created_at, invitee_asked_for_link_at')
     .eq('company_id', companyId)
     .eq('status', 'pending')
     .order('created_at', { ascending: false })

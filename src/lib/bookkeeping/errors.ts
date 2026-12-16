@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { DimensionValidationError, MandatoryDimensionMissingError } from './dimension-errors'
+import { isCashAccountBusy } from './cash-account-busy'
 import { conflictCode, getErrorEntry } from '@/lib/errors/structured-errors'
 import { databaseRefusal, type DatabaseRefusalCode } from '@/lib/errors/database-refusal'
 
@@ -66,11 +67,16 @@ export const CUTOFF_CARRY_CORRECTION_REFUSED = 'CUTOFF_CARRY_CORRECTION_REFUSED'
 export const OPENING_BALANCE_CORRECTION_OWN_FLOW = 'OPENING_BALANCE_CORRECTION_OWN_FLOW' as const
 export const SALARY_RUN_CORRECTION_OWN_FLOW = 'SALARY_RUN_CORRECTION_OWN_FLOW' as const
 export const DEPRECIATION_CORRECTION_OWN_FLOW = 'DEPRECIATION_CORRECTION_OWN_FLOW' as const
+export const K3_TRANSITION_CORRECTION_OWN_FLOW = 'K3_TRANSITION_CORRECTION_OWN_FLOW' as const
 export const IMPORT_VAT_WITHOUT_BASE = 'IMPORT_VAT_WITHOUT_BASE' as const
 export const CORRECTION_BANK_ACCOUNT_CHANGED = 'CORRECTION_BANK_ACCOUNT_CHANGED' as const
 export const UNATTENDED_COMMIT_LIMIT_EXCEEDED = 'UNATTENDED_COMMIT_LIMIT_EXCEEDED' as const
 export const BOOKING_REVIEW_REQUIRED = 'BOOKING_REVIEW_REQUIRED' as const
 export const ACCRUAL_DRAFT_POSTED_BY_SCHEDULE = 'ACCRUAL_DRAFT_POSTED_BY_SCHEDULE' as const
+export const FX_MONTHLY_REVALUATION_POSTED_IN_PAIR = 'FX_MONTHLY_REVALUATION_POSTED_IN_PAIR' as const
+export const FX_MONTHLY_REVALUATION_CORRECTION_REFUSED = 'FX_MONTHLY_REVALUATION_CORRECTION_REFUSED' as const
+export const FX_MONTHLY_REVALUATION_STORNO_REFUSED = 'FX_MONTHLY_REVALUATION_STORNO_REFUSED' as const
+export const FX_MONTHLY_REVALUATION_HALF_STANDS = 'FX_MONTHLY_REVALUATION_HALF_STANDS' as const
 export const BOOKING_REVIEW_LIMIT = 'BOOKING_REVIEW_LIMIT' as const
 
 // ============================================================================
@@ -442,6 +448,20 @@ export class CurrencyRevaluationAlreadyExistsError extends Error {
 }
 
 /**
+ * The month end's currency revaluation is booked already
+ * (commit_monthly_currency_revaluation): read under the company lock in the
+ * transaction that would have posted the pair, so a second request for the
+ * same month end posts nothing (409).
+ */
+export class MonthlyCurrencyRevaluationExistsError extends Error {
+  readonly code = 'FX_MONTHLY_REVALUATION_EXISTS'
+  constructor() {
+    super('FX_MONTHLY_REVALUATION_EXISTS')
+    this.name = 'MonthlyCurrencyRevaluationExistsError'
+  }
+}
+
+/**
  * The two outcomes commit_asset_depreciation refuses without anything being
  * wrong with the caller: the (asset, period) pair was posted by someone else
  * first, or the asset was deleted while the posting waited on its row lock.
@@ -684,6 +704,35 @@ export class ContractRevenueRefusedError extends Error {
   constructor(public readonly reason: ContractRevenueRefusal) {
     super(CONTRACT_REVENUE_REFUSALS[reason])
     this.name = 'ContractRevenueRefusedError'
+  }
+}
+
+/** What commit_finance_lease_year raises as PT409, the message being the code. */
+const FINANCE_LEASE_REFUSALS = [
+  'FINANCE_LEASE_NOT_K3',
+  'FINANCE_LEASE_NOT_ENABLED',
+  'FINANCE_LEASE_YEAR_ALREADY_POSTED',
+  'FINANCE_LEASE_STALE',
+] as const
+
+export type FinanceLeaseRefusal = (typeof FINANCE_LEASE_REFUSALS)[number]
+
+/** The refusal commit_finance_lease_year raised (PT409 with this message), or null. */
+export function financeLeaseRefusalFromRpc(message: string): FinanceLeaseRefusal | null {
+  return (FINANCE_LEASE_REFUSALS as readonly string[]).includes(message) ? (message as FinanceLeaseRefusal) : null
+}
+
+/**
+ * commit_finance_lease_year refused a year of finansiella leasingavtal (409):
+ * the year is not reported under K3, the company keeps the 20.29 relief, the
+ * year is booked already (a retry, a double click), or the register changed
+ * since the year was computed. Nothing was posted.
+ */
+export class FinanceLeaseRefusedError extends Error {
+  readonly code = 'FINANCE_LEASE_REFUSED'
+  constructor(public readonly reason: FinanceLeaseRefusal) {
+    super(reason)
+    this.name = 'FinanceLeaseRefusedError'
   }
 }
 
@@ -1006,6 +1055,24 @@ export class DepreciationCorrectionOwnFlowError extends Error {
 }
 
 /**
+ * A rättelse (a storno and a corrected or redated verifikat: correctEntry,
+ * recordateEntry) of the verifikat a booked transition to K3 was posted with,
+ * while its year is open. The storno reverses the verifikat, which opens the
+ * transition again, and the corrected verifikat books its adjustment as an
+ * ordinary verifikat the transition does not name: booked again under
+ * Bokslut, the transition would be posted twice. Återför opens it, and it is
+ * booked again (lib/core/bookkeeping/own-correction-flow.ts).
+ */
+export class K3TransitionCorrectionOwnFlowError extends Error {
+  readonly code = K3_TRANSITION_CORRECTION_OWN_FLOW
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super('The voucher posts the transition to K3: reverse it and post the transition again under Year-end')
+    this.name = 'K3TransitionCorrectionOwnFlowError'
+  }
+}
+
+/**
  * A rättelse that would leave importmoms (rutor 60-62) in the verifikat with
  * no beskattningsunderlag in ruta 50 (#94), the shape the booking doors refuse
  * too (#83, lib/bookkeeping/import-vat-base.ts). The message is the Swedish
@@ -1147,6 +1214,137 @@ export class AccrualDraftPostedByScheduleError extends Error {
 }
 
 /**
+ * A draft of a month end's currency revaluation or of its återföring
+ * (lib/bookkeeping/currency-revaluation-monthly.ts) handed to the generic
+ * commit. The two are posted only together, in one transaction, by
+ * commit_monthly_currency_revaluation. A draft a killed run left behind,
+ * posted alone, would be a valuation nothing turns back or an återföring of
+ * nothing. Nothing is posted and no number is drawn; the draft is deleted and
+ * the month end run again.
+ */
+export class MonthlyRevaluationPostedInPairError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_POSTED_IN_PAIR
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö: a message that reads as Swedish would reach a Swedish UI
+    // verbatim instead of the registry's sentence (isSwedishUserMessage).
+    super('A month end currency revaluation and the entry that turns it back are posted only together, by the monthly revaluation')
+    this.name = 'MonthlyRevaluationPostedInPairError'
+  }
+}
+
+/**
+ * A rättelse of half of a month end's currency revaluation pair
+ * (lib/bookkeeping/month-end-revaluation-shape.ts): a storno and a corrected
+ * verifikat (correctEntry, recordateEntry), or a rättelse inside the verifikat
+ * (correct_entry_lines_inline, and correct_entry_metadata when the date
+ * moves). The two halves turn each other back across the month end, so the
+ * pair is undone only whole: the half is stornoed on its own date and the
+ * month end revalued again, which stornoes the other half and books a new
+ * pair. A corrected verifikat is half of no pair: nothing turns it back, and
+ * the balansdag would be valued beside it (K3 punkt 30.3; K2 punkterna 13.5
+ * and 17.8). Nothing is written.
+ */
+export class MonthlyRevaluationCorrectionRefusedError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_CORRECTION_REFUSED
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super('A month end currency revaluation or the entry that turns it back is not corrected on its own: reverse it on its own date and run the month end revaluation again')
+    this.name = 'MonthlyRevaluationCorrectionRefusedError'
+  }
+}
+
+/**
+ * A storno of half of a month end's currency revaluation pair that the
+ * monthly revaluation could not follow by booking the month again, so the
+ * pair would stay broken: dated another day than the half's own
+ * (`own_date_only`), of the återföring while its revaluation stands on a
+ * month end that takes no write (`month_end_locked`), or of either half while
+ * the year's own revaluation stands on or after it
+ * (`year_revaluation_stands`), which would leave the other half beside that
+ * valuation. Behind a lock the pair stands whole and nets to zero across the
+ * month end. Only the revaluation on the balansdag, as the year-end close
+ * runs it, stornoes a half left alone on another day, the balansdag
+ * (reverseEntry's monthEndPairRepair), and once it is posted a half waits for
+ * its storno, as a reopened year makes. Nothing is written.
+ */
+export class MonthlyRevaluationStornoRefusedError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_STORNO_REFUSED
+  constructor(
+    public readonly journalEntryId: string,
+    public readonly reason: 'own_date_only' | 'month_end_locked' | 'year_revaluation_stands',
+    public readonly entryDate: string,
+    /**
+     * The storno date asked for (own_date_only), the month end that takes no
+     * write (month_end_locked), or the date of the year's own revaluation
+     * that stands (year_revaluation_stands).
+     */
+    public readonly date: string,
+    /** year_revaluation_stands: the year's own revaluation, to be stornoed first. */
+    public readonly yearRevaluationId?: string,
+  ) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super(
+      reason === 'own_date_only'
+        ? `A month end currency revaluation or the entry that turns it back, dated ${entryDate}, is reversed only on that date, not ${date}`
+        : reason === 'month_end_locked'
+          ? `The entry dated ${entryDate} turns back a month end currency revaluation on ${date}, which takes no write: the pair stands whole`
+          : `The entry dated ${entryDate} is half of a month end currency revaluation pair, and the year's own currency revaluation of ${date} stands after it: reverse that revaluation first`,
+    )
+    this.name = 'MonthlyRevaluationStornoRefusedError'
+  }
+}
+
+/** The details a MonthlyRevaluationStornoRefusedError answers with, in every envelope. */
+export function monthlyRevaluationStornoRefusedDetails(err: MonthlyRevaluationStornoRefusedError) {
+  return {
+    journal_entry_id: err.journalEntryId,
+    reason: err.reason,
+    entry_date: err.entryDate,
+    ...(err.reason === 'own_date_only'
+      ? { storno_date: err.date }
+      : err.reason === 'month_end_locked'
+        ? { month_end: err.date }
+        : { year_revaluation_date: err.date, year_revaluation_id: err.yearRevaluationId ?? null }),
+  }
+}
+
+/**
+ * The year's currency revaluation run on a day that is not its balansdag
+ * (v1 as_of_date, MCP closing_date) while half of a month end's pair stands
+ * alone on or before that day: the other half was stornoed by hand. A half
+ * is stornoed off its own date only on the balansdag of its fiscal year
+ * (executeCurrencyRevaluation, the engine's monthEndPairRepair), so the run
+ * would value the items beside a month end's valuation or its opposite.
+ * Refused before any write. The way out is a storno of the half on its own
+ * date; the revaluation on the balansdag stornoes it itself.
+ */
+export class MonthlyRevaluationHalfStandsError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_HALF_STANDS
+  constructor(
+    public readonly journalEntryId: string,
+    public readonly entryDate: string,
+    public readonly monthEnd: string,
+    public readonly closingDate: string,
+  ) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super(
+      `The entry dated ${entryDate}, half of the month end currency revaluation pair of ${monthEnd}, stands alone: reverse it on its own date before revaluing on ${closingDate}`,
+    )
+    this.name = 'MonthlyRevaluationHalfStandsError'
+  }
+}
+
+/** The details a MonthlyRevaluationHalfStandsError answers with, in every envelope. */
+export function monthlyRevaluationHalfStandsDetails(err: MonthlyRevaluationHalfStandsError) {
+  return {
+    journal_entry_id: err.journalEntryId,
+    entry_date: err.entryDate,
+    month_end: err.monthEnd,
+    closing_date: err.closingDate,
+  }
+}
+
+/**
  * A booking a booking review rule matches (booking_review_rules, accounted#130
  * step 2) that was about to be posted without a person's review: by a key,
  * an agent, a grant, cron, a bulk path or a one click. commit_journal_entry
@@ -1217,11 +1415,15 @@ export type BookkeepingOperation =
   | 'fetch_contract_revenue_entry'
   | 'commit_k3_transition'
   | 'fetch_k3_transition_entry'
+  | 'commit_finance_lease_year'
+  | 'fetch_finance_lease_year_entry'
   | 'load_collected_payment_rows'
   | 'load_collections_rebook'
   | 'create_reversal_entry'
   | 'create_reversal_lines'
   | 'post_reversal_entry'
+  // The compare-and-set that marks a storno's original reversed.
+  | 'mark_original_reversed'
   // Where a storno lands (lib/core/bookkeeping/storno-target.ts).
   | 'load_stornos_of_original'
   | 'load_open_periods'
@@ -1234,7 +1436,17 @@ export type BookkeepingOperation =
   | 'post_corrected_entry'
   | 'fetch_currency_receivables'
   | 'fetch_currency_payables'
+  // The foreign-currency cash accounts the balansdag revaluation values
+  // (lib/bookkeeping/cash-account-revaluation.ts).
+  | 'fetch_currency_cash_accounts'
   | 'check_existing_revaluation'
+  // A month end's revaluation and its återföring, posted together
+  // (commit_monthly_currency_revaluation).
+  | 'commit_monthly_currency_revaluation'
+  | 'fetch_monthly_currency_revaluation_entry'
+  // Whether a verifikat is half of such a pair, and the revaluation its
+  // återföring turns back (lib/bookkeeping/month-end-revaluation-shape.ts).
+  | 'load_month_end_revaluation_pair'
   | 'resolve_settlement_account'
   // The account a payment file pays from (lib/payments/paying-account.ts).
   | 'resolve_paying_account'
@@ -1273,6 +1485,43 @@ export class BookkeepingDatabaseError extends Error {
             ? refusal.code
             : BOOKKEEPING_DATABASE_ERROR
   }
+}
+
+/**
+ * What a storno answers when the compare-and-set that marks its original
+ * reversed did not land (reverseEntry, correctEntry). A compare-and-set the
+ * database refused changed nothing, so nothing reversed the original: the
+ * busy bank-account lock still held when the shared waits ran out
+ * (cash-account-busy.ts), or any other error Postgres raised, a statement
+ * timeout for one. When every verifikat the attempt posted is cancelled
+ * again, a retry can go through, so the answer is that refusal, retryable
+ * (409 CASH_ACCOUNT_OPERATION_BUSY for the lock, 500
+ * BOOKKEEPING_DATABASE_ERROR for a timeout), never "already reversed",
+ * which the person reads as undone and several callers count as done. A
+ * compare-and-set that matched no row met an original already reversed. A
+ * storno or replacement left posted stands, and a retry would be refused by
+ * it or post a second one; a failure with no SQLSTATE (the request never
+ * answered, or a gateway's page) may have landed: those answers, like every
+ * other failure here, are the ones they always were.
+ */
+export function stornoCompareAndSetRefusal(
+  casError: { message: string; code?: string } | null,
+  postedVerifikatCancelled: boolean,
+): BookkeepingDatabaseError | EntryAlreadyReversedError {
+  if (postedVerifikatCancelled && casError && refusedByDatabase(casError)) {
+    return new BookkeepingDatabaseError('mark_original_reversed', casError.message, casError.code)
+  }
+  return new EntryAlreadyReversedError()
+}
+
+/**
+ * The database refused the statement: PostgREST answered with the SQLSTATE
+ * Postgres raised (five characters, at least one digit: 57014, PT409), and
+ * rolled its transaction back. postgrest-js gives a request that never got
+ * an answer an empty code, and a gateway's page carries none.
+ */
+function refusedByDatabase(error: { message: string; code?: string }): boolean {
+  return isCashAccountBusy(error) || /^(?=.*\d)[0-9A-Z]{5}$/.test(error.code ?? '')
 }
 
 /**
@@ -1384,6 +1633,10 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof UnattendedCommitLimitExceededError ||
     err instanceof BookingReviewRequiredError ||
     err instanceof AccrualDraftPostedByScheduleError ||
+    err instanceof MonthlyRevaluationPostedInPairError ||
+    err instanceof MonthlyRevaluationCorrectionRefusedError ||
+    err instanceof MonthlyRevaluationStornoRefusedError ||
+    err instanceof MonthlyRevaluationHalfStandsError ||
     err instanceof BookingReviewLimitError ||
     err instanceof BookkeepingDatabaseError ||
     err instanceof MeaninglessCorrectionError ||
@@ -1402,6 +1655,7 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof OpeningBalanceCorrectionOwnFlowError ||
     err instanceof SalaryRunCorrectionOwnFlowError ||
     err instanceof DepreciationCorrectionOwnFlowError ||
+    err instanceof K3TransitionCorrectionOwnFlowError ||
     err instanceof ImportVatWithoutBaseError ||
     err instanceof CorrectionBankAccountChangedError ||
     err instanceof DimensionValidationError ||
@@ -1442,8 +1696,10 @@ export function accountsNotInChartResponse(err: AccountsNotInChartError) {
  * fall through to their existing generic handling.
  *
  * Response shape: { error: { code, message, details? } }
- * HTTP status: 404 for *_NOT_FOUND, 409 for concurrent/duplicate conflicts,
- * 500 for BOOKKEEPING_DATABASE_ERROR, 400 for a lock refusal and otherwise.
+ * HTTP status: the one the registry gives the code (404 for *_NOT_FOUND, 409
+ * for concurrent/duplicate conflicts, 500 for BOOKKEEPING_DATABASE_ERROR, 400
+ * for a lock refusal). lib/bookkeeping/__tests__/refusal-answers.test.ts asks
+ * that of every class isBookkeepingError accepts.
  */
 export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
   if (err instanceof AccountsNotInChartError) {
@@ -1719,6 +1975,62 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
     )
   }
 
+  // A booking refused for who posts it or how: the details the other doors
+  // answer (extractBookkeepingDetails), which the registry's next step names.
+  if (err instanceof UnattendedCommitLimitExceededError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { attempted: err.attempted, limit: err.limit } } },
+      { status: 403 }
+    )
+  }
+
+  if (err instanceof BookingReviewRequiredError || err instanceof AccrualDraftPostedByScheduleError) {
+    return NextResponse.json(
+      {
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.journalEntryId ? { details: { journal_entry_id: err.journalEntryId } } : {}),
+        },
+      },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationPostedInPairError || err instanceof MonthlyRevaluationCorrectionRefusedError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { journal_entry_id: err.journalEntryId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationStornoRefusedError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: monthlyRevaluationStornoRefusedDetails(err) } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationHalfStandsError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: monthlyRevaluationHalfStandsDetails(err) } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof BookingReviewLimitError) {
+    return NextResponse.json(
+      {
+        error: {
+          code: err.code,
+          message: err.message,
+          details: { amount_sek: err.amountSek, limit_sek: err.limitSek },
+        },
+      },
+      { status: 403 }
+    )
+  }
+
   if (err instanceof MeaninglessCorrectionError) {
     return NextResponse.json(
       {
@@ -1838,6 +2150,13 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
     )
   }
 
+  if (err instanceof K3TransitionCorrectionOwnFlowError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { journal_entry_id: err.journalEntryId } } },
+      { status: 409 }
+    )
+  }
+
   if (err instanceof ImportVatWithoutBaseError) {
     return NextResponse.json(
       {
@@ -1936,6 +2255,18 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
       { error: { code: err.code, message: err.message, details: { blocked: err.blocked } } },
       { status: 400 }
     )
+  }
+
+  // A typed bookkeeping error answers as itself. One that carries nothing
+  // beside its code (CannotReverseCollectedPaymentError), or that joins
+  // isBookkeepingError before it has an arm above, answers its code with the
+  // status the registry gives it. Without this it was "not recognized", and
+  // most callers then answered a generic failure of their own: a 500 on two
+  // routes, a 400 on four.
+  if (isBookkeepingError(err)) {
+    const { code, message } = err as Error & { code: string }
+    const entry = getErrorEntry(code)
+    if (entry) return NextResponse.json({ error: { code, message } }, { status: entry.httpStatus })
   }
 
   return null

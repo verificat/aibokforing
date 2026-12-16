@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createTranslator } from 'next-intl'
 import sv from '@/messages/sv.json'
 import en from '@/messages/en.json'
-import { filingGapList, filingGaps, KU20_GAP_KEYS, KU31_GAP_KEYS, type FilingIssue } from '../filing-gaps'
+import { filingGapList, filingGaps, KU20_GAP_KEYS, KU20_PARTICULARS_CODES, KU31_GAP_KEYS, type FilingIssue } from '../filing-gaps'
 
 const issue = (code: string, message_sv = `${code} text.`, party_id?: string): FilingIssue => ({ code, message_sv, ...(party_id ? { party_id } : {}) })
 
@@ -31,6 +31,11 @@ describe('filingGaps', () => {
     expect(gap.values).toEqual({ year: 2026, count: 3 })
   })
 
+  it('counts the payouts in the ledger without recipients the same way', () => {
+    const [gap] = filingGaps([issue('KU31_LEDGER_PAYOUT')], KU31_GAP_KEYS, 2026, { KU31_LEDGER_PAYOUT: 2 })
+    expect(gap).toMatchObject({ key: 'blocker_ledger_payout', values: { year: 2026, count: 2 } })
+  })
+
   it("keeps the server's sentence, without its full stop, for a code without a key", () => {
     expect(filingGaps([issue('KU31_NEW_CHECK', 'Något nytt saknas.'), issue('KU31_NEW_CHECK', 'Något nytt saknas.')], KU31_GAP_KEYS, 2026)).toEqual([
       { key: null, values: { year: 2026, count: 1 }, text: 'Något nytt saknas' },
@@ -53,6 +58,16 @@ describe('the KU31 and KU20 attention sentence', () => {
     expect(sentence('sv', 'bolaget_owner_tax', 'ku20_blocked', [issue('KU20_CONTACT_MISSING')], KU20_GAP_KEYS)).toBe('KU20 kan inte skapas än: kontaktperson saknas.')
   })
 
+  it('names what the KU31 file leaves out when nothing blocks it: a minskning för återbetalning registered in the year', () => {
+    const issues = [issue('KU31_REPAYMENT_NOT_INCLUDED')]
+    expect(sentence('sv', 'bolaget_capital', 'ku31_check', issues, KU31_GAP_KEYS)).toBe(
+      'Kontrollera innan KU31 lämnas: en minskning av aktiekapitalet för återbetalning registrerad 2026 finns inte med (KU31 eller KU32 för den lämnar du själv).',
+    )
+    expect(sentence('en', 'bolaget_capital', 'ku31_check', issues, KU31_GAP_KEYS)).toBe(
+      'Check before KU31 is filed: a reduction of share capital for repayment registered in 2026 is not included (you file KU31 or KU32 for it yourself).',
+    )
+  })
+
   it.each([
     ['sv', 'bolaget_capital', KU31_GAP_KEYS],
     ['en', 'bolaget_capital', KU31_GAP_KEYS],
@@ -64,8 +79,19 @@ describe('the KU31 and KU20 attention sentence', () => {
       expect(typeof messages[namespace][key], key).toBe('string')
       expect(messages[namespace][key] as string, key).not.toMatch(/\.$/)
     }
-    for (const lead of namespace === 'bolaget_capital' ? ['ku31_blocked'] : ['ku20_blocked', 'ku20_check']) {
+    for (const lead of namespace === 'bolaget_capital' ? ['ku31_blocked', 'ku31_check'] : ['ku20_blocked', 'ku20_check']) {
       expect(messages[namespace][lead], lead).toMatch(/\{list\}\.$/)
+    }
+  })
+})
+
+describe('KU20_PARTICULARS_CODES', () => {
+  it("holds the codes about one recipient's own particulars, which the recipient's row completes, and no figure", () => {
+    for (const code of ['KU20_PERSONNUMMER_MISSING', 'KU20_NAME_ABROAD_MISSING', 'KU20_ADDRESS_ABROAD_MISSING', 'KU20_COUNTRY_INVALID', 'KU20_TIN_MISSING', 'KU20_TIN_COUNTRY_MISSING', 'KU20_PERSON_DETAILS_MISSING']) {
+      expect(KU20_PARTICULARS_CODES.has(code)).toBe(true)
+    }
+    for (const code of ['KU20_WITHHOLDING_EXPECTED', 'KU20_CONTACT_MISSING', 'KU20_FAMANS_UNKNOWN', 'KU20_NO_RECIPIENTS']) {
+      expect(KU20_PARTICULARS_CODES.has(code)).toBe(false)
     }
   })
 })

@@ -20,6 +20,7 @@ import { refreshBjornLundenToken } from '@/lib/providers/bjornlunden/oauth'
 import {
   BjornLundenClient,
   BjornLundenApiError,
+  bjornLundenErrorSummary,
   isBjornLundenScopeError,
 } from '@/lib/providers/bjornlunden/client'
 import { exchangeBrioxCode } from '@/lib/providers/briox/oauth'
@@ -31,9 +32,9 @@ import {
   isBokioPricePlanError,
   normalizeBokioAccessToken,
 } from '@/lib/providers/bokio/client'
-import { WintClient, WintApiError } from '@/lib/providers/wint/client'
-import { loginWint, WintLoginRejectedError } from '@/lib/providers/wint/oauth'
+import { WintClient, WintApiError, wintAppCredential } from '@/lib/providers/wint/client'
 import { normalizeOrgNumber, orgNumberKey } from '@/lib/invariants/org-number'
+import { isUuid } from '@/lib/invariants/uuid'
 import { checkSourceOrgNumber } from '@/lib/company/org-number'
 import { fetchCompanyInfoDirect } from '@/lib/providers/provider-data-fetcher'
 import { resolveConsent as resolveConsentForIdentity } from '@/lib/providers/resolve-consent'
@@ -52,7 +53,7 @@ const bjornLundenClient = new BjornLundenClient()
 // Singleton (holds the rate limiter): used to verify Bokio company identity
 const bokioClient = new BokioClient()
 
-// Singleton (holds the rate limiter): used to verify the WINT login at submit
+// Singleton (holds the rate limiter): used to verify the WINT app credential at submit
 const wintClient = new WintClient()
 
 /**
@@ -67,9 +68,9 @@ export class ProviderTokenInvalidError extends Error {
     public readonly kind:
       | 'credentials'
       | 'company-not-found'
-      // BL: the User-Key opened a company that has not activated our
-      // integration (no scopes granted to the service provider).
-      | 'integration-not-activated'
+      // BL: stopped on BL's side, where our integration holds no scope for
+      // the key. Nothing the user sends again can change that.
+      | 'connection-refused'
       // BL: no company could be bound to the User-Key at all.
       | 'company-key-not-found'
       // Bokio: the company's price plan has no API access (Basic, or an
@@ -77,7 +78,10 @@ export class ProviderTokenInvalidError extends Error {
       | 'plan-no-api'
       // Bokio: what was pasted as the company id holds no GUID, so Bokio
       // can never find a company by it.
-      | 'company-id-invalid' = 'credentials',
+      | 'company-id-invalid'
+      // WINT: what was pasted as the API key holds no UUID (a typo, or the
+      // account's password), so WINT can never accept it.
+      | 'api-key-invalid' = 'credentials',
   ) {
     super(message)
     this.name = 'ProviderTokenInvalidError'
@@ -597,12 +601,6 @@ export async function getAuthUrl(
   provider: ProviderName,
   state?: string,
   redirectUri?: string,
-  /**
-   * Ask Fortnox for the voucher-attachment scopes as well. Opt-in, so only a
-   * user who wants their underlag is put in front of the extra permissions
-   * (and their licence requirements).
-   */
-  options?: { documentScopes?: boolean },
 ): Promise<{ url: string }> {
   const config = getOAuthConfig(provider)
 
@@ -614,7 +612,7 @@ export async function getAuthUrl(
   if (provider === 'fortnox') {
     const url = buildFortnoxAuthUrl(effectiveConfig, {
       state,
-      scopes: fortnoxConsentScopes({ documents: options?.documentScopes }),
+      scopes: fortnoxConsentScopes(),
     })
     return { url }
   }
@@ -896,8 +894,8 @@ export async function submitProviderToken(
   let tokenExpiresAt: string | null = null
   // What lands in provider_consent_tokens.provider_company_id. Usually the
   // caller-supplied value (BL User-Key, Bokio GUID, Briox account id); WINT
-  // overrides it below because its caller-supplied value is the login mail,
-  // which must not be persisted.
+  // overrides it below because its caller-supplied value is the app username,
+  // which belongs inside the sealed credential.
   let storedProviderCompanyId: string | undefined = providerCompanyId
 
   // BL uses app-level client credentials: get a real token, then prove the
@@ -933,15 +931,24 @@ export async function submitProviderToken(
       }
     } catch (error) {
       if (error instanceof BjornLundenApiError) {
-        // Live-verified 2026-09-05 against a real customer key: a company that
-        // has NOT activated our integration answers 403 "<service>:READ is out
-        // of allowed scope for service provider <name>". The key is right and
-        // the grant is missing, so this must not read as "check what you
-        // pasted": the fix is activating the integration in Lundify.
+        // BL's status and its own status word and message, so a refused key
+        // can be told apart afterwards: a 403 "out of allowed scope" or a 500
+        // "scope is null" is BL's grant, another 500 or a 404 a key BL binds
+        // to no company (a 401, 429 or 5xx above 500 is our token or BL
+        // itself, see below). The routes log only the verdict. Never the key,
+        // a token or a header: the summary masks and cuts BL's text.
+        log.warn('Björn Lundén answered the company key probe with an error', {
+          consentId,
+          status: error.statusCode,
+          ...bjornLundenErrorSummary(error.body, [providerCompanyId, accessToken]),
+        })
+        // BL holds no scope for our integration on this key: its side said
+        // no, also right after an accepted activation, so this must not read
+        // as "check what you pasted".
         if (isBjornLundenScopeError(error)) {
           throw new ProviderTokenInvalidError(
-            'Björn Lundén: the company behind this User-Key has not activated the integration (no scopes granted to the service provider)',
-            'integration-not-activated',
+            `Björn Lundén holds no scope for our integration on this key (HTTP ${error.statusCode})`,
+            'connection-refused',
           )
         }
         // 401 is OUR client_credentials token being refused, never the
@@ -951,9 +958,9 @@ export async function submitProviderToken(
         if (error.statusCode === 401 || error.statusCode === 429 || error.statusCode >= 501) {
           throw error
         }
-        // Per the sandbox finding above, 500 IS the unknown-key signal at BL
-        // (404 is the same verdict from the gateway). Tradeoff: a genuine BL
-        // 500 outage also reads as an unknown key.
+        // Per the sandbox finding above, any other 500 IS the unknown-key
+        // signal at BL (404 is the same verdict from the gateway). Tradeoff: a
+        // genuine BL 500 outage also reads as an unknown key.
         if (error.statusCode === 500 || error.statusCode === 404) {
           throw new ProviderTokenInvalidError(
             `Björn Lundén found no company for the key (HTTP ${error.statusCode})`,
@@ -1101,37 +1108,39 @@ export async function submitProviderToken(
     }
   }
 
-  // WINT: no API keys exist, so the wizard sends the user's WINT login
-  // (providerCompanyId = mail, apiToken = password). The pair is exchanged
-  // HERE, once, for an access/refresh token pair; the password is used for
-  // this single call and never stored, logged, or echoed. The token is then
-  // probed against GET /api/Auth to learn WHICH company it opens, mirroring
-  // the Bokio org-number mismatch guard.
+  // WINT: the customer creates an app inside WINT (Inställningar >
+  // Integrationer, "Egen app") and pastes its username (providerCompanyId) and
+  // API key (apiToken). The app does not go through the account's login,
+  // which WINT refuses with e-mail and password when the account requires
+  // BankID (prod, 2026-11-19), and it carries no expiry. WINT issues the key
+  // as a UUID (CustomApp.APIKey in its own spec), so anything else is refused
+  // HERE: a password typed into the field is never sent on or stored. The
+  // credential is then probed against GET /api/Auth to learn WHICH company it
+  // opens, mirroring the Bokio org-number guard.
   if (provider === 'wint') {
-    const mail = providerCompanyId?.trim()
-    if (!mail || !mail.includes('@')) {
-      throw new ProviderTokenInvalidError('WINT requires the login e-mail address')
+    const username = providerCompanyId?.trim()
+    const apiKey = apiToken.trim()
+    if (!username) {
+      throw new ProviderTokenInvalidError('WINT requires the app username')
     }
+    if (!isUuid(apiKey)) {
+      throw new ProviderTokenInvalidError('WINT API key holds no UUID', 'api-key-invalid')
+    }
+    accessToken = wintAppCredential(username, apiKey)
 
+    let wintCompany: Record<string, unknown>
     try {
-      const tokenResponse = await loginWint(mail, apiToken)
-      accessToken = tokenResponse.access_token
-      refreshToken = tokenResponse.refresh_token || null
-      tokenExpiresAt = new Date(Date.now() + tokenResponse.expires_in * 1000).toISOString()
+      wintCompany = await wintClient.get<Record<string, unknown>>(accessToken, '/api/Auth')
     } catch (error) {
-      // A definitive LoginState (wrong password, locked, BankID-only) is a
-      // credential verdict. Auth-endpoint 400/401/403 likewise. 429/5xx are
+      // 401/403 on the first call made with the credential is WINT's verdict
+      // on what was pasted (a typo, an app that is switched off). 429/5xx are
       // transient: rethrow as a generic submit failure.
-      if (error instanceof WintLoginRejectedError) {
-        throw new ProviderTokenInvalidError(`WINT rejected the login (${error.state})`)
-      }
-      if (error instanceof WintApiError && error.statusCode < 500 && error.statusCode !== 429) {
-        throw new ProviderTokenInvalidError(`WINT rejected the login (HTTP ${error.statusCode})`)
+      if (error instanceof WintApiError && (error.statusCode === 401 || error.statusCode === 403)) {
+        throw new ProviderTokenInvalidError(`WINT rejected the app credentials (HTTP ${error.statusCode})`)
       }
       throw error
     }
 
-    const wintCompany = await wintClient.get<Record<string, unknown>>(accessToken, '/api/Auth')
     const wintCompanyName = typeof wintCompany['Name'] === 'string' ? (wintCompany['Name'] as string).trim() : ''
     const wintOrgNumber = normalizeOrgNumber(wintCompany['Org'] as string | undefined)
 
@@ -1140,7 +1149,8 @@ export async function submitProviderToken(
     await refuseProviderOfOtherCompany(supabase, ownerCompanyId, wintCompany['Org'] as string | undefined, wintCompanyName || null)
 
     // The WINT-internal company id is what later calls may need (CompanyAuth
-    // company switching); the login mail is deliberately NOT persisted.
+    // company switching); the app username lives only inside the sealed
+    // credential.
     storedProviderCompanyId = wintCompany['Id'] != null ? String(wintCompany['Id']) : undefined
 
     if (wintCompanyName || wintOrgNumber) {

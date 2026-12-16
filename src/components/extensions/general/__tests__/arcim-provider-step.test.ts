@@ -192,6 +192,74 @@ describe('ProviderStep, a connection the latest underlag run found refused (B11)
   })
 })
 
+describe('ProviderStep, a finished run without the files on the verifikat', () => {
+  const finishedRun = {
+    provider: 'fortnox',
+    startedAt: '2026-11-22T17:30:00Z',
+    updatedAt: '2026-11-22T17:50:20Z',
+    complete: true,
+    total: 12,
+    scanned: 12,
+    linked: 12,
+    skipped: 0,
+    unmatched: 0,
+    failed: 0,
+    locked: 0,
+    lockedPeriods: [],
+    unmatchedSamples: [],
+    unreachableSources: [
+      { source: 'voucher_files' as const, scope: 'connectfile' as const, reason: 'permission' as const, providerMessage: null },
+    ],
+    nextCursor: null,
+    stalled: false,
+    voucherFilesNeedReconnect: true as const,
+  }
+  const missing = sv.extensions.ext_arcim_documents_last_run_voucher_files_reconnect
+    .replaceAll('{provider}', 'Fortnox').replaceAll('"', '&quot;')
+
+  it('makes the reconnect the main button and says what is missing and what the button does', () => {
+    const html = render({ ...status(true), latestDocumentImport: finishedRun })
+    expect(html).toContain('Koppla Fortnox igen</button>')
+    expect(html).not.toContain(fetchDocuments)
+    expect(html).toContain(missing)
+    // Said once: not in the list of what was left out as well.
+    expect(html).not.toContain(sv.extensions.ext_arcim_documents_last_run_unreachable_voucher_files)
+  })
+
+  it('keeps naming what else was left out', () => {
+    const html = render({ ...status(true), latestDocumentImport: { ...finishedRun, unmatched: 3 } })
+    expect(html).toContain('Kom inte med: 3 utan matchande verifikat.')
+    expect(html).toContain(missing)
+  })
+
+  it('keeps Hämta underlag and the plain list where the server cannot ask for the access', () => {
+    const { voucherFilesNeedReconnect: _asked, ...run } = finishedRun
+    const html = render({ ...status(true), latestDocumentImport: run })
+    expect(html).toContain(fetchDocuments)
+    expect(html).not.toContain('Koppla Fortnox igen</button>')
+    expect(html).toContain(sv.extensions.ext_arcim_documents_last_run_unreachable_voucher_files)
+  })
+
+  it('does not offer to remove the key beside the reconnect that needs it', () => {
+    const idle = [{ ...FORTNOX_CONSENT, keyUse: 'idle' as const }]
+    const html = render({ ...status(true, idle), latestDocumentImport: finishedRun })
+    expect(html).not.toContain(sv.extensions.ext_arcim_key_remove)
+    expect(html).toContain('Koppla från Fortnox')
+    expect(render(status(true, idle))).toContain(sv.extensions.ext_arcim_key_remove)
+  })
+
+  it('offers the reconnect, not another fetch, for underlag left on reversed copies too', () => {
+    expect(replacedCopyUnderlagOffer({ ...status(true), underlagOnReplacedCopies: 3, latestDocumentImport: finishedRun }, true))
+      .toMatchObject({ consentId: 'consent-1', reconnect: true })
+  })
+
+  it('says it in English', () => {
+    const html = render({ ...status(true), latestDocumentImport: finishedRun }, 'en')
+    expect(html).toContain('The documents on the vouchers and supplier invoices are still in Fortnox.')
+    expect(html).toContain('Reconnect Fortnox</button>')
+  })
+})
+
 describe('ProviderStep, a Visma or Bokio connection before the SIE upload', () => {
   it('keeps the re-run, since the ledger has to come in as a SIE file first', () => {
     const html = render(status(false, [BOKIO_CONSENT]))
@@ -374,5 +442,30 @@ describe('deep-linked provider preselect (PH 245)', () => {
     )
     const stop = effect.slice(effect.indexOf('connectionStatus.consents.some'))
     expect(stop.indexOf('preselectedRef.current = true\n      return')).toBeGreaterThan(-1)
+  })
+})
+
+// A migration that brought every verifikat and no underlag (no run ever
+// fetched them) read as the bookkeeping not having come over: the connection
+// now says how many verifikat wait for their files and the two ways on.
+describe('ProviderStep, underlag no run fetched', () => {
+  it('names the count, the fetch and the files under the connection', () => {
+    const html = render({ ...status(true), underlagNotFetched: { provider: 'fortnox', vouchers: 1240 } })
+    expect(html).toContain('Underlag från Fortnox har inte hämtats: de 1')
+    expect(html).toContain('240 importerade verifikationerna finns i bokföringen men saknar underlag')
+    expect(html).toContain(sv.extensions.ext_arcim_documents_not_fetched_files.replace('{provider}', 'Fortnox'))
+    expect(html).toContain('href="/import?mode=underlag"')
+    expect(html).toContain(fetchDocuments)
+  })
+
+  it('says it in English', () => {
+    const html = render({ ...status(true), underlagNotFetched: { provider: 'fortnox', vouchers: 1 } }, 'en')
+    expect(html).toContain('the imported voucher is in the books but has no document')
+  })
+
+  it('says nothing for another provider\'s connection, or without the field', () => {
+    expect(render({ ...status(true, [BOKIO_CONSENT]), underlagNotFetched: { provider: 'fortnox', vouchers: 1240 } }))
+      .not.toContain('har inte hämtats')
+    expect(render(status(true))).not.toContain('har inte hämtats')
   })
 })

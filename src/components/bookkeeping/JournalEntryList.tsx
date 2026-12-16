@@ -7,7 +7,6 @@ import { useTranslations } from 'next-intl'
 import {
   DataList,
   DataListEmpty,
-  DataListLoading,
 } from '@/components/ui/data-list'
 import { Badge, badgeVariants } from '@/components/ui/badge'
 import { StatusGlyph } from '@/components/ui/status-glyph'
@@ -32,7 +31,7 @@ import { useFiscalScope } from '@/components/providers/FiscalScopeProvider'
 import { effectiveFiscalScope } from '@/lib/reference-data/fiscal-scope'
 import { AttnLine } from '@/components/ui/attn-line'
 import { LoadError } from '@/components/ui/empty-state'
-import { LateReveal } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { OpenInNewTab } from '@/components/ui/open-in-new-tab'
 import { IntentLink } from '@/components/ui/intent-link'
@@ -47,6 +46,7 @@ import {
 } from '@/components/ui/dry-table'
 import {
   AdjustmentsHorizontalIcon,
+  ArchiveBoxIcon,
   BoltIcon,
   BookOpenIcon,
   ChatBubbleLeftIcon,
@@ -68,14 +68,16 @@ import {
 } from '@/components/icons'
 import { cn, formatAmount, formatDate, formatCurrency } from '@/lib/utils'
 import { formatVoucher, voucherSeriesLabel } from '@/lib/bookkeeping/voucher-series-resolver'
-import { fiscalYearShortName, resolveCurrentPeriodId } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { resolveCurrentPeriodId } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { FiscalYearEmpty, useEmptyYearOffer } from '@/components/common/FiscalYearEmpty'
 import { planLedgerProbe } from '@/lib/bookkeeping/ledger-probe'
 import { isBoundedVerifikatScope } from '@/lib/bookkeeping/verifikat-search'
 import { useSeriesFilterLetters } from '@/components/bookkeeping/use-series-filter-letters'
 import { useCashAccounts, useCompanySettings } from '@/lib/reference-data/hooks'
-import { readVerifikatListQuery, writeVerifikatListQuery, type VerifikatListQuery } from '@/lib/bookkeeping/verifikat-list-query'
+import { dateBoundFromShorthand, readVerifikatListQuery, writeVerifikatListQuery, type VerifikatListQuery } from '@/lib/bookkeeping/verifikat-list-query'
 import { voucherDisplayAmount } from '@/lib/bookkeeping/voucher-display-amount'
 import { Input } from '@/components/ui/input'
+import { parseTypedDate } from '@/components/ui/typed-date'
 import { VoucherLinesTable } from '@/components/bookkeeping/VoucherLinesTable'
 import { voucherLineViews } from '@/lib/bookkeeping/voucher-line-view'
 import { useBasReference } from '@/lib/bookkeeping/use-bas-reference'
@@ -105,15 +107,15 @@ import { useUiState } from '@/lib/hooks/use-ui-state'
 import { saveUiState } from '@/lib/ui-state/client'
 import { createOrderedSave } from '@/lib/ui-state/ordered-save'
 import { listContextKey, writeListContext } from '@/lib/navigation/list-context'
-import { NEEDS_DOC_SOURCE_TYPES } from '@/lib/worklist/types'
+import { NEEDS_DOC_SOURCE_TYPES, underlagInEarlierSystem } from '@/lib/worklist/types'
 import { collectPages } from '@/lib/lists/collect-pages'
 import type { JournalEntry, JournalEntryLine, UserUiState } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { UnderlagHoverPreview } from '@/components/documents/UnderlagHoverPreview'
 import { refreshVoucherSeriesLine } from '@/components/bookkeeping/use-voucher-series-line'
+import { draftVoucherPreviewer } from '@/lib/bookkeeping/draft-voucher-preview'
 import { useAttribution } from '@/lib/attribution/use-attribution'
-import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import {
   VOUCHER_WHO_FILTERS,
   VoucherWhoFilterSchema,
@@ -161,7 +163,7 @@ interface SortKey {
 }
 
 // Per-company persistence of the sort order. Mirrors the localStorage
-// convention used by FiscalYearSelector ('Accounted:fiscal-year:<companyId>').
+// convention used by the app-wide year ('Accounted:<name>:<companyId>').
 // The stored value is the serialized stack (see serializeSortStack).
 const SORT_STORAGE_KEY_PREFIX = 'Accounted:journal-sort:'
 const MAX_SORT_KEYS = 3
@@ -339,15 +341,22 @@ export default function JournalEntryList({
   const [rattelseFlags, setRattelseFlags] = useState<Set<string>>(new Set())
   const [noDocRequired, setNoDocRequired] = useState<Map<string, string | null>>(new Map())
   const [showMissingOnly, setShowMissingOnly] = useState(initialQuery.missingOnly)
+  // With the missing-underlag filter: also the imported verifikat whose
+  // underlag is in the earlier system (underlagInEarlierSystem), left out
+  // unless asked for.
+  const [includeImported, setIncludeImported] = useState(initialQuery.includeImported)
   // The "who booked" quick filter (lib/bookkeeping/voucher-actor.ts), posted
   // verifikat only. It cannot narrow the saknade-underlag set or the Belopp
   // order: the latest choice wins (chooseWho, the missing switch, applySort).
   const [whoFilter, setWhoFilter] = useState<VoucherWhoFilter | null>(initialQuery.who)
   // Each reversed row's reversing verifikat, from the list response.
   const [reversedBy, setReversedBy] = useState<Record<string, ReversingVoucher>>({})
+  // The verifikat a booked transition to K3 was posted with, when the list
+  // holds it (the list response's k3_transition_voucher_id): its row offers
+  // no line or date rättelse in an open period, only its text and Återför.
+  const [k3TransitionVoucherId, setK3TransitionVoucherId] = useState<string | null>(null)
   const { format: attribute } = useAttribution()
   // On a phone the picker says "Alla", so the view, the picker and Filtrera share a row.
-  const onPhone = useMediaQuery(PHONE_QUERY)
   // Unexplained voucher gaps the VoucherGapNotice attn line is showing. The
   // page has one attn slot (convention 6) and a missing BFNAR 2013:2
   // explanation outranks the SIE import pointer, so that line yields.
@@ -422,11 +431,34 @@ export default function JournalEntryList({
     : fiscalScope.periodId
   // Hold the first fetch until the scope is known; an all-years visit knows it at once.
   const periodHydrated = visitScope?.periodId === null || fiscalScope.ready
+  const emptyYear = useEmptyYearOffer(periodId)
   const [filterOpen, setFilterOpen] = useState(false)
   const [dateFrom, setDateFrom] = useState(initialQuery.dateFrom)
   const [dateTo, setDateTo] = useState(initialQuery.dateTo)
-  const [dateFromInput, setDateFromInput] = useState(initialQuery.dateFrom)
-  const [dateToInput, setDateToInput] = useState(initialQuery.dateTo)
+  // The filter's date fields, read for the text they hold: the field itself
+  // hands over only a whole date, or '' (components/ui/input.tsx).
+  const dateFromFieldRef = useRef<HTMLInputElement>(null)
+  const dateToFieldRef = useRef<HTMLInputElement>(null)
+  const setDateBound = (bound: 'from' | 'to', date: string) => {
+    if (bound === 'from') setDateFrom(date)
+    else setDateTo(date)
+    setPage(0)
+  }
+  // '' from a field is a bound cleared (the text is empty, or the calendar
+  // was cleared under a whole date) unless the text left is not a date
+  // ("2026-0"): then the list keeps the bound it has, rather than showing
+  // every date while the field is being typed in.
+  const changeDateBound = (bound: 'from' | 'to', date: string) => {
+    const text = (bound === 'from' ? dateFromFieldRef : dateToFieldRef).current?.value ?? ''
+    if (date !== '' || parseTypedDate(text) !== null) setDateBound(bound, date)
+  }
+  // Leaving a field (or Enter) on a bare year or year-month takes the whole
+  // of it, as the filter's text fields did before the date field.
+  const settleDateShorthand = (bound: 'from' | 'to') => {
+    const text = (bound === 'from' ? dateFromFieldRef : dateToFieldRef).current?.value ?? ''
+    const date = dateBoundFromShorthand(text, bound)
+    if (date !== null) setDateBound(bound, date)
+  }
   const [seriesFilter, setSeriesFilter] = useState<string>(initialQuery.series ?? 'all')
   const seriesLetters = useSeriesFilterLetters(company?.id, seriesFilter)
   // Each letter with the name the company gave the series, or the standard
@@ -442,7 +474,8 @@ export default function JournalEntryList({
   // keeps a pure storno pair, so the series stays gapless (#3149); 'hide'
   // drops every storno and reversed original (PH 231); 'all' shows the chain.
   const [correctionView, setCorrectionView] = useState<'all' | 'collapse' | 'hide'>(initialQuery.correctionView)
-  const [draftCount, setDraftCount] = useState(0)
+  // null until the count is read: the Utkast segment then shows no number.
+  const [draftCount, setDraftCount] = useState<number | null>(null)
   // All-years emptiness, resolved only when the scoped list comes back empty:
   // the pristine start card must key on "this ledger has never had an entry",
   // not "the selected fiscal year is empty" (the default year selection used
@@ -465,47 +498,6 @@ export default function JournalEntryList({
   )
   const showingAll = pageSizeChoice === 'all'
   const pageSize = showingAll ? Number.POSITIVE_INFINITY : Number(pageSizeChoice)
-
-  const normalizeDate = (v: string): string | null => {
-    const trimmed = v.trim()
-    if (!trimmed) return null
-    // YYYY
-    if (/^\d{4}$/.test(trimmed)) {
-      const y = parseInt(trimmed, 10)
-      if (y < 1900 || y > 2100) return null
-      return `${trimmed}-01-01`
-    }
-    // YYYY-MM
-    if (/^\d{4}-\d{2}$/.test(trimmed)) {
-      const [y, m] = trimmed.split('-').map(Number)
-      if (y < 1900 || y > 2100 || m < 1 || m > 12) return null
-      return `${trimmed}-01`
-    }
-    // YYYY-MM-DD
-    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
-      const d = new Date(trimmed + 'T00:00:00')
-      if (isNaN(d.getTime())) return null
-      // Verify the date didn't roll over (e.g. 2024-02-31 → March)
-      const [y, m, day] = trimmed.split('-').map(Number)
-      if (d.getFullYear() !== y || d.getMonth() + 1 !== m || d.getDate() !== day) return null
-      return trimmed
-    }
-    return null
-  }
-
-  const applyDateFilter = () => {
-    const fromVal = dateFromInput.trim()
-    const toVal = dateToInput.trim()
-    const nextFrom = fromVal === '' ? '' : normalizeDate(fromVal) ?? dateFrom
-    const nextTo = toVal === '' ? '' : normalizeDate(toVal) ?? dateTo
-    setDateFromInput(nextFrom)
-    setDateToInput(nextTo)
-    if (nextFrom !== dateFrom || nextTo !== dateTo) {
-      setDateFrom(nextFrom)
-      setDateTo(nextTo)
-      setPage(0)
-    }
-  }
 
   // isCurrent: the caller's request-generation guard (see fetchGenRef). The
   // metadata writes land after their own awaits, so a stale list request's
@@ -659,6 +651,7 @@ export default function JournalEntryList({
       // could only ever show this page's missing rows.
       if (showMissingOnly) params.set('missing_underlag', 'true')
       else if (whoFilter) params.set('who', whoFilter)
+      if (showMissingOnly && includeImported) params.set('include_imported', 'true')
     }
     if (search) params.set('search', search)
 
@@ -674,6 +667,7 @@ export default function JournalEntryList({
     const carriedExempt: Record<string, string | null> = {}
     const carriedReversedBy: Record<string, ReversingVoucher> = {}
     const carriedFirstDocument: Record<string, string> = {}
+    let carriedK3TransitionVoucher: string | null = null
     let countsCarried = true
     const fetchChunk = async (offset: number, limit: number) => {
       const chunkParams = new URLSearchParams(params)
@@ -682,8 +676,10 @@ export default function JournalEntryList({
       chunkParams.set('include_counts', 'true')
       const res = await fetch(`/api/bookkeeping/journal-entries?${chunkParams}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const { data, count, attachment_counts, invoice_references, no_doc_required, reversed_by, first_document } = await res.json()
+      const { data, count, attachment_counts, invoice_references, no_doc_required, reversed_by, first_document, k3_transition_voucher_id } =
+        await res.json()
       if (reversed_by && typeof reversed_by === 'object') Object.assign(carriedReversedBy, reversed_by)
+      if (typeof k3_transition_voucher_id === 'string') carriedK3TransitionVoucher = k3_transition_voucher_id
       if (first_document && typeof first_document === 'object') Object.assign(carriedFirstDocument, first_document)
       if (attachment_counts && invoice_references && no_doc_required) {
         Object.assign(carriedCounts, attachment_counts as Record<string, number>)
@@ -710,6 +706,7 @@ export default function JournalEntryList({
       setLoadFailed(false)
       setEntries(loadedEntries)
       setReversedBy(carriedReversedBy)
+      setK3TransitionVoucherId(carriedK3TransitionVoucher)
       setFirstDocument(carriedFirstDocument)
       setCount(total || 0)
       setMissingCount(showMissingOnly && listMode === 'committed' ? total || 0 : null)
@@ -809,7 +806,7 @@ export default function JournalEntryList({
   useEffect(() => {
     if (!sortHydrated || !periodHydrated || !pageSizeHydrated) return
     fetchEntries()
-  }, [periodId, page, pageSize, sortParam, dateFrom, dateTo, seriesFilter, search, listMode, correctionView, showMissingOnly, whoFilter, sortHydrated, periodHydrated, pageSizeHydrated])
+  }, [periodId, page, pageSize, sortParam, dateFrom, dateTo, seriesFilter, search, listMode, correctionView, showMissingOnly, includeImported, whoFilter, sortHydrated, periodHydrated, pageSizeHydrated])
 
   // The page's series line follows the year this list shows.
   useEffect(() => {
@@ -828,6 +825,7 @@ export default function JournalEntryList({
     search,
     correctionView,
     missingOnly: showMissingOnly,
+    includeImported: showMissingOnly && includeImported,
     who: whoFilter,
     visitScope,
     page,
@@ -896,19 +894,13 @@ export default function JournalEntryList({
     if (mode === 'drafts') setShowMissingOnly(false)
   }
 
-  // Open the confirm dialog and fetch the predicted voucher number. The
-  // prediction is indicative (numbers are assigned atomically at commit,
-  // and a draft in another period/series may land elsewhere); the success
-  // toast always shows the real one.
+  // Open the confirm dialog and fetch the predicted voucher number, in the
+  // draft's own period and series. The prediction is indicative (numbers are
+  // assigned atomically at commit); the success toast always shows the real one.
+  const [previewDraftVoucher] = useState(() => draftVoucherPreviewer(setCommitVoucherPreview))
   const openCommitConfirm = (entry: JournalEntry) => {
     setCommitTarget(entry)
-    setCommitVoucherPreview(null)
-    fetch('/api/bookkeeping/voucher-sequences/next')
-      .then((r) => r.json())
-      .then(({ data }) => {
-        if (data?.next != null) setCommitVoucherPreview(`${data.series}${data.next}`)
-      })
-      .catch(() => {})
+    previewDraftVoucher(entry)
   }
 
   // The commit meets the booking-time voucher warnings (useCommitDraft).
@@ -978,16 +970,15 @@ export default function JournalEntryList({
     [attachmentCounts, invoiceReferenced, noDocRequired],
   )
 
-  // Imported verifikat missing underlag: the rows that used to carry the
-  // per-row "Underlag saknas" chip, counted once in the line above the table
-  // instead (2026-10-18: a migrated year was a wall of chips). Same
-  // population as the chip: posted, import, no attachment, not
-  // invoice-referenced, not marked "Inget underlag krävs". Counted over the
-  // loaded rows, so the line says "på den här sidan" unless the whole scope
-  // is on screen. NEEDS_DOC_SOURCE_TYPES and the worklist counts are
-  // untouched; only the list rows change.
+  // Imported verifikat without an underlag here: their underlag is kept
+  // where the earlier books were kept (underlagInEarlierSystem), so each row
+  // carries a quiet mark, never the "Underlag saknas" chip, and they are
+  // counted once in the line above the table (2026-10-18: a migrated year was
+  // a wall of chips). Posted, import, no attachment, not invoice-referenced,
+  // not marked "Inget underlag krävs". Counted over the loaded rows, so the
+  // line says "på den här sidan" unless the whole scope is on screen.
   const importedMissingCount = attachmentCountsLoaded
-    ? entries.filter((e) => e.source_type === 'import' && isEligibleForExempt(e)).length
+    ? entries.filter((e) => underlagInEarlierSystem(e.source_type) && isEligibleForExempt(e)).length
     : 0
   const wholeScopeLoaded = entries.length >= count
 
@@ -1064,6 +1055,8 @@ export default function JournalEntryList({
     date_from: dateFrom || null,
     date_to: dateTo || null,
     search: search || null,
+    // The same set the list shows: imported verifikat only when asked for.
+    include_imported: showMissingOnly && includeImported,
   })
 
   const openBulk = async () => {
@@ -1146,6 +1139,7 @@ export default function JournalEntryList({
     (seriesFilter !== 'all' ? 1 : 0) +
     (dateFrom || dateTo ? 1 : 0) +
     (showMissingOnly ? 1 : 0) +
+    (showMissingOnly && includeImported ? 1 : 0) +
     // Hidden makulerade pairs count: the badge is the hint that rows are
     // hidden, which the list lacked when stornos vanished silently (#3149).
     (correctionView === 'hide' ? 1 : 0)
@@ -1276,11 +1270,10 @@ export default function JournalEntryList({
     setSeriesFilter('all')
     setWhoFilter(null)
     setShowMissingOnly(false)
+    setIncludeImported(false)
     setCorrectionView((v) => (v === 'hide' ? 'collapse' : v))
     setDateFrom('')
     setDateTo('')
-    setDateFromInput('')
-    setDateToInput('')
     setPage(0)
   }
 
@@ -1304,7 +1297,7 @@ export default function JournalEntryList({
   // the whole component: every other empty state (a draft exists, or we're in
   // the drafts view) must fall through to the main render below so the
   // Verifikat/Utkast toggle stays reachable.
-  if (!loading && entries.length === 0 && !loadFailed && !search && dialogFilterCount === 0 && whoFilter === null && ledgerHasAnyEntry === false && listMode === 'committed' && draftCount === 0) {
+  if (!loading && entries.length === 0 && !loadFailed && !search && dialogFilterCount === 0 && whoFilter === null && ledgerHasAnyEntry === false && listMode === 'committed' && (draftCount ?? 0) === 0) {
     if (pristineSlot) {
       return <>{pristineSlot}</>
     }
@@ -1321,9 +1314,12 @@ export default function JournalEntryList({
 
   // Compact rows take the same 7px off every cell's top and bottom padding
   // (and the copy button's tap padding, below), so a row goes from 49px to
-  // 31px and the cells keep their alignment.
-  const cellPad = compact ? 'py-1' : undefined
-  const controlCellPad = compact ? 'py-[2px]' : 'py-[9px]'
+  // 31px and the cells keep their alignment. h-auto lifts the list cell's
+  // h-11, which a table cell takes as its minimum height: without it a
+  // compact row stays 44px and the space taken from above the text sits
+  // empty below it.
+  const cellPad = compact ? 'h-auto py-1' : undefined
+  const controlCellPad = compact ? 'h-auto py-[2px]' : 'py-[9px]'
 
   return (
     <div className="space-y-4">
@@ -1337,7 +1333,7 @@ export default function JournalEntryList({
           onChange={switchMode}
           options={[
             { value: 'committed', label: t('mode_vouchers') },
-            { value: 'drafts', label: t('mode_drafts'), count: draftCount },
+            { value: 'drafts', label: t('mode_drafts'), count: draftCount ?? undefined },
           ]}
         />
         {/* Who booked: the quick filter after the view. A picker, not a
@@ -1355,7 +1351,18 @@ export default function JournalEntryList({
               const parsed = VoucherWhoFilterSchema.safeParse(id)
               chooseWho(parsed.success ? parsed.data : null)
             }}
-            triggerLabel={whoFilter ? t(`who_${whoFilter}`) : onPhone ? t('who_all') : t('who_all_trigger')}
+            // The short label below sm, chosen by CSS: decided in JavaScript the
+            // phone got the long one first and the toolbar rewrapped on hydration.
+            triggerLabel={
+              whoFilter ? (
+                t(`who_${whoFilter}`)
+              ) : (
+                <>
+                  <span className="sm:hidden">{t('who_all')}</span>
+                  <span className="hidden sm:inline">{t('who_all_trigger')}</span>
+                </>
+              )
+            }
             ariaLabel={t('who_filter_aria')}
             className="shrink-0"
           />
@@ -1447,40 +1454,41 @@ export default function JournalEntryList({
               {/* Datumintervall */}
               <div className="space-y-2">
                 <Label className="text-sm font-medium">{t('filter_section_date')}</Label>
+                {/* The app's date field: typed (2026-03-15, 20260315, 15/3)
+                    or picked in its calendar; a whole date applies at once.
+                    A bare year or year-month applies on leaving the field. */}
                 <div className="flex items-center gap-2">
                   <Input
-                    type="text"
+                    ref={dateFromFieldRef}
+                    type="date"
                     placeholder={t('date_from_placeholder')}
-                    value={dateFromInput}
-                    onChange={(e) => setDateFromInput(e.target.value)}
-                    onBlur={applyDateFilter}
+                    aria-label={t('date_from_placeholder')}
+                    value={dateFrom}
+                    onChange={(e) => changeDateBound('from', e.target.value)}
+                    onBlur={() => settleDateShorthand('from')}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        applyDateFilter()
-                      }
+                      if (e.key === 'Enter') settleDateShorthand('from')
                     }}
                     className="h-9 flex-1 text-sm"
                   />
                   <span className="text-sm text-muted-foreground">-</span>
                   <Input
-                    type="text"
+                    ref={dateToFieldRef}
+                    type="date"
                     placeholder={t('date_to_placeholder')}
-                    value={dateToInput}
-                    onChange={(e) => setDateToInput(e.target.value)}
-                    onBlur={applyDateFilter}
+                    aria-label={t('date_to_placeholder')}
+                    value={dateTo}
+                    onChange={(e) => changeDateBound('to', e.target.value)}
+                    onBlur={() => settleDateShorthand('to')}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault()
-                        applyDateFilter()
-                      }
+                      if (e.key === 'Enter') settleDateShorthand('to')
                     }}
                     className="h-9 flex-1 text-sm"
                   />
                   {(dateFrom || dateTo) && (
                     <button
                       type="button"
-                      onClick={() => { setDateFrom(''); setDateTo(''); setDateFromInput(''); setDateToInput(''); setPage(0) }}
+                      onClick={() => { setDateFrom(''); setDateTo(''); setPage(0) }}
                       className="p-1 rounded-sm hover:bg-secondary/60 text-muted-foreground shrink-0"
                       title={t('clear_date_filter')}
                       aria-label={t('clear_date_filter')}
@@ -1516,6 +1524,26 @@ export default function JournalEntryList({
                   </Badge>
                 )}
               </div>
+
+              {/* Imported verifikat keep their underlag in the earlier
+                  system, so the missing filter leaves them out unless asked
+                  for (underlagInEarlierSystem). */}
+              {showMissingOnly && (
+                <div className="flex items-center gap-2 pl-1">
+                  <Switch
+                    id="missing-include-imported"
+                    checked={includeImported}
+                    onCheckedChange={(on) => {
+                      setIncludeImported(on)
+                      setMissingCount(null)
+                      setPage(0)
+                    }}
+                  />
+                  <Label htmlFor="missing-include-imported" className="text-sm cursor-pointer">
+                    {t('show_missing_include_imported')}
+                  </Label>
+                </div>
+              )}
 
               {/* Storno and Omförd rows. The old switch ("Visa storno- och
                   rättade poster") only folded correction groups, so with it
@@ -1646,11 +1674,17 @@ export default function JournalEntryList({
       )}
 
       {loading && !hasLoaded ? (
-        <LateReveal>
-          <DataList className="stagger-enter">
-            <DataListLoading />
-          </DataList>
-        </LateReveal>
+        // The rows carry the copy button's 24px line.
+        <TableSkeleton
+          rows={8}
+          lineClassName="h-6"
+          columns={[
+            { bar: 'w-10' },
+            { bar: 'w-20', cell: 'hidden sm:table-cell' },
+            { bar: 'w-56', cell: 'w-full' },
+            { bar: 'w-20', right: true },
+          ]}
+        />
       ) : loadFailed && filteredEntries.length === 0 ? (
         // Failed load with nothing on screen: an explicit error state with a
         // retry, never the "empty ledger" card. The toolbar above stays
@@ -1682,33 +1716,24 @@ export default function JournalEntryList({
             {t('filter_clear_all')}
           </button>
         </p>
-      ) : filteredEntries.length === 0 && listMode === 'committed' && periodId && ledgerHasAnyEntry === true ? (
+      ) : filteredEntries.length === 0 && listMode === 'committed' && emptyYear && ledgerHasAnyEntry === true ? (
         // The chosen räkenskapsår is empty but other years hold verifikat:
-        // say which year, with the way to all years, instead of the
-        // first-time copy (the year is app-wide context, not a filter).
+        // say which year, with the way to the current year and to all years,
+        // instead of the first-time copy (the year is app-wide context, not a
+        // filter).
         <DataList
           className={cn('stagger-enter', loading && 'opacity-60')}
           aria-busy={loading || undefined}
         >
-          <DataListEmpty
+          <FiscalYearEmpty
+            offer={emptyYear}
             icon={<BookOpenIcon className="h-6 w-6" />}
-            title={t('empty_year_title', {
-              year: fiscalYearShortName(fiscalScope.periods.find((p) => p.id === periodId)?.name ?? ''),
-            })}
+            title={(year) => t('empty_year_title', { year })}
             description={t('empty_year_description')}
-            action={
-              <Button
-                variant="outline"
-                size="toolbar"
-                onClick={() => {
-                  setVisitScope(null)
-                  setPage(0)
-                  fiscalScope.setPeriodId(null)
-                }}
-              >
-                {t('empty_year_action')}
-              </Button>
-            }
+            onScopeChange={() => {
+              setVisitScope(null)
+              setPage(0)
+            }}
           />
         </DataList>
       ) : filteredEntries.length === 0 ? (
@@ -2093,24 +2118,29 @@ export default function JournalEntryList({
                                 >
                                   <NoSymbolIcon className="h-3.5 w-3.5 text-muted-foreground" />
                                 </span>
+                              ) : underlagInEarlierSystem(entry.source_type) ? (
+                                // An imported verifikat's underlag is kept
+                                // where the earlier books were kept: its own
+                                // quiet status, never "Underlag saknas". The
+                                // line above the table counts them.
+                                <span title={t('imported_underlag_indicator_tooltip')} className={ROW_MARKER_REVEAL_CLASS}>
+                                  <ArchiveBoxIcon className="h-3.5 w-3.5 text-muted-foreground" />
+                                  <span className="sr-only">{t('imported_underlag_indicator_tooltip')}</span>
+                                </span>
                               ) : (
-                                // Imported rows are counted once in the line
-                                // above the table, not chipped row by row.
-                                entry.source_type !== 'import' && (
-                                  <>
-                                    <Badge variant="warning" className="hidden sm:inline-flex" title={t('missing_attachment_tooltip')}>
-                                      {t('missing_attachment_chip')}
-                                    </Badge>
-                                    {/* A phone (below sm) has no room for the chip
-                                        beside the description and the amount: the
-                                        amber glyph marks the row, the chip's words
-                                        stay for screen readers. */}
-                                    <span className="inline-flex sm:hidden" title={t('missing_attachment_tooltip')}>
-                                      <StatusGlyph tone="warning" />
-                                      <span className="sr-only">{t('missing_attachment_chip')}</span>
-                                    </span>
-                                  </>
-                                )
+                                <>
+                                  <Badge variant="warning" className="hidden sm:inline-flex" title={t('missing_attachment_tooltip')}>
+                                    {t('missing_attachment_chip')}
+                                  </Badge>
+                                  {/* A phone (below sm) has no room for the chip
+                                      beside the description and the amount: the
+                                      amber glyph marks the row, the chip's words
+                                      stay for screen readers. */}
+                                  <span className="inline-flex sm:hidden" title={t('missing_attachment_tooltip')}>
+                                    <StatusGlyph tone="warning" />
+                                    <span className="sr-only">{t('missing_attachment_chip')}</span>
+                                  </span>
+                                </>
                               )
                             )
                           )}
@@ -2267,6 +2297,7 @@ export default function JournalEntryList({
                                     source_type: entry.source_type,
                                     stornoed: false,
                                     periodStatus: expandedPeriod.status,
+                                    k3TransitionVoucher: entry.id === k3TransitionVoucherId,
                                   })
                                   const lead = leadingCorrectionPath(paths)
                                   return (
@@ -2400,6 +2431,7 @@ export default function JournalEntryList({
           open
           onOpenChange={(open) => { if (!open) setMetadataEntry(null) }}
           filedVat={expandedPeriod?.filedVat ?? null}
+          k3TransitionVoucher={metadataEntry.id === k3TransitionVoucherId}
           onCorrected={() => { setMetadataEntry(null); fetchEntries() }}
         />
       )}

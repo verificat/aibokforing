@@ -30,6 +30,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { useToast } from '@/components/ui/use-toast'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
@@ -153,6 +154,8 @@ export default function MileagePage() {
   const [form, setForm] = useState<TripFormState>(emptyForm())
   const [showMore, setShowMore] = useState(false)
   const [saving, setSaving] = useState(false)
+  // The trip whose delete is running; its row button waits until it answers.
+  const [deletingId, setDeletingId] = useState<string | null>(null)
   const [prefill, setPrefill] = useState<RoutePrefill | null>(null)
   const [suggestStatus, setSuggestStatus] = useState<
     | { kind: 'idle' }
@@ -394,13 +397,29 @@ export default function MileagePage() {
   }
 
   const deleteTrip = async (trip: MileageTrip) => {
-    const res = await fetch(`/api/mileage/trips/${trip.id}`, { method: 'DELETE' })
-    if (!res.ok) {
+    // One delete at a time: a second press while the first runs would find
+    // the trip gone and answer with a bare 404.
+    if (deletingId) return
+    setDeletingId(trip.id)
+    try {
+      const res = await fetch(`/api/mileage/trips/${trip.id}`, { method: 'DELETE' })
+      if (!res.ok) {
+        // The server says why (a trip booked meanwhile is kept as underlag),
+        // as the save does.
+        const body = await res.json().catch(() => null)
+        toast({ title: getErrorMessage(body, { locale: errorLocale, fallback: t('delete_error') }), variant: 'destructive' })
+        // A booked or already removed trip means the row on screen is out of
+        // date: read the list again so it shows what the server holds.
+        if (res.status === 404 || res.status === 409) await loadTrips()
+        return
+      }
+      toast({ title: t('trip_deleted') })
+      await loadTrips()
+    } catch {
       toast({ title: t('delete_error'), variant: 'destructive' })
-      return
+    } finally {
+      setDeletingId(null)
     }
-    toast({ title: t('trip_deleted') })
-    await loadTrips()
   }
 
   const openBook = () => {
@@ -638,17 +657,16 @@ export default function MileagePage() {
       )}
 
       {loading ? (
-        <LateReveal role="status">
-          {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-20" />
-              <Skeleton className="h-3.5 w-40" />
-              <Skeleton className="hidden h-3.5 w-48 sm:block" />
-              <Skeleton className="ml-auto h-3.5 w-10" />
-              <Skeleton className="h-3.5 w-16" />
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={6}
+          columns={[
+            { bar: 'w-20' },
+            { bar: 'w-40' },
+            { bar: 'w-48', cell: 'w-full hidden sm:table-cell' },
+            { bar: 'w-10', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailed && trips.length === 0 ? (
         <LoadError title={t('load_error')} onRetry={() => void loadTrips()} />
       ) : visibleTrips.length === 0 && trips.length > 0 ? (
@@ -728,9 +746,11 @@ export default function MileagePage() {
                             variant="ghost"
                             size="icon"
                             aria-label={t('delete_trip')}
+                            loading={deletingId === trip.id}
+                            disabled={deletingId !== null}
                             onClick={() => deleteTrip(trip)}
                           >
-                            <TrashIcon className="h-4 w-4" />
+                            {deletingId !== trip.id && <TrashIcon className="h-4 w-4" />}
                           </Button>
                         </>
                       )}

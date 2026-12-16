@@ -1,25 +1,28 @@
 import { createHash } from 'node:crypto'
-import { userFacing } from '@/lib/errors/user-facing'
+import { userFacing, userFacingCode } from '@/lib/errors/user-facing'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { isSelfHosted } from '@/lib/env/public-flags'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AccountMapping, ParsedSIEFile, SIEVoucher } from './types'
 import { calculateFileHash, getEffectiveOpeningBalances, hasOpeningBalanceVoucherCandidate, isBalanceSheetAccount, parseSIEFile, sieCurrencyRefusal } from './sie-parser'
 import { ensureFiscalPeriod } from './sie-import'
-import { NO_MATCHING_FISCAL_YEAR } from './sie-admission'
-import { SIE_JOB_VERSION, SIE_LIMITS, type SIEJob } from './sie-job-contract'
+import { NO_MATCHING_FISCAL_YEAR, type SIEAdmissionRefusal } from './sie-admission'
+import { exceedsSIEEntryLimits, SIE_JOB_VERSION, SIE_LIMITS, sieEntryTooLargeSentence, type SIEJob } from './sie-job-contract'
 import { SIEJobMappingsSchema, SIEJobOptionsSchema } from '@/lib/api/schemas'
 import { isAccountNumber } from '@/lib/invariants/account-number'
 import { isValidBASRange } from './account-mapper'
 import { onlyUsedSIEMappings } from './sie-preview-mappings'
 import { findSIEAmountsWithoutTarget, sieAmountsWithoutTargetSentence } from './sie-amounts-without-target'
 import { SIELegacyReviewRequiredError } from './sie-legacy-recovery'
-import { checkSourceOrgNumber } from '@/lib/company/org-number'
+import { checkSourceOrgNumber, type SourceOrgNumberCheck } from '@/lib/company/org-number'
 import { isVoucherOnlySIE } from './sie-voucher-only'
 import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 import { rpcWithActor } from '@/lib/bookkeeping/actor-rpc'
 import { appSIEArrivalDoor, recordSIEImportArrival, type SIEArchivedOriginal, type SIEArrivalDoor } from './sie-arrival'
 import { findLiveCorrections, liveCorrectionSentence } from './sie-live-corrections'
-import { planSIEAppend, type SIEAppendRefusal } from './sie-append'
+import { planSIEAppend, type SIEAppendPlan, type SIEAppendRefusal } from './sie-append'
+import { migrationRestartSentence } from './migration-restart'
+import { readMigrationRestart } from './migration-restart-read'
 
 export interface SIEJobOptions {
   filename: string
@@ -99,6 +102,13 @@ export interface SIEJobInput {
   options: SIEJobOptions
   sourceHash: string
   fiscalYear?: {start:string;end:string}
+  /**
+   * The file came in a mail to the inbox address (arrival via 'email',
+   * lib/import/sie-mail-proposal.ts): it adds to the books kept here and is
+   * never a migration. Sealed only then, so every other input stays as it
+   * was; the database marks the import sie_imports.mailed_file from it.
+   */
+  mailedFile?: true
 }
 
 /**
@@ -241,6 +251,22 @@ export function jobDatabaseError(error:{code?:string;message:string}):SIEJobData
 }
 
 /**
+ * What sie_import_admission_refusal answers, as the error start_sie_import_job
+ * raises for it: a dry run refuses with the import's own code and sentence.
+ */
+export function sieAdmissionRefusalError(refusal: SIEAdmissionRefusal): SIEJobDatabaseError {
+  const raised = refusal.reason === 'unfinished_import' ? 'SIE import is unfinished: resume or undo it'
+    : refusal.reason === 'existing_import' ? 'Existing SIE import requires reviewed replacement or reconciliation'
+      : `SIE_IMPORT_PERIOD_HAS_OPENING_BALANCE: ${refusal.message}`
+  return jobDatabaseError({ code: '55000', message: raised })
+}
+
+/** The same file already has an import in the year: start_sie_append_job's refusal of it with other options. */
+export function sieFileAlreadyImportedError(): SIEJobDatabaseError {
+  return jobDatabaseError({ code: '23505', message: CHANGED_RETRY_RAISE })
+}
+
+/**
  * The live-correction refusal of an undo or a replacement, worded for the
  * reader: which imported verifikat were corrected, by which correction, and
  * what to do (sie-live-corrections.ts, PH 223). Any other error is returned
@@ -255,6 +281,34 @@ export async function nameLiveCorrections(error: SIEJobDatabaseError, supabase: 
   const corrections = await findLiveCorrections(supabase, companyId, importId).catch(() => [])
   if (corrections.length === 0) return error
   return userFacing(new SIEJobDatabaseError(liveCorrectionSentence(corrections, action), error.code, error.pgCode), error.code)
+}
+
+/**
+ * The refusals of a year imported again, a replacement or an undo: each one
+ * stops a redo of an import, and each way on it names is a storno track.
+ */
+const REDO_REFUSALS: ReadonlySet<string> = new Set([
+  'SIE_IMPORT_PERIOD_ALREADY_IMPORTED',
+  'SIE_IMPORT_HAS_LIVE_CORRECTION',
+  'SIE_IMPORT_HAS_LIVE_APPEND',
+])
+
+/**
+ * A redo refusal that also names the clean restart (migration-restart.ts):
+ * Gör om migrering when it is open, the step the owner takes first, or why
+ * it is closed. Any other error, or a restart nobody can read (not the
+ * owner, no signed-in user, a failed read), is returned as it came; the
+ * code never changes, so every door and the top-up classify it as before.
+ */
+export async function offerMigrationRestart(error: SIEJobDatabaseError, supabase: SupabaseClient, companyId: string,
+): Promise<SIEJobDatabaseError> {
+  if (!error.code || !REDO_REFUSALS.has(error.code)) return error
+  const restart = await readMigrationRestart(supabase, companyId)
+  const sentence = restart ? migrationRestartSentence(restart) : null
+  if (!sentence) return error
+  const said = userFacingCode(error) ? error.message : getErrorEntry(error.code)?.message_sv
+  if (!said) return error
+  return userFacing(new SIEJobDatabaseError(`${said} ${sentence}`, error.code, error.pgCode), error.code)
 }
 
 /**
@@ -360,8 +414,8 @@ export function validateSIEJobInput(content: string, parsed: ParsedSIEFile, mapp
     if (!voucher.lines.length) continue
     for (const line of voucher.lines) required.add(line.account)
     const source = `${voucher.series}${voucher.number}`
-    if (voucher.lines.length > SIE_LIMITS.chunkLines || Buffer.byteLength(JSON.stringify(voucher),'utf8') > SIE_LIMITS.chunkBytes) {
-      throw new SIEJobValidationError(`SIE-verifikation ${source} överskrider gränsen på 2 000 rader eller 1 MB.`)
+    if (exceedsSIEEntryLimits(voucher)) {
+      throw new SIEJobValidationError(sieEntryTooLargeSentence(source,voucher.lines.length))
     }
     const date = voucherDate(voucher)
     if (date < parsed.stats.fiscalYearStart || date > parsed.stats.fiscalYearEnd) {
@@ -385,7 +439,10 @@ export function validateSIEJobInput(content: string, parsed: ParsedSIEFile, mapp
       accounts_without_target_count: withoutTarget.length,
     }), 'SIE_IMPORT_UNMAPPED_ACCOUNTS')
   }
-  if (/^\s*#VER\b/m.test(content) && !parsed.vouchers.length) throw new SIEJobValidationError('Filens verifikationer kunde inte tolkas.')
+  // Spaces and tabs before the record, nothing else: \s (and [^\S\r\n], which
+  // still takes U+2028 and U+2029) would take quadratic time on a file of
+  // empty lines.
+  if (/^[ \t]*#VER\b/m.test(content) && !parsed.vouchers.length) throw new SIEJobValidationError('Filens verifikationer kunde inte tolkas.')
 }
 
 export function voucherDate(voucher: SIEVoucher): string {
@@ -460,16 +517,25 @@ export async function getSIEJob(supabase: SupabaseClient, companyId: string, imp
   return data?.job_state ? data as SIEJob : null
 }
 
+/** A submission nothing in the file or the options refuses, as the job would seal it. */
+export interface CheckedSIEJob {
+  parsed: ParsedSIEFile
+  mappings: AccountMapping[]
+  options: SIEJobOptions
+  orgCheck: SourceOrgNumberCheck
+  /** Set when the job appends to an imported year. */
+  appendPlan: SIEAppendPlan | null
+}
+
 /**
- * Archive before reserving the execution. The path is immutable and tenant
- * scoped. `arrival` names the door the file came through (the app's by
- * default); the admitted job is recorded as an arrival pointing at the
- * archived original, best effort.
+ * Every refusal read before a submission archives or queues anything. The
+ * dry run of an import (sie-job-preview.ts) asks here too, so it refuses
+ * what the import refuses. Read-only. What the year already holds is the
+ * database's to refuse when the job starts (sieAdmissionRefusalError).
  */
-export async function submitSIEJob(supabase: SupabaseClient, companyId: string, userId: string,
+export async function checkSIEJob(supabase: SupabaseClient, companyId: string,
   content: string, mappings: AccountMapping[], options: SIEJobOptions,
-  originalFile?: File, source: SIEImportSource = 'sie_file', arrival?: SIEArrivalDoor,
-): Promise<SIEJob> {
+): Promise<CheckedSIEJob> {
   if (!acceptsSIEJobs()) throw new SIEJobValidationError(sieAdmissionRefusal())
   const checkedOptions = SIEJobOptionsSchema.safeParse(options)
   const checkedMappings = SIEJobMappingsSchema.safeParse(mappings)
@@ -519,9 +585,25 @@ export async function submitSIEJob(supabase: SupabaseClient, companyId: string, 
   // The job plans again per voucher group and writes what that plan keeps.
   const appendPlan = appending ? await planSIEAppend(supabase, companyId, parsed, mappings, options) : null
   if (appendPlan?.refusal) throw sieAppendRefusalError(appendPlan.refusal)
+  return { parsed, mappings, options, orgCheck, appendPlan }
+}
+
+/**
+ * Archive before reserving the execution. The path is immutable and tenant
+ * scoped. `arrival` names the door the file came through (the app's by
+ * default); the admitted job is recorded as an arrival pointing at the
+ * archived original, best effort.
+ */
+export async function submitSIEJob(supabase: SupabaseClient, companyId: string, userId: string,
+  content: string, submittedMappings: AccountMapping[], submittedOptions: SIEJobOptions,
+  originalFile?: File, source: SIEImportSource = 'sie_file', arrival?: SIEArrivalDoor,
+): Promise<SIEJob> {
+  const { parsed, mappings, options, orgCheck, appendPlan } =
+    await checkSIEJob(supabase, companyId, content, submittedMappings, submittedOptions)
   const sourceHash = await calculateFileHash(content)
   const input: SIEJobInput = { version: SIE_JOB_VERSION, sourceHash, mappings, options,
-    fiscalYear:{start:parsed.stats.fiscalYearStart!,end:parsed.stats.fiscalYearEnd!} }
+    fiscalYear:{start:parsed.stats.fiscalYearStart!,end:parsed.stats.fiscalYearEnd!},
+    ...(arrival?.via === 'email' ? { mailedFile: true as const } : {}) }
   if (Buffer.byteLength(JSON.stringify(input),'utf8') > 900_000) throw new SIEJobValidationError('Kontomappningen är för stor. Dela upp importen.')
   const path = `${companyId}/sie-jobs/${sourceHash}.se`
   const { error: uploadError } = await supabase.storage.from('sie-files').upload(path, new Blob([content],{type:'text/plain'}),{upsert:false})
@@ -587,8 +669,8 @@ export async function submitSIEJob(supabase: SupabaseClient, companyId: string, 
       ...(commitActor ? { commit_actor: commitActor } : {}) },
     p_supersedes_import_id: replacing ? options.supersedesImportId : predecessor?.id ?? null,
   })
-  if (error) throw await nameLiveCorrections(jobDatabaseError(error), supabase, companyId,
-    replacing ? options.supersedesImportId : undefined, 'replace')
+  if (error) throw await offerMigrationRestart(await nameLiveCorrections(jobDatabaseError(error), supabase, companyId,
+    replacing ? options.supersedesImportId : undefined, 'replace'), supabase, companyId)
   const job = data as SIEJob
   // How the file came in. An identical retry gets this job back and finds
   // its arrival; nothing here can fail the submission.
@@ -617,7 +699,11 @@ export async function requestSIEJobAction(supabase: SupabaseClient, companyId: s
   const { data, error } = action === 'undo'
     ? await rpcWithActor(supabase, 'request_sie_import_undo', params, sieUndoCommitActor(getActor()))
     : await supabase.rpc('resume_sie_import_job', params)
-  if (error) throw await nameLiveCorrections(jobDatabaseError(error), supabase, companyId, importId, 'undo')
+  if (error) {
+    const refusal = await nameLiveCorrections(jobDatabaseError(error), supabase, companyId, importId, 'undo')
+    // A resume continues a run already asked for; only an undo is a redo.
+    throw action === 'undo' ? await offerMigrationRestart(refusal, supabase, companyId) : refusal
+  }
   return data as SIEJob
 }
 

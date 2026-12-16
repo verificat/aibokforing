@@ -440,6 +440,7 @@ const SETTINGS_FIELDS: Record<string, string> = {
   accounting_method: 'Redovisningsmetod',
   moms_period: 'Momsperiod',
   vat_registered: 'Momsregistrerad',
+  vat_small_business_exemption: 'Momsbefriad (ML 18 kap.)',
   vat_filing_method: 'Momsdeklaration, inlämningssätt',
   vat_has_eu_trade: 'EU-handel',
   vat_taxable_base_over_40m: 'Beskattningsunderlag över 40 mkr',
@@ -447,6 +448,7 @@ const SETTINGS_FIELDS: Record<string, string> = {
   fiscal_year_start_month: 'Räkenskapsårets startmånad',
   default_voucher_series: 'Standardserie för verifikat',
   default_voucher_series_per_source_type: 'Verifikationsserier per källa',
+  receipt_voucher_series: 'Verifikationsserie för kvitton',
   bookkeeping_locked_through: 'Bokföringen låst till och med',
   auto_lock_period_days: 'Automatisk låsning (dagar)',
   defer_invoice_booking: 'Bokför kundfakturor vid betalning',
@@ -470,6 +472,12 @@ const SETTINGS_FIELDS: Record<string, string> = {
   fyllnadsinbetalning_enabled: 'Fyllnadsinbetalning',
   preliminary_tax_monthly: 'Preliminärskatt per månad',
   preliminary_tax_first_due_date: 'Första förfallodag för debiterad preliminärskatt',
+  ink3_exempt_through: 'Befrielse från särskild uppgift till och med',
+  income_return_required: 'Ska lämna inkomstdeklaration',
+  vat_byraanstand: 'Byråanstånd för helårsmoms',
+  vat_vmb_forenklad: 'Förenklad vinstmarginalbeskattning',
+  agi_workplace_street: 'Tjänsteställe för arbetsgivardeklarationen, gatuadress',
+  agi_workplace_city: 'Tjänsteställe för arbetsgivardeklarationen, ort',
   entity_type: 'Företagsform',
   org_number: 'Organisationsnummer',
   company_name: 'Företagsnamn',
@@ -494,6 +502,9 @@ const SETTINGS_FIELDS: Record<string, string> = {
   aktiekapital: 'Aktiekapital',
   antal_aktier: 'Antal aktier',
   is_sandbox: 'Sandlåda',
+  // K3 20.5 instead of the legal-entity relief of K3 20.29.
+  finance_lease_capitalisation: 'Finansiella leasingavtal som tillgång och skuld (K3 kap. 20)',
+  fx_revaluation_monthly: 'Valutaomvärdering varje månadsskifte',
 }
 
 const SETTINGS_VALUE_LABELS: Record<string, Record<string, string>> = {
@@ -501,6 +512,7 @@ const SETTINGS_VALUE_LABELS: Record<string, Record<string, string>> = {
   accounting_method: { accrual: 'Faktureringsmetoden', invoice: 'Faktureringsmetoden', cash: 'Kontantmetoden' },
   moms_period: { monthly: 'Månad', quarterly: 'Kvartal', yearly: 'Helår', none: 'Ingen' },
   entity_type: { aktiebolag: 'Aktiebolag', enskild_firma: 'Enskild firma', ideell_forening: 'Ideell förening' },
+  reverse_charge_kind: { eu_goods: 'ruta 20', eu_services: 'ruta 21', non_eu_services: 'ruta 22' },
 }
 
 const PERIOD_FIELDS: Record<string, string> = {
@@ -598,6 +610,8 @@ const CATEGORIZATION_TEMPLATE_FIELDS: Record<string, string> = {
   credit_account: 'Kreditkonto',
   vat_treatment: 'Momshantering',
   vat_account: 'Momskonto',
+  // The box the rule books its reverse charge in (migration 20261216161000).
+  reverse_charge_kind: 'Ruta för omvänd skattskyldighet',
   category: 'Kategori',
   line_pattern: 'Radmönster',
   default_dimensions: 'Dimensioner',
@@ -619,7 +633,7 @@ const BOOKING_TEMPLATE_FIELDS: Record<string, string> = {
 
 /**
  * An employee's pay basis: the columns audit_employee_pay_basis (migration
- * 20261101003400) writes to audit_log, in its order. A unit test holds this
+ * 20261213114634) writes to audit_log, in its order. A unit test holds this
  * list and the trigger's together.
  */
 export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
@@ -652,6 +666,7 @@ export const EMPLOYEE_PAY_FIELDS: Record<string, string> = {
   vaxa_stod_eligible: 'Växa-stöd',
   vaxa_stod_start: 'Växa-stöd från',
   vaxa_stod_end: 'Växa-stöd till',
+  regional_support: 'Arbetar i stödområdet (regionalt stöd)',
   fora_fok_id: 'Fora-kod',
   fora_fok_start_date: 'Fora-kod gäller från',
   default_dimensions: 'Dimensioner (standard)',
@@ -1078,10 +1093,42 @@ function isBookedStatus(status: unknown): boolean {
   return status === 'posted' || status === 'reversed'
 }
 
-export function commitEventFromEntry(entry: EntryRow): RawBehandlingshistorikEvent | null {
+/** What a header rättelse (text or date) replaced. */
+type HeaderRattelseRow = Pick<RattelseRow, 'journal_entry_id' | 'rattelse_type' | 'old_description' | 'old_entry_date' | 'created_at'>
+
+/** The text and date a verifikat was booked with. */
+interface BookedHeader {
+  description: string | null
+  entry_date: string
+}
+
+/**
+ * The text and date each corrected verifikat was booked with: what its first
+ * header rättelse replaced. The verifikat row itself holds the corrected ones,
+ * and the booking is the post as it was added, with each rättelse an event of
+ * its own (BFNAR 2013:2 p. 5.15 and 9.16). A verifikat without a header
+ * rättelse is not in the map.
+ */
+function bookedHeaders(rows: readonly HeaderRattelseRow[], entryById: ReadonlyMap<string, EntryRow>): Map<string, BookedHeader> {
+  const first = new Map<string, HeaderRattelseRow>()
+  for (const row of rows) {
+    if (row.rattelse_type !== 'metadata') continue
+    const seen = first.get(row.journal_entry_id)
+    if (!seen || toMs(row.created_at) < toMs(seen.created_at)) first.set(row.journal_entry_id, row)
+  }
+  const headers = new Map<string, BookedHeader>()
+  for (const [entryId, row] of first) {
+    const entry = entryById.get(entryId)
+    if (entry) headers.set(entryId, { description: row.old_description, entry_date: row.old_entry_date ?? entry.entry_date })
+  }
+  return headers
+}
+
+/** `booked` is the header the verifikat was booked with, when a rättelse has changed it since. */
+export function commitEventFromEntry(entry: EntryRow, booked: BookedHeader = entry): RawBehandlingshistorikEvent | null {
   if (!isBookedStatus(entry.status) || !entry.committed_at) return null
-  const details: string[] = [`Datum: ${entry.entry_date}`]
-  if (entry.description) details.push(`Text: ${truncate(entry.description)}`)
+  const details: string[] = [`Datum: ${booked.entry_date}`]
+  if (booked.description) details.push(`Text: ${truncate(booked.description)}`)
   details.push(`Källa: ${sourceTypeLabel(entry.source_type)}`)
   if (entry.commit_method === 'migration' && entry.reverses_id) {
     // A storno posted by an SIE undo or a reviewed duplicate repair
@@ -1810,6 +1857,10 @@ function attestRuleValue(key: string, value: unknown): string {
       return `${Array.isArray(value) ? value.length : 0} st`
     case 'project_attesters':
       return value && typeof value === 'object' && !Array.isArray(value) ? `${Object.keys(value).length} projekt` : '0 projekt'
+    case 'supplier_rules': {
+      const rules = value && typeof value === 'object' && !Array.isArray(value) ? Object.values(value) : []
+      return `alltid ${rules.filter((rule) => rule === 'always').length} st, aldrig ${rules.filter((rule) => rule === 'never').length} st`
+    }
     default:
       return fmtValue(value)
   }
@@ -1824,6 +1875,7 @@ const ATTEST_POLICY_RULES: Record<string, string> = {
   two_step_from_sek: 'Två attestanter från',
   pre_attesters: 'Förattest av fakturor utan projekt',
   project_attesters: 'Förattest per projekt',
+  supplier_rules: 'Attest per leverantör',
 }
 
 /**
@@ -1838,14 +1890,17 @@ function attestPolicyAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEvent
     const after = attestRuleValue(key, row.new_state?.[key])
     if (row.action === 'INSERT') {
       // A rule newer than the row (two_step_from_sek before 20261030140000) is not stated,
-      // nor a förattest nobody is named for (#192): a policy without one reads as before.
-      const unused = (key === 'pre_attesters' || key === 'project_attesters') && same(row.new_state?.[key], key === 'pre_attesters' ? [] : {})
+      // nor a förattest nobody is named for (#192), nor an attest per supplier nobody set:
+      // a policy without one reads as before.
+      const unused =
+        (key === 'pre_attesters' || key === 'project_attesters' || key === 'supplier_rules') &&
+        same(row.new_state?.[key], key === 'pre_attesters' ? [] : {})
       if (row.new_state && key in row.new_state && !unused) details.push(`${label}: ${after}`)
       continue
     }
     const before = attestRuleValue(key, row.old_state?.[key])
     const changed =
-      key === 'attesters' || key === 'pre_attesters' || key === 'project_attesters'
+      key === 'attesters' || key === 'pre_attesters' || key === 'project_attesters' || key === 'supplier_rules'
         ? !same(row.old_state?.[key], row.new_state?.[key])
         : before !== after
     if (changed) details.push(`${label}: ${before} → ${after}`)
@@ -3254,18 +3309,28 @@ function decisionEventLabel(r: DecisionReceipt): string {
 }
 
 /**
- * Who approved, by the door: what the server knows and what it does not. It
- * never sees the chat, so an AI's approval cannot say whether a person asked
- * for it there; a click in the approval view is the client's word for it.
+ * Who approved, by the door: what the server knows and what it does not. An
+ * AI's own approval is the AI's, made for the person whose connection it
+ * used (the key's owner, a service account's sponsor: decided_by.user_id),
+ * and is never written as that person's click. The server never sees the
+ * chat, so it cannot say whether the person asked for it there. A click in
+ * the approval view is the person's, on the client's word.
  */
-function approvalDoorDetails(r: DecisionReceipt): string[] {
+function approvalDoorDetails(r: DecisionReceipt, userLabels: Map<string, string>): string[] {
   const door = receiptDoor(r)
-  const client = r.decided_by.label ? agentDisplayName(r.decided_by.actor_type, r.decided_by.label) : 'AI-klienten'
+  const person = formatActorLabel({ type: 'user', user_id: r.decided_by.user_id, actor_label: null }, userLabels)
   if (door === 'mcp_view') {
-    return [`Godkännande: en person klickade Godkänn i granskningsrutan i ${client} (intygat av klienten, inte en inloggning i Accounted)`]
+    const client = r.decided_by.label ? agentDisplayName(r.decided_by.actor_type, r.decided_by.label) : 'AI-klienten'
+    return [`Godkännande: ${person} klickade Godkänn i granskningsrutan i ${client} (intygat av klienten, inte en inloggning i Accounted)`]
   }
   if (door === 'mcp_chat') {
-    return [`Godkännande: AI-assistenten (${client}) godkände förslaget själv; om en person bad om det i chatten syns inte i Accounted`]
+    const agent = formatActorLabel(
+      { type: normaliseActorType(r.decided_by.actor_type), user_id: r.decided_by.user_id, actor_label: r.decided_by.label ?? null },
+      userLabels,
+    )
+    return [
+      `Godkännande: ${agent} godkände förslaget, med anslutningens rätt att godkänna; ${person} klickade inte Godkänn själv, och om det begärdes i chatten syns inte i Accounted`,
+    ]
   }
   return []
 }
@@ -3318,7 +3383,7 @@ export function decisionDetails(r: DecisionReceipt, userLabels: Map<string, stri
   if (grant) {
     details.push(`Bokfört utan godkännande av en person, enligt regel ${grant.grantId} version ${grant.grantVersion}`)
   }
-  details.push(...approvalDoorDetails(r))
+  details.push(...approvalDoorDetails(r, userLabels))
   details.push(...decisionProvenanceDetails(r))
   return details
 }
@@ -3670,6 +3735,25 @@ async function fetchLedgerHistory(
     audit: [...(row.audit ?? []), ...(row.audit_outside ?? [])],
     rattelse: row.rattelse ?? [],
   }
+}
+
+/**
+ * The header rättelser made after a date range. The report does not list them,
+ * but a verifikat booked inside the range shows the text it had then, which
+ * only they still hold (bookedHeaders). Fiscal-year mode has every rättelse of
+ * the year's verifikat already.
+ */
+async function fetchHeaderRattelserAfter(supabase: SupabaseClient, companyId: string, toTs: string): Promise<HeaderRattelseRow[]> {
+  return fetchAllRows<HeaderRattelseRow>(({ from, to }) =>
+    supabase
+      .from('journal_entry_rattelse_log')
+      .select('journal_entry_id, rattelse_type, old_description, old_entry_date, created_at')
+      .eq('company_id', companyId)
+      .eq('rattelse_type', 'metadata')
+      .gt('created_at', toTs)
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
 }
 
 /** The audit tables whose rows name a verifikat they were linked to or moved from. */
@@ -4075,7 +4159,7 @@ export async function generateBehandlingshistorik(
   const window = { fromTs, toTs }
   const fiscalYear = mode === 'fiscal_year'
 
-  const [company, ledger, decisions, resets, sieImports, bankImports, releases, globalAuditRows, companyFacts, arkivActivities, collectionCases, collectionDecisions] = await Promise.all([
+  const [company, ledger, decisions, resets, sieImports, bankImports, releases, globalAuditRows, companyFacts, arkivActivities, collectionCases, collectionDecisions, laterHeaderRattelser] = await Promise.all([
     fetchCompany(supabase, companyId),
     fetchLedgerHistory(supabase, companyId, period.id, window, fiscalYear),
     // Decisions on bank lines and underlag: those registered in the window,
@@ -4091,6 +4175,7 @@ export async function generateBehandlingshistorik(
     fetchArkivActivities(supabase, companyId),
     fetchCollectionCases(supabase, companyId),
     fetchCollectionDecisions(supabase, companyId, window),
+    fiscalYear ? Promise.resolve([] as HeaderRattelseRow[]) : fetchHeaderRattelserAfter(supabase, companyId, window.toTs),
   ])
   const { entries, audit: auditRows, rattelse: rattelseRows } = ledger
   const entryById = new Map(entries.map((e) => [e.id, e]))
@@ -4111,9 +4196,10 @@ export async function generateBehandlingshistorik(
   }
 
   // (a) bokföringsposter: from journal_entries, the complete source.
+  const bookedHeaderById = bookedHeaders([...rattelseRows, ...laterHeaderRattelser], entryById)
   for (const entry of entries) {
     if (mode === 'date_range' && !isWithin(entry.committed_at, fromMs, toMsBound)) continue
-    const ev = commitEventFromEntry(entry)
+    const ev = commitEventFromEntry(entry, bookedHeaderById.get(entry.id))
     if (ev) raw.push(ev)
   }
 
@@ -4165,12 +4251,14 @@ export async function generateBehandlingshistorik(
   }
   // Beslut och förslag: each decision read as its receipt (suggestions on
   // offer, the one taken, who decided, the agent proposal that carried it
-  // and the person the agent staged it for, named before the details are
-  // written).
+  // and the person the agent staged it for, and the person an approving
+  // agent acted for, named before the details are written).
   const userLabels = new Map<string, string>()
   if (decisions.rows.length > 0) {
     const receipts = await withProposalSponsors(supabase, companyId, buildDecisionReceipts(decisions.rows, decisions.context))
-    const sponsorIds = [...new Set(receipts.map((r) => r.proposed_by?.user_id).filter((id): id is string => !!id))]
+    const sponsorIds = [
+      ...new Set(receipts.flatMap((r) => [r.proposed_by?.user_id, r.decided_by.user_id]).filter((id): id is string => !!id)),
+    ]
     if (options.resolveUserLabels && sponsorIds.length > 0) {
       for (const [id, label] of await options.resolveUserLabels(sponsorIds)) userLabels.set(id, label)
     }

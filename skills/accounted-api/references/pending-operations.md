@@ -12,23 +12,27 @@ are in SKILL.md and are not repeated per endpoint.
 **List pending operations (staged writes waiting for approval).**
 `scope:pending_operations:read · risk:low · idempotent`
 
-Returns the company's pending operations newest first: writes staged for approval by an agent, an integration (`?stage=true` on a write) or the app, with what approving each will do (`preview`), its risk level and, once resolved, its `result`. Every row carries `status` (pending, committing, committed, rejected, failed_partial, unknown) and `task_state` in the MCP Tasks / A2A vocabulary: working (pending, committing), completed (committed), failed (the approved commit did not go through, or was interrupted and its outcome is unknown: check the ledger, it is never replayed), cancelled (rejected by a person, expired or superseded). Defaults to `status=pending`, the approval queue; `status=all` lists every status. Same rows as the app's review list and the MCP tool accounted_list_pending_operations.
+Returns the company's pending operations newest first: writes staged for approval by an agent, an integration (`?stage=true` on a write) or the app, with what approving each will do (`preview`), its risk level and, once resolved, its `result`. Every row carries `status` (pending, committing, committed, rejected, failed_partial, unknown) and `task_state` in the MCP Tasks / A2A vocabulary: working (pending, committing), completed (committed), failed (the approved commit did not go through, or was interrupted and its outcome is unknown: check the ledger, it is never replayed), cancelled (rejected by a person, expired or superseded). Defaults to `status=pending`, the approval queue; `status=all` lists every status. `actor_id` narrows the list to the operations one actor staged (an integration's own proposals), `resolved_since` and `resolved_before` to those decided in a time window (approved or rejected today). Same rows as the app's review list and the MCP tool accounted_list_pending_operations.
 
 **Use when:** You run an approval or attest flow outside Accounted and need the queue of operations waiting for a decision, or the outcome of the ones you staged.
 **Do not use for:** Supplier-invoice attest (GET /supplier-invoices and POST /supplier-invoices/{id}/approve, governed by the attest policy). Polling one operation you staged (GET /pending-operations/{id}).
 
 **Pitfalls:**
-- Without status the list is pending only; pass status=all for history.
+- Without status the list is pending only; pass status=all for history. With resolved_since or resolved_before and no status it lists every status: a pending operation has no resolved_at.
+- resolved_since and resolved_before compare instants: give the offset of the day you mean (+01:00 or +02:00 for a Swedish day), or Z for UTC. URL-encode a + offset as %2B: a bare + arrives as a space and is refused.
 - The staged input (params) is never returned: preview is the approver's summary.
 - A cursor that no longer decodes starts from the first page again: stop on a null next_cursor.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
 | `companyId` | path | `string` | yes |  |
-| `status` | query | `"pending" \| "committing" \| "committed" \| "rejected" \| "failed_partial" \| "unknown" \| "all"` | no | Default pending (the approval queue). all = every status. |
+| `status` | query | `"pending" \| "committing" \| "committed" \| "rejected" \| "failed_partial" \| "unknown" \| "all"` | no | Default pending (the approval queue), or every status with resolved_since or resolved_before. all = every status. |
 | `risk_level` | query | `"low" \| "medium" \| "high"` | no |  |
 | `operation_type` | query | `string` | no | One operation type, e.g. create_invoice. |
 | `batch_id` | query | `string` | no | Only the operations staged together under this batch. |
+| `actor_id` | query | `string` | no | Only the operations this actor staged: the actor_id on a row you staged (your API key or OAuth client; the same on every write it stages). Rows a person staged in the app have none. |
+| `resolved_since` | query | `string` | no | ISO 8601 timestamp with offset. Only operations decided at or after it (resolved_at), e.g. 2026-12-08T00:00:00%2B01:00 (+ URL-encoded) with status=committed for those approved today. Without status, every status is listed. |
+| `resolved_before` | query | `string` | no | ISO 8601 timestamp with offset. Only operations decided before it (resolved_at). Without status, every status is listed. |
 | `cursor` | query | `string` | no | Opaque cursor from the previous page's meta.next_cursor. Omit for the first page. |
 | `limit` | query | `number` | no | Page size, 1-100 (default 50). Larger values are clamped to 100. |
 
@@ -99,7 +103,7 @@ Example response `200`:
 
 Returns one pending operation: what approving it will do (`preview`), its `status` and `task_state` (working, completed, failed, cancelled) and, once resolved, its `result` (the committed ids, or why it was not done). completed, failed and cancelled never change again.
 
-**Use when:** You staged a write with `?stage=true` (or an agent staged one) and wait for a person or your attest flow to decide it: poll until task_state is completed, failed or cancelled.
+**Use when:** You staged a write with `?stage=true` (or an agent staged one) and wait for a person or your attest flow to decide it: poll until task_state is completed, failed or cancelled. Instead of polling, subscribe a webhook to the pending_operation.* events (POST /webhooks).
 **Do not use for:** Scanning the approval queue (GET /pending-operations).
 
 **Pitfalls:**
@@ -195,15 +199,17 @@ Example response `200`:
 **Approve a pending operation: commit it and answer the outcome.**
 `scope:pending_operations:approve · risk:high · idempotent`
 
-Commits a pending operation now, through the same executor as Godkänn in the app and the MCP approve tool, and answers the operation as committed: `status` committed, `task_state` completed and `result` holding what was created or posted. A high-risk operation (vouchers, corrections, storno, period lock/close, year-end, sends) needs `{"confirmed": true}` once a person has acknowledged it. Approving twice never commits twice: a second approval answers 409 PENDING_OPERATION_NOT_PENDING with the operation as it stands. Approvals are recorded with commit method api_key and the key as actor, and the key's unattended commit limit applies.
+Commits a pending operation now, through the same executor as Godkänn in the app and the MCP approve tool, and answers the operation as committed: `status` committed, `task_state` completed and `result` holding the ids of what was created or posted, which depend on `operation_type`. A high-risk operation (vouchers, corrections, storno, period lock/close, year-end, sends) needs `{"confirmed": true}` once a person has acknowledged it. Approving twice never commits twice: a second approval answers 409 PENDING_OPERATION_NOT_PENDING with the operation as it stands. Approvals are recorded with commit method api_key and the key as actor, and the key's unattended commit limit applies.
 
 **Use when:** Your attest or approval flow (or the person it asked) has decided yes on an operation that was staged with `?stage=true` or by an agent.
-**Do not use for:** Attesting a supplier invoice under the attest policy (POST /supplier-invoices/{id}/approve). Operations only a person may approve in the app (collections): those answer 403 COLLECTION_ATTESTATION_WEB_ONLY; a rule for automatic booking (create_grant) answers 403 GRANT_NEEDS_PERSON.
+**Do not use for:** Attesting a supplier invoice under the attest policy (POST /supplier-invoices/{id}/approve). Operations only a person may approve in the app (collections, and an SIE file that came in a mail to the inbox): those answer 403 COLLECTION_ATTESTATION_WEB_ONLY; a rule for automatic booking (create_grant) answers 403 GRANT_NEEDS_PERSON.
 
 **Pitfalls:**
 - Idempotency-Key is mandatory; a retry with the same key and body replays the first answer.
 - risk_level high without confirmed=true answers 400 PENDING_OPERATION_CONFIRMATION_REQUIRED and commits nothing.
 - A refused commit names where the operation landed in error.details.pending_operation: status pending means nothing was consumed and it can be approved again once the cause is fixed (e.g. ACCOUNTS_NOT_IN_CHART, UNATTENDED_COMMIT_LIMIT_EXCEEDED); rejected or failed_partial means it is resolved.
+- `result` of a `create_supplier_invoice_from_inbox`, a supplier invoice registered from an inbox item: `supplier_invoice_id`, `inbox_item_id`, `registration_journal_entry_id` (the verifikat, or null when registering books nothing yet: kontantmetoden, or a company that books its invoices in a later step), `arrival_number` (ankomstnummer) and, when something needs a person, `warnings` (each a `code`, `message_sv` and `message_en`). An item that got its invoice some other way while the proposal waited answers that invoice: `supplier_invoice_id`, `inbox_item_id` and `idempotent: true`, and nothing is registered twice.
+- An invoice that was booked already (the MCP tool accounted_register_booked_supplier_invoice) is staged as `create_supplier_invoice_from_inbox` too, and its `result` is `supplier_invoice_id`, `supplier_invoice_number`, `payment_reference`, `arrival_number`, `status`, `remaining_amount` and `journal_entry_id` (the verifikat it is booked on).
 - Needs the pending_operations:approve scope; a key that also stages writes both proposes and decides, so give it only to flows that hold their own approval step.
 
 | Parameter | In | Type | Required | Notes |
@@ -268,19 +274,26 @@ Example response `200`:
     "pending_operation_id": "9a44c0de-1f2b-4c3d-8e4f-5a6b7c8d9e0f",
     "company_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     "operation_number": 128,
-    "operation_type": "create_supplier",
-    "title": "Skapa leverantör Clas Ohlson AB",
+    "operation_type": "create_supplier_invoice_from_inbox",
+    "title": "Leverantörsfaktura: F-2026-118 (Clas Ohlson AB)",
     "status": "committed",
     "task_state": "completed",
     "risk_level": "medium",
     "preview": {
-      "name": "Clas Ohlson AB",
-      "supplier_type": "swedish_business"
+      "supplier_name": "Clas Ohlson AB",
+      "supplier_invoice_number": "F-2026-118",
+      "invoice_date": "2026-10-14",
+      "total": 499,
+      "line_count": 1,
+      "will_post_journal_entry": true
     },
     "result": {
-      "supplier_id": "2c4e…"
+      "supplier_invoice_id": "a9e0…",
+      "inbox_item_id": "1b2c…",
+      "registration_journal_entry_id": "9c1e…",
+      "arrival_number": 118
     },
-    "agent_reason": "Clas Ohlson AB is on three supplier invoices in the inbox and is not in the supplier register yet.",
+    "agent_reason": null,
     "rejection_category": null,
     "rejection_reason": null,
     "actor_type": "api_key",

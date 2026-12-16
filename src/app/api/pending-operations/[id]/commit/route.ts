@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server'
-import { withRouteContext } from '@/lib/api/with-route-context'
+import { noteOnCompletedLine, withRouteContext } from '@/lib/api/with-route-context'
 import { commitPendingOperation } from '@/lib/pending-operations/commit'
 import { recordAppApproval } from '@/lib/pending-operations/record-app-approval'
 import { bookkeepingErrorResponse, AccountsNotInChartError, ACCOUNTS_NOT_IN_CHART } from '@/lib/bookkeeping/errors'
@@ -32,7 +32,8 @@ export const maxDuration = 300
 
 export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
   'pending_operation.commit',
-  async (request, { supabase, user, companyId, log }, { params }) => {
+  async (request, ctx, { params }) => {
+    const { supabase, user, companyId, log } = ctx
     const { id } = await params
 
     // The plain approval sends no body at all.
@@ -61,6 +62,9 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
     if (fetchError || !op) {
       return NextResponse.json({ error: 'Pending operation not found' }, { status: 404 })
     }
+    // The line that times the approval says what it approved: a booking takes
+    // longer than a new customer.
+    noteOnCompletedLine(ctx, { operationType: (op as PendingOperation).operation_type })
 
     try {
       const result = await commitPendingOperation(
@@ -80,6 +84,9 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
           // A possible duplicate is the person's call, made here: the
           // proposal waits for it instead of being consumed.
           duplicateReview: expectedDuplicate ? { expectedJournalEntryId: expectedDuplicate } : {},
+          // The session's own client runs it: a batch stops at a company
+          // switch in another tab instead of failing every item left.
+          stopAtCompanySwitch: true,
         }
       )
       await recordAppApproval({
@@ -105,8 +112,13 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
       // structured refusal with the candidate, which the page answers in the
       // duplicate dialog (match, book anyway, ignore, or leave it).
       if (result.code && DUPLICATE_REVIEW_CODES.has(result.code) && result.operation_status === 'pending') {
-        const candidate = (result.data as { candidate?: unknown } | undefined)?.candidate
-        return errorResponseFromCode(result.code, log, candidate ? { details: { candidate } } : {})
+        const { candidate, added_accounts: addedAccounts } = (result.data ?? {}) as { candidate?: unknown; added_accounts?: unknown }
+        // The approval added accounts before the guard asked: the answer says so.
+        const said = addedAccounts ? { ...commitRefusalAnswer(result), messageSv: personRefusalText(result.error) ?? undefined } : {}
+        return errorResponseFromCode(result.code, log, {
+          ...said,
+          ...(candidate ? { details: { candidate, ...(addedAccounts ? { added_accounts: addedAccounts } : {}) } } : {}),
+        })
       }
       // Recoverable accounts-not-in-chart: return the structured envelope (code +
       // account_numbers) so the client can offer activation and retry the still-
@@ -144,8 +156,8 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
         return errorResponseFromCode(result.code, log, {
           status,
           reason: result.error,
-          ...(authored ? { messageSv: authored } : {}),
           ...own,
+          ...(authored ? { messageSv: authored } : {}),
           details: { ...(result.data ?? {}), ...(operationStatus ? { operation_status: operationStatus } : {}) },
         })
       }

@@ -1,3 +1,4 @@
+import type { Ink2ShareSales } from '@/lib/reports/ink2/share-sales'
 import type { CreateJournalEntryLineInput, EntityType } from '@/types'
 import type { DeferredTaxSnapshot } from './tax-provision/deferred-tax-service'
 import type { TaxAdjustmentSums } from '@/lib/reports/tax-adjustments'
@@ -16,6 +17,26 @@ export type DispositionKind =
   /** Fond för utvecklingsutgifter, K3 (ÅRL 4 kap. 2 och 8 §§): an equity
    *  transfer between 2089 and balanserat resultat, no result effect. */
   | 'fond_for_utvecklingsutgifter'
+
+/** The proposals before bolagsskatt the user can skip or change: each moves the tax base. */
+export const TAX_BASE_CHOICE_KINDS = [
+  'overavskrivningar',
+  'sarskild_loneskatt',
+  'periodiseringsfond_avsattning',
+] as const
+
+/**
+ * The user's choices on the proposals before bolagsskatt, the same ones the
+ * POST is sent: a skipped kind is not booked, and a typed amount is booked
+ * instead of the proposed one. Absent, every proposal counts as proposed.
+ */
+export interface DispositionChoices {
+  skip?: ReadonlyArray<(typeof TAX_BASE_CHOICE_KINDS)[number]>
+  /** The avsättning typed (kr); the POST caps it at the 25 % headroom. */
+  avsattningAmount?: number
+  /** The increase of överavskrivningar typed (kr); the wizard sends at most the proposed maximum. */
+  overavskrivningarAmount?: number
+}
 
 /**
  * Common shape every bokslut-disposition calculator returns. The wizard renders
@@ -108,6 +129,8 @@ export interface BolagsskattBasis {
 export interface CompletedDisposition {
   kind: DispositionKind
   label: string
+  /** What the booked amount was read from, when the card should say (the SLP booked during the year). */
+  description?: string
   amount: number
   status: 'booked' | 'needs_correction'
   warnings: string[]
@@ -144,4 +167,6 @@ export interface DispositionsProposal {
   deferredTax?: DeferredTaxSnapshot
   /** Forms with corporate tax: what the bolagsskatt preview is computed from. */
   taxBasis?: BolagsskattBasis
+  /** INK2 forms with share sales in the year: each sale and the answer to what was sold (INK2S 4.7). */
+  shareSales?: Ink2ShareSales
 }

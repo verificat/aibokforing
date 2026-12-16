@@ -208,3 +208,73 @@ describe('sendKvittensNotification', () => {
     expect(ops.some((o) => o.op === 'insert')).toBe(false)
   })
 })
+
+describe('the kvittens mail', () => {
+  const vatInput = {
+    ...baseInput,
+    kind: 'vat' as const,
+    period: 'juni 2026',
+    redovisningsperiod: '202606',
+    kvittensnummer: 'cedbf89f-a5ef-4cee-821f-a4cffcf6cc6c',
+    filedAt: '2026-07-02T12:30:00.000Z',
+    referenceId: 'vat_company-1_202606_cedbf89f-a5ef-4cee-821f-a4cffcf6cc6c',
+  }
+
+  it("names the period and Skatteverket's kvittensnummer and filing time", async () => {
+    const { supabase } = makeSupabase()
+
+    await sendKvittensNotification(supabase, vatInput)
+
+    const mail = mockSendEmail.mock.calls[0][0] as { subject: string; text: string; html: string }
+    expect(mail.subject).toBe('Momsdeklarationen för juni 2026 är inlämnad')
+    expect(mail.text).toBe(
+      [
+        'Din momsdeklaration för juni 2026 (redovisningsperiod 202606) har signerats och lämnats in hos Skatteverket.',
+        '',
+        'Kvittensnummer: cedbf89f-a5ef-4cee-821f-a4cffcf6cc6c',
+        'Inlämnad: 2 juli 2026 kl. 14:30',
+        '',
+        'Ingen åtgärd behövs. Kvittensen finns sparad i Accounted.',
+      ].join('\n'),
+    )
+    expect(mail.html).toContain('Kvittensnummer: <strong>cedbf89f-a5ef-4cee-821f-a4cffcf6cc6c</strong>')
+  })
+
+  it('leaves the kvittensnummer out when the answer carried none, never putting the period in its place', async () => {
+    const { supabase } = makeSupabase()
+
+    await sendKvittensNotification(supabase, { ...vatInput, kvittensnummer: null, filedAt: null })
+
+    const mail = mockSendEmail.mock.calls[0][0] as { text: string; html: string }
+    expect(mail.text).not.toContain('Kvittensnummer')
+    expect(mail.html).not.toContain('Kvittensnummer')
+    expect(mail.text).not.toContain('Inlämnad:')
+  })
+})
+
+// An INK2 or INK3 Skatteverket lists as "Deklaration inlämnad" (the
+// Inkomstdeklaration 2-4 status): no kvittensnummer, a day without a time,
+// and no kvittens to say is kept.
+describe('sendKvittensNotification: an income tax return', () => {
+  it('names the inkomstdeklaration and the day Skatteverket received it', async () => {
+    const { supabase } = makeSupabase()
+
+    const result = await sendKvittensNotification(supabase, {
+      companyId: 'company-1',
+      userId: 'user-1',
+      kind: 'income_tax',
+      period: 'räkenskapsåret 2025',
+      kvittensnummer: null,
+      filedAt: '2026-05-04',
+      referenceId: 'income_tax_company-1_2025-12-31',
+    })
+
+    expect(result).toEqual({ sent: true })
+    const mail = mockSendEmail.mock.calls[0][0] as { subject: string; text: string; html: string }
+    expect(mail.subject).toBe('Inkomstdeklarationen för räkenskapsåret 2025 är inlämnad')
+    expect(mail.text).toContain('Din inkomstdeklaration för räkenskapsåret 2025 har signerats och lämnats in hos Skatteverket.')
+    expect(mail.text).toContain('Inlämnad: 4 maj 2026')
+    expect(mail.text).not.toContain('Kvittens')
+    expect(mail.text).toContain('Ingen åtgärd behövs.')
+  })
+})

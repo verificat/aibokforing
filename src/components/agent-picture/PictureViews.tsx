@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { ContextGraph } from '@/components/context-graph/ContextGraph'
 import { AgentMemoryPanel } from '@/components/settings/AgentMemoryPanel'
+import { AgentMemoryApprovalRow } from '@/components/settings/AgentMemoryApprovalRow'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -75,6 +76,7 @@ const REASONS = new Set([
   'FOREIGN_CURRENCY_ACCOUNT',
   'SHARED_LEDGER_ACCOUNT',
   'SKATTEKONTO_NOT_CONNECTED',
+  'SKATTEKONTO_NOT_IN_BOOKS',
   'NO_SKATTEVERKET_BALANCE',
   'NOT_VAT_REGISTERED',
   'NO_DECLARED_PERIODS',
@@ -164,7 +166,15 @@ export function PictureViews({
               <SlideOverHeader kicker={companyName ? <span data-ph-mask="">{companyName}</span> : undefined} title={t(`picture.row_${shown.sheet}`)} />
               <SlideOverBody className="space-y-5">
                 {shown.sheet === 'checks' && <ChecksView checks={checks} when={when} />}
-                {shown.sheet === 'memory' && <AgentMemoryPanel plain />}
+                {/* The picture's Minne is where a company with the picture
+                    reviews what agents learn: the switch sits above the list,
+                    as in the wiki's memory view. */}
+                {shown.sheet === 'memory' && (
+                  <>
+                    <AgentMemoryApprovalRow />
+                    <AgentMemoryPanel plain />
+                  </>
+                )}
                 {shown.sheet === 'knowledge' && <KnowledgeFolders active={activeKnowledge} item={knowledgeItem} onItemClose={onKnowledgeItemClose} />}
               </SlideOverBody>
             </>

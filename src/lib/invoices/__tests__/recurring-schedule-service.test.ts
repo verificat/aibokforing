@@ -1,4 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+// Every plan emails; the month's free emails have their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   computeNextRunDate,
@@ -11,6 +15,7 @@ import {
 } from '@/lib/invoices/recurring-schedule-service'
 import { createQueuedMockSupabase, makeCustomer, makeCompanySettings } from '@/tests/helpers'
 import { eventBus } from '@/lib/events'
+import { SMALL_BUSINESS_EXEMPTION_NOTICE_SV } from '@/lib/invoices/vat-rules'
 import { InvoiceNumberSeriesBehindError } from '@/lib/invoices/ensure-invoice-number'
 import {
   DimensionValidationError,
@@ -139,6 +144,17 @@ const mockUploadDocument = vi.fn()
 vi.mock('@/lib/core/documents/document-service', () => ({
   uploadDocument: (...args: unknown[]) => mockUploadDocument(...args),
   linkToJournalEntry: vi.fn().mockResolvedValue(undefined),
+}))
+
+// The way of the automatic send (recurring-send-way.ts has its own tests):
+// e-post unless a test names another, so the e-post tests below read the
+// database exactly as before.
+const mockRecurringSendWay = vi.fn(async () => 'email')
+const mockSendByWay = vi.fn()
+vi.mock('@/lib/invoices/recurring-send-way', async (importActual) => ({
+  ...(await importActual<typeof import('@/lib/invoices/recurring-send-way')>()),
+  recurringSendWay: (...args: unknown[]) => mockRecurringSendWay(...(args as [])),
+  sendRecurringInvoiceByWay: (...args: unknown[]) => mockSendByWay(...args),
 }))
 
 describe('computeNextRunDate', () => {
@@ -737,16 +753,21 @@ describe('executeRecurringSchedule auto-send', () => {
     expect(sentEvents).toEqual([])
   })
 
-  it('no open fiscal period for the invoice date stops the send the same way', async () => {
+  it('no fiscal year for the invoice date stops the send the same way, the date and what to do on the schedule', async () => {
     enqueueUntilSendPath()
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
-    enqueue({ data: null, error: null }) // rollback to draft
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // rollback to draft
+    enqueue({ data: { bookkeeping_locked_through: null }, error: null }) // company lock date
+    enqueue({ data: null, error: null }) // no fiscal period covers the date
     mockCreateJE.mockResolvedValue(null)
 
     const result = await executeRecurringSchedule(client, makeSchedule(), today)
 
     expect(result.autoSent).toBe(false)
-    expect(result.warning).toContain('Ingen öppen bokföringsperiod')
+    expect(result.warning).toContain('Auto-utskick stoppades: faktura F-1 kunde inte bokföras')
+    expect(result.warning).toContain('Det finns inget räkenskapsår som täcker fakturadatumet 2026-07-06.')
+    expect(result.warning).toContain('Inställningar → Bokföring → Räkenskapsår')
+    expect(result.warning).toContain('ligger kvar som utkast')
     expect(mockSendEmail).not.toHaveBeenCalled()
   })
 
@@ -913,6 +934,196 @@ describe('executeRecurringSchedule auto-send', () => {
       expect(mockRenderToBuffer).not.toHaveBeenCalled()
       expect(mockSendEmail).not.toHaveBeenCalled()
       expect(created).toEqual([])
+    })
+  })
+
+  describe("the customer's way: e-faktura, Kivra or Billo before e-post", () => {
+    function unnumberedCompleteInvoice() {
+      return { ...makeCompleteInvoice(), invoice_number: null }
+    }
+    /** Up to the invoice the run created, re-fetched with its relations. */
+    function enqueueUntilSend() {
+      enqueue({ data: customer, error: null }) // customers select
+      enqueue({ data: { vat_registered: true }, error: null }) // company_settings VAT gate
+      enqueue({ data: makeInsertedInvoice(), error: null }) // invoices insert
+      enqueue({ data: null, error: null }) // invoice_items insert
+      enqueue({ data: unnumberedCompleteInvoice(), error: null }) // re-fetch with relations
+    }
+    function collectCreated() {
+      const seen: Array<{ invoice: { invoice_number: string | null } }> = []
+      eventBus.on('invoice.created', async (payload) => {
+        seen.push(payload as unknown as { invoice: { invoice_number: string | null } })
+      })
+      return seen
+    }
+    const service = { tag: 'service' } as unknown as SupabaseClient
+
+    it('Kivra delivered: the number and invoice.created before the send, no e-post', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      const order: string[] = []
+      mockSendByWay.mockImplementationOnce(async () => {
+        order.push('send')
+        return { kind: 'sent' }
+      })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1', status: 'sent' }, error: null }) // read back
+      const created = collectCreated()
+      eventBus.on('invoice.created', async () => {
+        order.push('created')
+      })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: true, warning: null, invoiceNumber: 'F-1' })
+      expect(mockRecurringSendWay).toHaveBeenCalledWith(expect.objectContaining({ supabase: client, service, companyId: 'company-1' }))
+      expect(mockSendByWay).toHaveBeenCalledWith(
+        expect.objectContaining({ supabase: client, service, companyId: 'company-1', userId: 'user-1' }),
+        'inv-1',
+        'kivra',
+      )
+      expect(mockEnsureNumber).toHaveBeenCalledTimes(1)
+      expect(mockEnsureNumber.mock.invocationCallOrder[0]).toBeLessThan(mockSendByWay.mock.invocationCallOrder[0])
+      // A receiver sees the invoice created before the send issues it (invoice.sent).
+      expect(order).toEqual(['created', 'send'])
+      expect(mockSendEmail).not.toHaveBeenCalled()
+      expect(created.map((event) => event.invoice.invoice_number)).toEqual(['F-1'])
+    })
+
+    it('a series refusal stops before the way is tried, with its own sentence', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('peppol')
+      const refusal = new InvoiceNumberSeriesBehindError({ prefix: '', highest_number: 21, first_allowed: 22 })
+      mockEnsureNumber.mockRejectedValueOnce(refusal)
+      enqueueUntilSend()
+      const created = collectCreated()
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: false, invoiceNumber: null })
+      expect(result.warning).toContain('Auto-utskick misslyckades')
+      expect(result.warning).toContain(refusal.message)
+      expect(mockSendByWay).not.toHaveBeenCalled()
+      expect(created).toEqual([])
+    })
+
+    it('without a service client the session client is passed on', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'sent' })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-7', status: 'sent' }, error: null })
+
+      await executeRecurringSchedule(client, makeSchedule(), today)
+
+      expect(mockSendByWay).toHaveBeenCalledWith(expect.objectContaining({ supabase: client, service: client }), 'inv-1', 'kivra')
+    })
+
+    it('no Kivra mailbox: the invoice goes by e-post as before, and the schedule says why', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'refused', reason: 'Kunden har ingen brevlåda hos Kivra.' })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1' }, error: null }) // read back: still a draft
+      enqueue({ data: company, error: null }) // company_settings (e-post send)
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+      enqueue({ data: null, error: null }) // journal_entry_id write-back
+      const created = collectCreated()
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: true, invoiceNumber: 'F-1' })
+      expect(result.warning).toBe('Kunden har ingen brevlåda hos Kivra. Fakturan skickades med e-post i stället.')
+      expect(mockSendEmail).toHaveBeenCalledTimes(1)
+      expect(created.map((event) => event.invoice.invoice_number)).toEqual(['F-1'])
+    })
+
+    it('a customer not on Peppol: e-post keeps the number the run took and does not announce it again', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('peppol')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'refused', reason: 'Kunden tar inte emot e-fakturor via Peppol.' })
+      mockEnsureNumber.mockImplementation(async (_s: unknown, _c: unknown, inv: { invoice_number: string | null }) => {
+        inv.invoice_number = inv.invoice_number ?? 'F-1'
+        return inv.invoice_number
+      })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1' }, error: null }) // read back: a numbered draft
+      enqueue({ data: company, error: null })
+      enqueue({ data: [{ id: 'inv-1' }], error: null })
+      enqueue({ data: null, error: null })
+      const created = collectCreated()
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: true, invoiceNumber: 'F-1' })
+      expect(result.warning).toBe('Kunden tar inte emot e-fakturor via Peppol. Fakturan skickades med e-post i stället.')
+      expect(mockSendEmail).toHaveBeenCalledTimes(1)
+      expect(created.map((event) => event.invoice.invoice_number)).toEqual(['F-1'])
+    })
+
+    it('refused, and the e-post send cannot go either: both reasons, the invoice a draft', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'refused', reason: 'Kunden har ingen brevlåda hos Kivra.' })
+      mockIsConfigured.mockReturnValue(false)
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1' }, error: null })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      // The number was taken before the way was tried: a numbered draft.
+      expect(result).toMatchObject({ autoSent: false, invoiceNumber: 'F-1' })
+      expect(result.warning).toBe(
+        'Kunden har ingen brevlåda hos Kivra. Auto-utskick misslyckades: fakturan finns som utkast och kan skickas manuellt.',
+      )
+      expect(mockSendEmail).not.toHaveBeenCalled()
+    })
+
+    it('a way that took the invoice without a confirmed delivery gets no e-post as well', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('peppol')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'failed', warning: 'Auto-utskick som e-faktura blev inte bekräftat.' })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1', status: 'sent' }, error: null })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: false, invoiceNumber: 'F-1', warning: 'Auto-utskick som e-faktura blev inte bekräftat.' })
+      expect(mockSendEmail).not.toHaveBeenCalled()
+      expect(mockReserveInvoiceDelivery).not.toHaveBeenCalled()
+    })
+
+    it('a refusal beside an invoice that is issued anyway sends nothing more', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'refused', reason: 'Kunden har ingen brevlåda hos Kivra.' })
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1', status: 'sent' }, error: null })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result.autoSent).toBe(false)
+      expect(result.warning).toContain('Kontrollera fakturan')
+      expect(mockSendEmail).not.toHaveBeenCalled()
+    })
+
+    it('a send that throws is a send not confirmed: the invoice is read back and no e-post goes', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockRejectedValueOnce(new Error('digital mailbox connection read failed'))
+      enqueueUntilSend()
+      enqueue({ data: { ...unnumberedCompleteInvoice(), invoice_number: 'F-1' }, error: null })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result).toMatchObject({ autoSent: false, invoiceNumber: 'F-1' })
+      expect(result.warning).toContain('till Kivra blev inte bekräftat')
+      expect(result.warning).not.toContain('connection read failed')
+      expect(mockSendEmail).not.toHaveBeenCalled()
+    })
+
+    it('an invoice that cannot be read back after the try gets no e-post: whether it went is not known', async () => {
+      mockRecurringSendWay.mockResolvedValueOnce('kivra')
+      mockSendByWay.mockResolvedValueOnce({ kind: 'refused', reason: 'Kunden har ingen brevlåda hos Kivra.' })
+      enqueueUntilSend()
+      enqueue({ data: null, error: { message: 'connection reset' } })
+
+      const result = await executeRecurringSchedule(client, makeSchedule(), today, { service })
+
+      expect(result.autoSent).toBe(false)
+      expect(result.warning).toContain('Kontrollera fakturan')
+      expect(mockSendEmail).not.toHaveBeenCalled()
     })
   })
 })
@@ -1730,12 +1941,15 @@ describe('executeRecurringSchedule VAT registration gate (issue #1719)', () => {
     } as unknown as Parameters<typeof executeRecurringSchedule>[1]
   }
 
-  function enqueueCreatePath(vatRegistered: boolean | null) {
+  function enqueueCreatePath(vatRegistered: boolean | null, smallBusinessExemption = false) {
     enqueue({ data: customer, error: null }) // customers select
     enqueue({
       data: vatRegistered === null ? null : { vat_registered: vatRegistered },
       error: null,
     }) // company_settings VAT gate
+    if (vatRegistered === false) {
+      enqueue({ data: { vat_small_business_exemption: smallBusinessExemption }, error: null }) // momsbefriad
+    }
     enqueue({ data: { id: 'inv-1', invoice_number: null, document_type: 'invoice' }, error: null }) // invoices insert
     enqueue({ data: null, error: null }) // invoice_items insert
     enqueue({
@@ -1769,6 +1983,30 @@ describe('executeRecurringSchedule VAT registration gate (issue #1719)', () => {
       expect(row.vat_rate).toBe(0)
       expect(row.vat_amount).toBe(0)
     }
+  })
+
+  it('stamps the 18 kap. 4 § notice when the company applies the small-business exemption', async () => {
+    enqueueCreatePath(false, true)
+
+    await executeRecurringSchedule(client, makeSchedule(), today, { suppressAutoSend: true })
+
+    expect(inserted['invoices'][0]).toMatchObject({
+      vat_amount: 0,
+      vat_treatment: 'exempt',
+      moms_ruta: null,
+      reverse_charge_text: SMALL_BUSINESS_EXEMPTION_NOTICE_SV,
+    })
+  })
+
+  it('spawns nothing when the exemption cannot be read: with auto_send it would go out without its notice', async () => {
+    enqueue({ data: customer, error: null }) // customers select
+    enqueue({ data: { vat_registered: false }, error: null }) // company_settings VAT gate
+    enqueue({ data: null, error: { code: '08006', message: 'connection failure' } }) // momsbefriad
+
+    await expect(executeRecurringSchedule(client, makeSchedule(), today, { suppressAutoSend: true })).rejects.toThrow(
+      'Small-business exemption read failed',
+    )
+    expect(inserted['invoices'] ?? []).toHaveLength(0)
   })
 
   it('keeps VAT for a registered company', async () => {
@@ -1938,6 +2176,92 @@ describe('executeRecurringSchedule text rows and placeholders', () => {
     const header = inserted['invoices'][0] as Record<string, unknown>
     expect(header).toMatchObject({ invoice_date: '2026-08-31', due_date: '2026-09-30' })
   })
+
+  describe('periodisering to the period the invoice covers (accrue_to_period)', () => {
+    const rent = (overrides: Record<string, unknown> = {}) =>
+      makeSchedule({
+        notes: null,
+        period_start: '2027-01-01',
+        items: [
+          { id: 'si-0', schedule_id: 'sched-1', sort_order: 0, line_type: 'text', description: 'Hyra', quantity: 0, unit: '', unit_price: 0, vat_rate: null },
+          { id: 'si-1', schedule_id: 'sched-1', sort_order: 1, line_type: 'product', description: 'Hyra', quantity: 1, unit: 'mån', unit_price: 8000, vat_rate: 0, accrue_to_period: true },
+          { id: 'si-2', schedule_id: 'sched-1', sort_order: 2, line_type: 'product', description: 'Nyckel', quantity: 1, unit: 'st', unit_price: 200, vat_rate: 25, accrue_to_period: false },
+        ],
+        ...overrides,
+      })
+    const december = new Date('2026-12-15T07:00:00Z')
+    const NOT_DEFERRED = { accrual_period_start: null, accrual_period_end: null, accrual_balance_account: null }
+
+    function enqueueAccrualSpawn(method: unknown = { accounting_method: 'accrual' }, buyer: unknown = customer) {
+      enqueue({ data: buyer, error: null }) // customers select
+      enqueue({ data: { vat_registered: true }, error: null }) // company_settings VAT gate
+      enqueue({ data: method, error: null }) // company_settings accounting_method
+      enqueue({ data: { id: 'inv-1', invoice_number: null, document_type: 'invoice' }, error: null }) // invoices insert
+      enqueue({ data: null, error: null }) // invoice_items insert
+      enqueue({ data: { id: 'inv-1', invoice_number: null, customer: buyer, items: [] }, error: null }) // re-fetch
+    }
+    const lines = () => inserted['invoice_items'][0] as Array<Record<string, unknown>>
+
+    it('puts the period on the lines that ask for it, December invoicing January', async () => {
+      enqueueAccrualSpawn()
+      const result = await executeRecurringSchedule(client, rent(), december)
+      expect(lines()[0]).toMatchObject(NOT_DEFERRED)
+      expect(lines()[1]).toMatchObject({
+        accrual_period_start: '2027-01-01',
+        accrual_period_end: '2027-01-31',
+        accrual_balance_account: '2970',
+      })
+      expect(lines()[2]).toMatchObject(NOT_DEFERRED)
+      // What the customer is billed does not change.
+      expect(inserted['invoices'][0]).toMatchObject({ invoice_date: '2026-12-15', subtotal: 8200, vat_amount: 50, total: 8250 })
+      expect(result.warning).toBeNull()
+    })
+
+    it('defers nothing when the period is the invoice month, and says nothing about it', async () => {
+      enqueueAccrualSpawn()
+      const result = await executeRecurringSchedule(client, rent({ period_start: '2026-12-01' }), december)
+      expect(lines()[1]).toMatchObject(NOT_DEFERRED)
+      expect(result.warning).toBeNull()
+    })
+
+    it('bills without periodisering, with a warning, under kontantmetoden', async () => {
+      enqueueAccrualSpawn({ accounting_method: 'cash' })
+      const result = await executeRecurringSchedule(client, rent(), december)
+      expect(lines()[1]).toMatchObject(NOT_DEFERRED)
+      expect(result.warning).toBe('Fakturan skapades utan periodisering: periodisering kräver faktureringsmetoden.')
+    })
+
+    it('bills without periodisering, with a warning, when the period began before the invoice month', async () => {
+      enqueueAccrualSpawn()
+      const result = await executeRecurringSchedule(client, rent({ period_start: '2026-07-01' }), december)
+      expect(lines()[1]).toMatchObject(NOT_DEFERRED)
+      expect(result.warning).toBe(
+        'Fakturan skapades utan periodisering: perioden började 2026-07-01, före fakturans månad. Kontrollera Periodstart i schemat.',
+      )
+    })
+
+    it('keeps that warning beside the one a failed auto-send gives', async () => {
+      enqueueAccrualSpawn({ accounting_method: 'cash' })
+      const result = await executeRecurringSchedule(client, rent({ auto_send: true }), december, { suppressAutoSend: true })
+      expect(result.warning).toMatch(/^Fakturan skapades utan periodisering: .*\. Auto-utskick misslyckades: /)
+    })
+
+    it('bills without periodisering, with a warning, under reverse charge', async () => {
+      const euBuyer = makeCustomer({ id: 'cust-1', customer_type: 'eu_business', country: 'DE', vat_number_validated: true })
+      enqueueAccrualSpawn(undefined, euBuyer)
+      const result = await executeRecurringSchedule(client, rent(), december)
+      expect(lines()[1]).toMatchObject(NOT_DEFERRED)
+      expect(result.warning).toContain('utan periodisering')
+    })
+
+    it('creates nothing when the accounting method cannot be read', async () => {
+      enqueue({ data: customer, error: null })
+      enqueue({ data: { vat_registered: true }, error: null })
+      enqueue({ data: null, error: { message: 'timeout' } })
+      await expect(executeRecurringSchedule(client, rent(), december)).rejects.toThrow()
+      expect(inserted['invoices']).toBeUndefined()
+    })
+  })
 })
 
 describe('executeRecurringSchedule article links (accounted#52)', () => {
@@ -2043,6 +2367,57 @@ describe('executeRecurringSchedule article links (accounted#52)', () => {
     await executeRecurringSchedule(client, makeSchedule([{ article_id: 'art-1' }]), today)
 
     expect(insertedLines()[0]).toMatchObject({ article_id: 'art-1', vat_rate: 0, vat_amount: 0 })
+  })
+
+  // ML 6 kap. 58-59 §§: services only. A goods article's line keeps its
+  // domestic rate, a service line takes 0 % (export, ruta 40).
+  const abroadCustomer = makeCustomer({
+    id: 'cust-1',
+    customer_type: 'individual',
+    country: 'US',
+    org_number: null,
+    vat_number: null,
+    vat_number_validated: false,
+    services_supplied_abroad: true,
+  })
+
+  it('gives a goods article line its rate and a service line 0 % for a customer whose services are supplied abroad', async () => {
+    enqueue({ data: abroadCustomer, error: null })
+    enqueue({
+      data: [
+        // 12 %, not the 25 % fallback: the goods article's own rate is adopted.
+        { id: 'art-goods', article_number: null, revenue_account: null, vat_rate: 12, type: 'vara' },
+        { id: 'art-service', article_number: null, revenue_account: null, vat_rate: 25, type: 'tjanst' },
+      ],
+      error: null,
+    })
+    enqueueTail(abroadCustomer)
+
+    await executeRecurringSchedule(
+      client,
+      makeSchedule([{ article_id: 'art-goods' }, { article_id: 'art-service' }, { description: 'Rådgivning' }]),
+      today,
+    )
+
+    expect(insertedLines().map((line) => line.vat_rate)).toEqual([12, 0, 0])
+    const header = findCalls('invoices', 'insert')[0][0] as Record<string, unknown>
+    expect(header).toMatchObject({ vat_treatment: 'export', moms_ruta: '40' })
+    expect(String(header.reverse_charge_text)).toContain('ML 6 kap. 58-59 §§')
+  })
+
+  it('heads a goods-only run as a Swedish sale, without the 58-59 §§ notice', async () => {
+    enqueue({ data: abroadCustomer, error: null })
+    enqueue({ data: [{ id: 'art-goods', article_number: null, revenue_account: null, vat_rate: 6, type: 'vara' }], error: null })
+    enqueueTail(abroadCustomer)
+
+    await executeRecurringSchedule(client, makeSchedule([{ article_id: 'art-goods' }]), today)
+
+    expect(insertedLines()[0]).toMatchObject({ vat_rate: 6, vat_amount: 60 })
+    expect(findCalls('invoices', 'insert')[0][0]).toMatchObject({
+      vat_treatment: 'standard_25',
+      moms_ruta: '05',
+      reverse_charge_text: null,
+    })
   })
 
   it('books by VAT treatment when the article account is inactive, or balance-sheet on a VAT line', async () => {

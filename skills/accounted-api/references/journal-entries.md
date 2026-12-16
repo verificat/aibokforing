@@ -12,16 +12,18 @@ are in SKILL.md and are not repeated per endpoint.
 **List journal entries (verifikationer).**
 `scope:reports:read · risk:low · idempotent`
 
-Cursor-paginated list of journal entries ordered by created_at DESC, id ASC (newest-booked first; the `entry_date` column is the verifikationsdatum and is filterable via ?date_from / ?date_to but is not the sort key). Filters: fiscal_period_id, status, date_from, date_to. Excludes status=cancelled by default; pass status=cancelled to inspect storno-cancelled drafts.
+Cursor-paginated list of journal entries ordered by created_at DESC, id ASC (newest-booked first; the `entry_date` column is the verifikationsdatum and is filterable via ?date_from / ?date_to but is not the sort key). Filters: fiscal_period_id, status, date_from, date_to. Excludes status=cancelled by default; pass status=cancelled to inspect storno-cancelled drafts. ?include=lines returns each entry with its lines, so a whole period reads page by page instead of one GET /{id} per verifikat.
 
-**Use when:** You need to walk the verifikationsserie for a period (audit, SIE export, gap detection) or list recent activity for a UI.
-**Do not use for:** Reading a single verifikation (use GET /{id}). Reading lines without the header (no separate endpoint: they ride in /{id}).
+**Use when:** You need to walk the verifikationsserie for a period (audit, SIE export, gap detection) or list recent activity for a UI. With ?include=lines: every verifikat of a period with its lines, such as an audit or a sync of a full year.
+**Do not use for:** Reading a single verifikation with its decision receipts and links (use GET /{id}). Reading lines without the header (no separate endpoint: they ride in /{id}, or here with ?include=lines).
 
 **Pitfalls:**
 - Cancelled drafts are hidden by default. They are NOT a löpnummer gap (no voucher_number is allocated for drafts); the filter is for noise reduction.
 - voucher_number=0 indicates a draft that has not been committed. Posted entries always have voucher_number > 0.
 - Ordering is by created_at (when the verifikat was booked), not entry_date. A backdated verifikat appears where it was booked: filter on ?date_from / ?date_to when you need entry_date ranges, and walk the whole cursor chain when you need a full period.
 - Cursor pagination: pass ?cursor=<next_cursor> from the previous response. A stale or tampered cursor is ignored and the first page is returned again.
+- include takes only `lines`; any other value is 400 VALIDATION_ERROR. Without it the entries carry no `lines` key at all, which is not the same as an entry with no lines. The lines carry no decision_receipts or links: those stay on GET /{id}.
+- With include=lines, limit counts entries, not lines. On the hosted service the platform refuses a response over its size limit before it reaches you (a plain-text error, no error envelope): when a page of entries with many lines fails that way, ask for the same cursor again with a smaller limit.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -30,13 +32,14 @@ Cursor-paginated list of journal entries ordered by created_at DESC, id ASC (new
 | `status` | query | `"draft" \| "posted" \| "cancelled"` | no | draft, posted or cancelled. Default: every status except cancelled. |
 | `date_from` | query | `string` | no | YYYY-MM-DD. Entries whose entry_date (verifikationsdatum) is on or after this date. |
 | `date_to` | query | `string` | no | YYYY-MM-DD. Entries whose entry_date is on or before this date. |
+| `include` | query | `"lines"` | no | lines: each entry carries its lines (account, amounts, text, currency, tax code, dimensions), the same rows GET /{id} returns. Default: the header only. |
 | `cursor` | query | `string` | no | Opaque cursor from the previous page's meta.next_cursor. Omit for the first page. |
 | `limit` | query | `number` | no | Page size, 1-100 (default 50). Larger values are clamped to 100. |
 
 Response `200`:
 ```ts
 {
-  data: { id: string, handle?: string, fiscal_period_id: string, voucher_series: string, voucher_number: number, entry_date: string, description: string, status: "draft" | "posted" | "cancelled", source_type: string, created_at: string }[],
+  data: { id: string, handle?: string, fiscal_period_id: string, voucher_series: string, voucher_number: number, entry_date: string, description: string, status: "draft" | "posted" | "cancelled", source_type: string, created_at: string, lines?: { id: string, account_number: string, debit_amount: number, credit_amount: number, line_description: string | null, currency: string | null, amount_in_currency: number | null, exchange_rate: number | null, tax_code: string | null, dimensions: Record<string, string>, cost_center: string | null, project: string | null, sort_order: number }[] }[],
   meta: {
     request_id: string,
     api_version: string,
@@ -107,7 +110,7 @@ Request body:
   fiscal_period_id: string,
   entry_date: string,
   description: string,
-  source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "expense_claim" | "reminder_fee",
+  source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "spend_item" | "expense_claim" | "reminder_fee",
   source_id?: string,
   bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[],
   voucher_series?: string,
@@ -642,7 +645,7 @@ Atomically advances the voucher series and flips the draft to posted. The vouche
 Request body:
 ```ts
 {
-  acknowledged_warnings?: ("INPUT_VAT_ABOVE_RATE" | "OUTPUT_VAT_ABOVE_RATE" | "INPUT_VAT_ON_OUTPUT_ACCOUNT" | "REVERSE_CHARGE_ONE_SIDED" | "REVENUE_DEBITED_IN_PURCHASE" | "POSSIBLE_DUPLICATE_VOUCHER" | "BANK_MOVEMENT_ALREADY_BOOKED" | "VAT_PERIOD_ALREADY_FILED" | "VAT_OF_MOVED_CORRECTION" | "OPEN_INVOICE_COVERS_POSTING" | "REVERSE_CHARGE_BASIS_TWICE")[]
+  acknowledged_warnings?: ("INPUT_VAT_ABOVE_RATE" | "OUTPUT_VAT_ABOVE_RATE" | "INPUT_VAT_ON_OUTPUT_ACCOUNT" | "REVERSE_CHARGE_ONE_SIDED" | "REVENUE_DEBITED_IN_PURCHASE" | "POSSIBLE_DUPLICATE_VOUCHER" | "BANK_MOVEMENT_ALREADY_BOOKED" | "VAT_PERIOD_ALREADY_FILED" | "VAT_OF_MOVED_CORRECTION" | "OPEN_INVOICE_COVERS_POSTING" | "REVERSE_CHARGE_BASIS_TWICE" | "FOREIGN_SELLER_REVERSE_CHARGE" | "PERSONBIL_VAT_ABOVE_HALF" | "VOUCHER_DATED_AHEAD")[]
 }
 ```
 
@@ -717,7 +720,7 @@ Per Bokföringslagen 5 kap 5 §, posted entries cannot be modified. This endpoin
 - Lines crediting import VAT (2615/2625/2635, boxes 60-62) need the taxable amount in box 50 (4545-4547) in the same lines, else 400 IMPORT_VAT_WITHOUT_BASE; reverse charge books its output VAT on 2614/2624/2634.
 - Lines with a 45xx/4598 basis pair beside an account that reports boxes 20-24 itself (a cost account with a reverse-charge momskod, or a basis account booked as the cost) count the purchase twice: warnings[] carries REVERSE_CHARGE_BASIS_TWICE. The correction still posts; remove the pair unless it is meant.
 - The answer carries owned_by when an invoice, credit note, supplier invoice, periodisering, asset or payroll run owns the verifikat (else null): the change is posted, but that object does not follow it, so prefer owned_by.tool (e.g. accounted_credit_supplier_invoice) or owned_by.action_href. Nothing is refused.
-- An opening balance the year names, a booked payroll run's entry or a depreciation from the asset register, in an open year, returns 409 OPENING_BALANCE_CORRECTION_OWN_FLOW, SALARY_RUN_CORRECTION_OWN_FLOW or DEPRECIATION_CORRECTION_OWN_FLOW: correct it through that register's own flow (error.recovery_hint). Refused only while that flow can act: a payroll run's entry in a locked or closed year is corrected here, moved as above.
+- An opening balance the year names, a booked payroll run's entry, a depreciation from the asset register or the entry a booked K3 transition was posted with, in an open year, returns 409 OPENING_BALANCE_CORRECTION_OWN_FLOW, SALARY_RUN_CORRECTION_OWN_FLOW, DEPRECIATION_CORRECTION_OWN_FLOW or K3_TRANSITION_CORRECTION_OWN_FLOW: correct it through that register's own flow (error.recovery_hint; the K3 transition's entry is reversed and the transition posted again). Refused only while that flow can act: a payroll run's or a K3 transition's entry in a locked or closed year is corrected here, moved as above.
 - An entry linked to a bank transaction keeps its amount on that transaction's bank ledger account (the account the bank says the money moved on): lines that move it to another bank account (19xx or a cash account ledger) return 409 CORRECTION_BANK_ACCOUNT_CHANGED (details.bank_account, details.moved_to). If the transaction does not belong to the entry, reverse the entry instead.
 
 | Parameter | In | Type | Required | Notes |
@@ -873,6 +876,80 @@ Example response `200`:
     "new_description": "Hyra lokal september 2026",
     "old_entry_date": "2026-09-01",
     "new_entry_date": "2026-09-01"
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `PUT /api/v1/companies/{companyId}/journal-entries/{id}/eu-sale-buyer`
+
+**Name the buyer of an EU sale booked without a customer invoice, so the periodisk sammanställning files it.**
+`scope:bookkeeping:write · risk:high · idempotent · dry-run · reversible`
+
+The periodisk sammanställning lists EU sales per buyer VAT number (SFL 35 kap 2 §) and finds the buyer through the invoice register. A sale booked by hand, imported with SIE or migrated from another system has none, so it is reported as an UNATTRIBUTED_EU_SALE warning. This names a customer (another EU country and a VAT number on the customer card) as the buyer of that verifikat, under kontantmetoden and faktureringsmetoden alike; the sammanställning then files the sale under the customer. The buyer is stored beside the verifikat, which is not changed, on the original of its storno/rättelse chain, so a storno and its correction follow it. null removes the buyer. Idempotent. Dry-runnable.
+
+**Use when:** An UNATTRIBUTED_EU_SALE warning in the periodisk sammanställning names a verifikat, and the user says who the buyer is.
+**Do not use for:** A sale booked from a customer invoice in Accounted (the invoice's customer is the buyer: EU_SALE_BUYER_INVOICE_LINKED), or rebooking the sale: the amounts and the period stay the ledger's.
+
+**Pitfalls:**
+- Use the journalEntryId of the UNATTRIBUTED_EU_SALE warning.
+- The customer needs a country in the EU outside Sweden and a VAT number (EU_SALE_BUYER_CUSTOMER_NOT_EU): set them on the customer first.
+- One buyer per sale: a sale that was several buyers' cannot be split here.
+- The buyer belongs to the whole rättelse chain and is stored on its original: when the dry run's sale_entry_date is in an earlier period whose sammanställning was filed, tell the user to file a correction for that period too.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{ customer_id: string | null }
+```
+
+Example request:
+```json
+{
+  "customer_id": "4f1a…"
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    journal_entry_id: string,
+    sale_journal_entry_id: string,
+    customer_id: string | null,
+    customer_name: string | null
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "journal_entry_id": "0e9c…",
+    "sale_journal_entry_id": "0e9c…",
+    "customer_id": "4f1a…",
+    "customer_name": "Beispiel GmbH"
   },
   "meta": {
     "request_id": "req_…",
@@ -1169,6 +1246,7 @@ Fixes a verifikat booked on the wrong date or year (e.g. 2026-07-03 that should 
 - The storno lands on the ORIGINAL date: a locked original period answers 400 PERIOD_LOCKED.
 - The same date answers 400 MEANINGLESS_CORRECTION (details.reason no_date_change).
 - A chain three or more corrections deep answers 409 CORRECTION_CHAIN_TOO_DEEP; pass allow_deep_chain=true only when another layer is intended.
+- The entry a booked K3 transition was posted with answers 409 K3_TRANSITION_CORRECTION_OWN_FLOW (error.details.journal_entry_id): the storno would open the transition again and the copy book its adjustment beside it. Reverse it (POST /journal-entries/{id}/reverse) and post the transition again (error.recovery_hint).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1432,7 +1510,7 @@ Bulk-create endpoint mirroring /invoices/bulk-create and /suppliers/bulk-create.
 Request body:
 ```ts
 {
-  journal_entries: { fiscal_period_id: string, entry_date: string, description: string, source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "expense_claim" | "reminder_fee", source_id?: string, bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[], voucher_series?: string, notes?: string, lines: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, currency?: string, amount_in_currency?: number, exchange_rate?: number, tax_code?: string, dimensions?: Record<string, string>, cost_center?: string, project?: string, vat_code?: { kind: "eu_goods" | "eu_services" | "non_eu_services" | "domestic_services", rate: 0.25 | 0.12 | 0.06 } | null }[] }[],
+  journal_entries: { fiscal_period_id: string, entry_date: string, description: string, source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "spend_item" | "expense_claim" | "reminder_fee", source_id?: string, bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[], voucher_series?: string, notes?: string, lines: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, currency?: string, amount_in_currency?: number, exchange_rate?: number, tax_code?: string, dimensions?: Record<string, string>, cost_center?: string, project?: string, vat_code?: { kind: "eu_goods" | "eu_services" | "non_eu_services" | "domestic_services", rate: 0.25 | 0.12 | 0.06 } | null }[] }[],
   all_or_nothing?: boolean
 }
 ```
@@ -1573,6 +1651,79 @@ Example response `200`:
     "skipped_ids": [
       "7b3a…"
     ]
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `POST /api/v1/companies/{companyId}/journal-entries/no-document-required/by-filter`
+
+**Mark every verifikat missing underlag in a period, series or date range as "Inget underlag krävs", in one call.**
+`scope:bookkeeping:write · risk:medium · idempotent · dry-run · reversible`
+
+BFL 5 kap 6 § requires a verifikation for every affärshändelse; where no external underlag exists (avskrivning, periodisering, internal transfer) the verifikation itself is the documentation. The flag records that judgement and removes the entry from the missing-underlag worklist. It is stored beside the verifikat, which is not changed, and the audit log records who set it. The set is the one the verifikat list shows under Visa saknade underlag, narrowed by period, series and dates and taken across every page: the list's Markera alla utan underlag for an agent, where the id batch takes at most 500 ids. Imported verifikat, whose underlag is expected where the earlier books were kept, are not in the set unless include_imported. At least one of period_id, series, date_from or date_to. Idempotent. Dry-runnable: the dry run counts what would be marked.
+
+**Use when:** The user has confirmed that every verifikat missing underlag in a range has none by nature (bokslutsposter, periodiseringar, transfers between own accounts) and wants them out of the worklist without approving page after page of ids.
+**Do not use for:** Waiving receipts that are missing (find and attach them), or imported verifikat: their underlag is expected where the earlier books were kept, so they need no mark.
+
+**Pitfalls:**
+- Dry-run first and tell the user the count (data.would_exempt) before staging it.
+- The write reads the set again when it runs: a verifikat booked into the range after the dry run is marked too.
+- Undo per verifikat with DELETE /journal-entries/{id}/no-document-required.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{
+  period_id?: string,
+  series?: string,
+  date_from?: string,
+  date_to?: string,
+  include_imported?: boolean,
+  reason?: string | null
+}
+```
+
+Example request:
+```json
+{
+  "period_id": "3f1a…",
+  "series": "C",
+  "reason": "Bokslutsposter, egen handling"
+}
+```
+
+Response `200`:
+```ts
+{
+  data: { exempted: number },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "exempted": 42
   },
   "meta": {
     "request_id": "req_…",

@@ -10,6 +10,11 @@ import { getBranding } from '@/lib/branding/service'
 import { createServiceClient } from '@/lib/supabase/server'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import {
+  ExecutionBudgetExceeded,
+  executionBudgetSignal,
+  queryInExecutionBudget,
+} from '@/lib/http/execution-budget'
+import {
   CloudScopeMissingError,
   CloudTokenRefreshError,
   type CloudStorageProvider,
@@ -48,6 +53,13 @@ export const LAST_SYNC_KEY = 'google_drive_last_sync'
 export const SIZE_LIMIT_BYTES = 300 * 1024 * 1024
 /** Bump to force a re-upload of every file when the archive format changes. */
 export const ARCHIVE_FORMAT_VERSION = 3
+
+/**
+ * The sync's own reads keep a statement timeout as running out of time: the
+ * cron gives such a request one more try and then fails the night with an
+ * alert (queryInExecutionBudget).
+ */
+const DEFER_STATEMENT_TIMEOUT = { statementTimeout: 'defer' } as const
 
 export type SyncFailureReason =
   | 'not_connected'
@@ -104,6 +116,12 @@ interface PerformSyncParams {
    * a run stops between files instead of being killed mid-upload by the
    * function's time limit; each finished file is already persisted, so the
    * next run resumes where this one stopped. Omitted: no limit.
+   *
+   * A request already under way is bounded by the caller's execution
+   * deadline instead (lib/http/execution-budget.ts): every database request
+   * here, every provider call and every wait for the archive's next bytes
+   * gives up when it passes, with ExecutionBudgetExceeded. Outside one,
+   * nothing has a deadline, as before.
    */
   startDeadline?: number
 }
@@ -248,25 +266,31 @@ export async function performSync(params: PerformSyncParams): Promise<PerformSyn
 
   // ---- Fingerprint basis: three paged reads + one point read. ----
   const periods = await fetchAllRows<PeriodRow>(({ from, to }) =>
-    supabase
-      .from('fiscal_periods')
-      .select('id, period_start, period_end')
-      .eq('company_id', companyId)
-      .order('period_start', { ascending: true })
-      .range(from, to)
+    queryInExecutionBudget(
+      supabase
+        .from('fiscal_periods')
+        .select('id, period_start, period_end')
+        .eq('company_id', companyId)
+        .order('period_start', { ascending: true })
+        .range(from, to),
+      DEFER_STATEMENT_TIMEOUT
+    )
   )
   const entries = await fetchAllRows<{
     id: string
     fiscal_period_id: string
     updated_at: string | null
   }>(({ from, to }) =>
-    supabase
-      .from('journal_entries')
-      .select('id, fiscal_period_id, updated_at')
-      .eq('company_id', companyId)
-      .in('status', ['posted', 'reversed'])
-      .order('id', { ascending: true })
-      .range(from, to)
+    queryInExecutionBudget(
+      supabase
+        .from('journal_entries')
+        .select('id, fiscal_period_id, updated_at')
+        .eq('company_id', companyId)
+        .in('status', ['posted', 'reversed'])
+        .order('id', { ascending: true })
+        .range(from, to),
+      DEFER_STATEMENT_TIMEOUT
+    )
   )
   const docs = await fetchAllRows<{
     id: string
@@ -274,12 +298,15 @@ export async function performSync(params: PerformSyncParams): Promise<PerformSyn
     file_size_bytes: number | null
     created_at: string | null
   }>(({ from, to }) =>
-    supabase
-      .from('document_attachments')
-      .select('id, journal_entry_id, file_size_bytes, created_at')
-      .eq('company_id', companyId)
-      .order('id', { ascending: true })
-      .range(from, to)
+    queryInExecutionBudget(
+      supabase
+        .from('document_attachments')
+        .select('id, journal_entry_id, file_size_bytes, created_at')
+        .eq('company_id', companyId)
+        .order('id', { ascending: true })
+        .range(from, to),
+      DEFER_STATEMENT_TIMEOUT
+    )
   )
   // Inline rättelse and dimension retag rewrite lines without touching the
   // entry row, so their logs are what tell a year archive its lines changed.
@@ -287,12 +314,15 @@ export async function performSync(params: PerformSyncParams): Promise<PerformSyn
     await Promise.all(
       (['journal_entry_rattelse_log', 'dimension_retag_log'] as const).map((table) =>
         fetchAllRows<{ journal_entry_id: string; created_at: string }>(({ from, to }) =>
-          supabase
-            .from(table)
-            .select('journal_entry_id, created_at')
-            .eq('company_id', companyId)
-            .order('id', { ascending: true })
-            .range(from, to)
+          queryInExecutionBudget(
+            supabase
+              .from(table)
+              .select('journal_entry_id, created_at')
+              .eq('company_id', companyId)
+              .order('id', { ascending: true })
+              .range(from, to),
+            DEFER_STATEMENT_TIMEOUT
+          )
         )
       )
     )
@@ -501,7 +531,7 @@ export async function performSync(params: PerformSyncParams): Promise<PerformSyn
     }
 
     // The file goes to the provider while it is made, never held whole.
-    const read = hashedWhileRead(plan.generate)
+    const read = hashedWhileRead(() => untilDeadline(plan.generate()))
     let uploaded: PutFileResult
     try {
       uploaded = await provider.putFile({
@@ -608,6 +638,51 @@ async function* hashing(
   done(hash.digest('hex'))
 }
 
+/**
+ * A file's bytes, given up at the caller's execution deadline. The archive
+ * reads the database and storage while it is written, through the export
+ * code the downloads share, which takes no deadline: a read there that never
+ * answers held the upload, and with it the cron run, until the platform ended
+ * the function. Here the wait for the next bytes ends at the deadline
+ * instead. The read itself is left to end on its own: it writes nothing.
+ * Outside a deadline the bytes pass through untouched.
+ */
+async function* untilDeadline(source: AsyncIterable<Uint8Array>): AsyncGenerator<Uint8Array> {
+  const signal = executionBudgetSignal()
+  if (!signal) {
+    yield* source
+    return
+  }
+  const iterator = source[Symbol.asyncIterator]()
+  let waiting = false
+  try {
+    for (;;) {
+      waiting = true
+      // One listener per step, removed when the step settles. Racing every
+      // step against one promise that waits for the deadline kept each step,
+      // and the bytes in it, reachable until the deadline: the whole file.
+      const step = await new Promise<IteratorResult<Uint8Array>>((resolve, reject) => {
+        const stop = () => reject(new ExecutionBudgetExceeded('cloud backup archive'))
+        if (signal.aborted) return stop()
+        signal.addEventListener('abort', stop, { once: true })
+        // A read given up may still settle later; nobody is waiting for it then.
+        iterator
+          .next()
+          .then(resolve, reject)
+          .finally(() => signal.removeEventListener('abort', stop))
+      })
+      waiting = false
+      if (step.done) return
+      yield step.value
+    }
+  } finally {
+    // A generator still waiting on its read can only finish after it, so it
+    // is not waited for; otherwise it is closed as `for await` would.
+    if (waiting) void iterator.return?.(undefined)?.catch(() => undefined) // closes after a read given up: nothing is left to tell
+    else await iterator.return?.(undefined)
+  }
+}
+
 function textToArrayBuffer(text: string): ArrayBuffer {
   const bytes = new TextEncoder().encode(text)
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
@@ -617,17 +692,20 @@ async function fetchLatestAuditAt(
   supabase: SupabaseClient,
   companyId: string
 ): Promise<string> {
-  const { data, error } = await supabase
-    .from('audit_log')
-    .select('created_at')
-    .eq('company_id', companyId)
-    // extension_data is non-portable runtime state and includes this sync's
-    // own progress snapshots. Letting those rows advance the watermark makes
-    // every completed backup invalidate Grunddata for the next run.
-    .neq('table_name', 'extension_data')
-    .order('created_at', { ascending: false })
-    .order('id', { ascending: false })
-    .limit(1)
+  const { data, error } = await queryInExecutionBudget(
+    supabase
+      .from('audit_log')
+      .select('created_at')
+      .eq('company_id', companyId)
+      // extension_data is non-portable runtime state and includes this sync's
+      // own progress snapshots. Letting those rows advance the watermark makes
+      // every completed backup invalidate Grunddata for the next run.
+      .neq('table_name', 'extension_data')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .limit(1),
+    DEFER_STATEMENT_TIMEOUT
+  )
   if (error) throw new Error(`Failed to fetch backup audit watermark: ${error.message}`)
   const rows = (data as { created_at: string }[] | null) ?? []
   return rows[0]?.created_at ?? ''
@@ -638,13 +716,16 @@ export async function loadExtensionData<T>(
   companyId: string,
   key: string
 ): Promise<T | null> {
-  const { data } = await supabase
-    .from('extension_data')
-    .select('value')
-    .eq('company_id', companyId)
-    .eq('extension_id', 'cloud-backup')
-    .eq('key', key)
-    .maybeSingle()
+  const { data } = await queryInExecutionBudget(
+    supabase
+      .from('extension_data')
+      .select('value')
+      .eq('company_id', companyId)
+      .eq('extension_id', 'cloud-backup')
+      .eq('key', key)
+      .maybeSingle(),
+    DEFER_STATEMENT_TIMEOUT
+  )
   return (data?.value as T) ?? null
 }
 
@@ -655,15 +736,18 @@ export async function saveExtensionData<T>(
   key: string,
   value: T
 ): Promise<void> {
-  const { error } = await supabase.from('extension_data').upsert(
-    {
-      user_id: userId,
-      company_id: companyId,
-      extension_id: 'cloud-backup',
-      key,
-      value,
-    },
-    { onConflict: 'company_id,extension_id,key' }
+  const { error } = await queryInExecutionBudget(
+    supabase.from('extension_data').upsert(
+      {
+        user_id: userId,
+        company_id: companyId,
+        extension_id: 'cloud-backup',
+        key,
+        value,
+      },
+      { onConflict: 'company_id,extension_id,key' }
+    ),
+    DEFER_STATEMENT_TIMEOUT
   )
   if (error) throw new Error(`Failed to save extension data: ${error.message}`)
 }
@@ -672,11 +756,14 @@ async function fetchCompanyInfo(
   supabase: SupabaseClient,
   companyId: string
 ): Promise<{ name: string; orgNumber: string | null; label: string }> {
-  const { data } = await supabase
-    .from('company_settings')
-    .select('company_name, org_number')
-    .eq('company_id', companyId)
-    .maybeSingle()
+  const { data } = await queryInExecutionBudget(
+    supabase
+      .from('company_settings')
+      .select('company_name, org_number')
+      .eq('company_id', companyId)
+      .maybeSingle(),
+    DEFER_STATEMENT_TIMEOUT
+  )
   const name = (data?.company_name as string) || 'företag'
   const orgNumber = (data?.org_number as string) || null
   const label = `${name} (${orgNumber || companyId.slice(0, 8)})`.replace(/[\\/]/g, '-')

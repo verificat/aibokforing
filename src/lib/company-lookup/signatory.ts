@@ -11,8 +11,9 @@ import { isCeasedCompanyStatus } from './engagements'
  * belongs to the real company (its mail in a digital mailbox), the person
  * asking has to show they may act for it. The proof is the one a BankID login
  * already brings: TIC's CompanyRoles enrichment of Bolagsverket's register,
- * fetched for the BankID personnummer at every BankID login and stored per
- * user in `bankid_enrichment` (written by the service role only).
+ * fetched for the BankID personnummer at every BankID login, and when BankID
+ * is linked, and stored per user in `bankid_enrichment` (written by the
+ * service role only).
  *
  * The roles count only for a proven link (`email_verified_at`, see
  * lib/company-lookup/own-firm.ts) and only when they were read after the
@@ -77,17 +78,14 @@ export function holdsSignatoryPosition(roles: unknown, orgNumber: string): boole
 export type SignatoryProof = 'proven' | 'not_signatory' | 'no_bankid'
 
 /**
- * Whether any of `userIds` is a firmatecknare of `orgNumber` by their own
- * BankID (see the top of this file). Takes the service-role client. A failed
- * read throws: not knowing is not a proof.
+ * The stored register roles of `userIds` that count as their own BankID's:
+ * one list per person with a proven link, read after that link was made (see
+ * the top of this file). Empty when none of them has one. A failed read
+ * throws: not knowing is not a proof.
  */
-export async function bankIdSignatoryProof(
-  service: SupabaseClient,
-  userIds: readonly string[],
-  orgNumber: string,
-): Promise<SignatoryProof> {
+async function countedRoleLists(service: SupabaseClient, userIds: readonly string[]): Promise<unknown[]> {
   const ids = [...new Set(userIds.filter(Boolean))]
-  if (ids.length === 0) return 'no_bankid'
+  if (ids.length === 0) return []
   const [identities, enrichments] = await Promise.all([
     service.from('bankid_identities').select('user_id, email_verified_at, linked_at').in('user_id', ids),
     service.from('bankid_enrichment').select('user_id, company_roles, updated_at').in('user_id', ids),
@@ -101,13 +99,43 @@ export async function bankIdSignatoryProof(
     if (row.email_verified_at && Number.isFinite(at)) linkedAt.set(row.user_id, at)
   }
 
-  let readable = false
+  const lists: unknown[] = []
   for (const row of (enrichments.data ?? []) as Array<{ user_id: string; company_roles: unknown; updated_at: string | null }>) {
     const linked = linkedAt.get(row.user_id)
     const readAt = row.updated_at ? Date.parse(row.updated_at) : Number.NaN
     if (linked === undefined || !Number.isFinite(readAt) || readAt < linked) continue
-    readable = true
-    if (holdsSignatoryPosition(row.company_roles, orgNumber)) return 'proven'
+    lists.push(row.company_roles)
   }
-  return readable ? 'not_signatory' : 'no_bankid'
+  return lists
+}
+
+/**
+ * Whether any of `userIds` is a firmatecknare of `orgNumber` by their own
+ * BankID (see the top of this file). Takes the service-role client. A failed
+ * read throws: not knowing is not a proof.
+ */
+export async function bankIdSignatoryProof(
+  service: SupabaseClient,
+  userIds: readonly string[],
+  orgNumber: string,
+): Promise<SignatoryProof> {
+  const lists = await countedRoleLists(service, userIds)
+  if (lists.length === 0) return 'no_bankid'
+  return lists.some((roles) => holdsSignatoryPosition(roles, orgNumber)) ? 'proven' : 'not_signatory'
+}
+
+/**
+ * The org numbers among `orgNumbers` that one of `userIds` is a firmatecknare
+ * of by their own BankID: bankIdSignatoryProof's 'proven' for each number,
+ * with the roles read once for all of them. Takes the service-role client. A
+ * failed read throws.
+ */
+export async function bankIdSignatoryOrgNumbers(
+  service: SupabaseClient,
+  userIds: readonly string[],
+  orgNumbers: readonly string[],
+): Promise<string[]> {
+  if (orgNumbers.length === 0) return []
+  const lists = await countedRoleLists(service, userIds)
+  return orgNumbers.filter((orgNumber) => lists.some((roles) => holdsSignatoryPosition(roles, orgNumber)))
 }

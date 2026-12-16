@@ -11,6 +11,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { normalizeLineDimensions } from '@/lib/bookkeeping/dimension-resolver'
 import type {
   ParsedSIEFile,
+  SIEBalance,
   AccountMapping,
   ImportPreview,
   FiscalYearPrecheck,
@@ -68,12 +69,24 @@ function formatDate(date: Date): string {
   return `${year}-${month}-${day}`
 }
 
+/** The voucher series the vouchers use, trimmed, blank left out, added to `into`. */
+export function sieVoucherSeries(vouchers: readonly SIEVoucher[], into: Set<string> = new Set()): Set<string> {
+  for (const voucher of vouchers) {
+    const series = (voucher.series ?? '').trim()
+    if (series.length > 0) into.add(series)
+  }
+  return into
+}
+
 /**
  * Generate a preview of what will be imported
  */
 export function generateImportPreview(
   parsed: ParsedSIEFile,
-  mappings: AccountMapping[]
+  mappings: AccountMapping[],
+  // A merged parse whose vouchers were tallied year by year (#4545) passes
+  // the series its years use; one file's parse reads them itself.
+  voucherSeries: ReadonlySet<string> = sieVoucherSeries(parsed.vouchers),
 ): ImportPreview {
   // Calculate opening balance totals from the effective set: for files
   // without #IB 0 this is the IB derived from #UB -1 (issue #675), so the
@@ -113,13 +126,7 @@ export function generateImportPreview(
       lowConfidence: mappingStats.lowConfidence,
     },
     excludedSystemAccounts: [],
-    voucherSeriesInFile: [
-      ...new Set(
-        parsed.vouchers
-          .map((v) => (v.series ?? '').trim())
-          .filter((s) => s.length > 0)
-      ),
-    ].sort(),
+    voucherSeriesInFile: [...voucherSeries].sort(),
     issues: derivedFromPriorYearUB
       ? [
           ...parsed.issues,
@@ -1349,6 +1356,27 @@ export function movementsBeforeResultClosing(
     adjusted.set(account, roundOre((adjusted.get(account) ?? 0) - amount))
   }
   return adjusted
+}
+
+/** The reasons a voucher is left out that the omföringsverifikation answers for (an empty voucher moves nothing). */
+export const SIE_ADJUSTED_SKIP_REASONS: ReadonlySet<string> = new Set(['unbalanced', 'unmapped', 'single_line'])
+
+/**
+ * The file's balances as the import books its ingående balans and compares
+ * its omföringsverifikation: the effective #IB (getEffectiveOpeningBalances,
+ * sealed in the job's manifest), and the previous year's #UB only where it
+ * stands in for a missing #IB.
+ */
+export function sieBookedBalances(
+  parsed: ParsedSIEFile,
+  effectiveOpeningBalances: SIEBalance[],
+  hasCurrentYearIb: boolean,
+): ParsedSIEFile {
+  return {
+    ...parsed,
+    openingBalances: effectiveOpeningBalances,
+    closingBalances: hasCurrentYearIb ? parsed.closingBalances : parsed.closingBalances.filter((b) => b.yearIndex !== -1),
+  }
 }
 
 /**

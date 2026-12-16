@@ -326,6 +326,7 @@ export function makeCustomer(overrides: Partial<Customer> = {}): Customer {
     default_payment_terms: 30,
     invoice_reference: null,
     invoice_marking: null,
+    services_supplied_abroad: false,
     notes: null,
     created_at: '2024-01-01T00:00:00Z',
     updated_at: '2024-01-01T00:00:00Z',
@@ -439,6 +440,7 @@ export function makeCompanySettings(
     // (ML 17 kap. 24 §). Tests exercising the missing-number state override
     // vat_number to null explicitly.
     vat_registered: true,
+    vat_small_business_exemption: false,
     vat_number: 'SE556012579001',
     moms_period: 'quarterly',
     periodisk_sammanstallning_period: 'quarterly',
@@ -948,8 +950,34 @@ export function createTableMockSupabase(
 }
 
 /**
+ * The tables with the view imported_entries added as the database derives it
+ * (migration 20261214000500): the journal_entries of source_type 'import',
+ * each with the mailed_file of its batch in sie_imports, null without one.
+ * A view row reads every other column through its verifikat, so a test that
+ * changes a verifikat changes the view too, and journal_entries itself gets
+ * no mailed_file: a filter on the wrong table finds nothing. An sie_imports
+ * row without mailed_file gets the column's default, false. For
+ * createRowsMockSupabase.
+ */
+export function withImportedEntries(
+  tables: Record<string, Record<string, unknown>[]>,
+): Record<string, Record<string, unknown>[]> {
+  const batches = new Map<unknown, Record<string, unknown>>()
+  for (const batch of tables.sie_imports ?? []) {
+    batch.mailed_file ??= false
+    batches.set(batch.id, batch)
+  }
+  const imported = (tables.journal_entries ?? [])
+    .filter((entry) => entry.source_type === 'import')
+    .map((entry) => Object.create(entry, {
+      mailed_file: { value: batches.get(entry.import_batch_id)?.mailed_file ?? null, enumerable: true },
+    }) as Record<string, unknown>)
+  return { ...tables, imported_entries: imported }
+}
+
+/**
  * createTableMockSupabase answering from rows: every read applies the chain's
- * eq/neq/in/lt/lte/gt/gte/is/contains/order/limit to the table's rows, so a door gets what
+ * eq/neq/in/lt/lte/gt/gte/is/contains/or/order/limit/range to the table's rows, so a door gets what
  * a real query would return whichever way it asks. For a test of a rule across
  * doors, where a queue of answers would pin each door's reads instead of what
  * it concludes. Writes are recorded in `writes` and answer with the row, or
@@ -969,10 +997,46 @@ export function createRowsMockSupabase(
   } = {},
 ) {
   type Row = Record<string, unknown>
+  // PostgREST's logic tree, as .or() takes it: 'a.lt.x,and(a.eq.x,id.gt.y)'.
+  // The comparisons of the plain filters above; any other operator narrows
+  // nothing, as .or() did here before it was read.
+  const terms = (list: string): string[] => {
+    const parts: string[] = []
+    let depth = 0
+    let start = 0
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === '(') depth++
+      else if (list[i] === ')') depth--
+      else if (list[i] === ',' && depth === 0) {
+        parts.push(list.slice(start, i))
+        start = i + 1
+      }
+    }
+    parts.push(list.slice(start))
+    return parts
+  }
+  const holds = (row: Row, term: string): boolean => {
+    const group = /^(and|or)\((.*)\)$/.exec(term)
+    if (group) return group[1] === 'and' ? terms(group[2]).every((t) => holds(row, t)) : anyOf(row, group[2])
+    const [column, op] = term.split('.', 2)
+    const value = term.slice(column.length + op.length + 2)
+    const cell = row[column]
+    if (op === 'eq') return String(cell) === value
+    if (op === 'neq') return String(cell) !== value
+    if (op === 'lt') return String(cell) < value
+    if (op === 'lte') return String(cell) <= value
+    if (op === 'gt') return String(cell) > value
+    if (op === 'gte') return String(cell) >= value
+    if (op === 'is') return value === 'null' ? (cell ?? null) === null : String(cell) === value
+    return true
+  }
+  const anyOf = (row: Row, list: string): boolean => terms(list).some((t) => holds(row, t))
   const answer = (rows: Row[], chain: { method: string; args: unknown[] }[]) => {
     let out = [...rows]
     let one = false
     let head = false
+    // Every .order() so far, first key first, as SQL's ORDER BY a, b reads.
+    const orders: { column: string; direction: number }[] = []
     for (const { method, args } of chain) {
       const [column, value] = args as [string, unknown]
       if (method === 'eq' && column.includes('.')) {
@@ -987,6 +1051,9 @@ export function createRowsMockSupabase(
         // .not(column, 'in', '(a,b)'): PostgREST's list form.
         const listed = String(args[2]).replace(/^\(|\)$/g, '').split(',')
         out = out.filter((row) => !listed.includes(String(row[column])))
+      } else if (method === 'not' && args[1] === 'is' && args[2] === true) {
+        // .not(column, 'is', true): IS NOT TRUE, which a NULL passes.
+        out = out.filter((row) => row[column] !== true)
       }
       else if (method === 'lt') out = out.filter((row) => String(row[column]) < String(value))
       else if (method === 'lte') out = out.filter((row) => String(row[column]) <= String(value))
@@ -996,10 +1063,29 @@ export function createRowsMockSupabase(
       else if (method === 'contains') {
         const wanted = value as unknown[]
         out = out.filter((row) => Array.isArray(row[column]) && wanted.every((v) => (row[column] as unknown[]).includes(v)))
+      } else if (method === 'or') {
+        // A filter on an embedded resource ({ referencedTable }) is not read.
+        const options = args[1] as { referencedTable?: string; foreignTable?: string } | undefined
+        if (!options?.referencedTable && !options?.foreignTable) out = out.filter((row) => anyOf(row, String(column)))
       } else if (method === 'order') {
         const direction = (args[1] as { ascending?: boolean } | undefined)?.ascending === false ? -1 : 1
-        out.sort((a, b) => (String(a[column]) < String(b[column]) ? -1 : 1) * direction)
+        if (orders.length === 0) {
+          out.sort((a, b) => (String(a[column]) < String(b[column]) ? -1 : 1) * direction)
+        } else {
+          // A later key only breaks the ties of the earlier ones.
+          const keys = [...orders, { column, direction }]
+          out.sort((a, b) => {
+            for (const key of keys) {
+              const x = String(a[key.column])
+              const y = String(b[key.column])
+              if (x !== y) return (x < y ? -1 : 1) * key.direction
+            }
+            return 0
+          })
+        }
+        orders.push({ column, direction })
       } else if (method === 'limit') out = out.slice(0, Number(args[0]))
+      else if (method === 'range') out = out.slice(Number(args[0]), Number(args[1]) + 1)
       else if (method === 'single' || method === 'maybeSingle') one = true
       else if (method === 'select' && (args[1] as { head?: boolean } | undefined)?.head) head = true
     }
@@ -1053,6 +1139,23 @@ export function isIdempotencyClaim(call: { table: string; method?: string; args?
 /** The `rpc` calls a route made itself: every call but the idempotency claim. */
 export function routeRpcCalls(rpc: { mock: { calls: unknown[][] } }): unknown[][] {
   return rpc.mock.calls.filter(([name]) => name !== IDEMPOTENCY_CLAIM_RPC)
+}
+
+/**
+ * The read RPCs a route's preview reaches: STABLE SQL that writes nothing, so
+ * "the route wrote nothing" leaves them out too. expense_claim_bank_payments
+ * is which utlägg a bank payment holds (lib/salary/expense-claim-payout-state.ts).
+ */
+export const ROUTE_READ_RPCS: ReadonlySet<string> = new Set(['expense_claim_bank_payments'])
+
+/** A recorded rpc call that only reads, in the hand-rolled shape (name first). */
+export function isRouteReadRpc(call: { args?: unknown[] }): boolean {
+  return ROUTE_READ_RPCS.has(String(call.args?.[0]))
+}
+
+/** The `rpc` calls a route made that could write: no idempotency claim, no read. */
+export function routeWriteRpcCalls(rpc: { mock: { calls: unknown[][] } }): unknown[][] {
+  return routeRpcCalls(rpc).filter(([name]) => !ROUTE_READ_RPCS.has(String(name)))
 }
 
 /**
@@ -1314,6 +1417,18 @@ export function testRoutes(extension: Extension): TestExtensionRoute[] {
 // ============================================================
 // Payment files: the paying account
 // ============================================================
+
+/**
+ * A Swedish IBAN at a bank, told by its three-digit bank code, over a made-up
+ * account number. The check digits are worked out here (ISO 7064 mod 97-10,
+ * SE as 2814), so no valid account number is written in a test
+ * (check:guards, identity-in-tests).
+ */
+export function makeSwedishIban(bankCode: string, accountNumber = '1234567890'): string {
+  const bban = `${bankCode}${accountNumber.padStart(17, '0')}`
+  const checkDigits = 98 - Number(BigInt(`${bban}281400`) % BigInt(97))
+  return `SE${String(checkDigits).padStart(2, '0')}${bban}`
+}
 
 /**
  * A cash account as the payment-file rule reads it (lib/payments/

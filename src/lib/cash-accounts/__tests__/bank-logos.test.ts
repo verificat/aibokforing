@@ -13,6 +13,8 @@ describe('bankLogoUrl', () => {
       ['Nordea', 'nordea'],
       ['Nordea Corporate', 'nordea'],
       ['Svea Bank', 'svea'],
+      ['Svea', 'svea'],
+      ['Qliro', 'qliro'],
       ['Länsförsäkringar Bank', 'lansforsakringar'],
       ['Revolut', 'revolut'],
       ['Wise', 'wise'],
@@ -38,7 +40,7 @@ describe('bankLogoUrl', () => {
 
   it('every mapped icon file exists in public/logos/banks', () => {
     const files = new Set(readdirSync(join(process.cwd(), 'public', 'logos', 'banks')))
-    const slugs = ['handelsbanken', 'swedbank', 'seb', 'nordea', 'lunar', 'svea', 'lansforsakringar', 'revolut', 'wise', 'danske', 'klarna', 'northmill', 'paypal', 'stripe']
+    const slugs = ['handelsbanken', 'swedbank', 'seb', 'nordea', 'lunar', 'svea', 'lansforsakringar', 'revolut', 'wise', 'danske', 'klarna', 'northmill', 'paypal', 'stripe', 'qliro']
     for (const slug of slugs) {
       expect(files.has(`${slug}.png`), slug).toBe(true)
     }

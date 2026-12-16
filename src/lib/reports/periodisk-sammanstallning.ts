@@ -8,6 +8,7 @@ import {
   LINK_LOOKUP_CHUNK,
   getInvoicesExplainingJournalEntries,
 } from '@/lib/core/bookkeeping/journal-entry-references'
+import { MAX_CHAIN_WALK } from '@/lib/core/bookkeeping/correction-chain'
 import { calculatePeriodDates, formatPeriodLabel } from './period-dates'
 import {
   ACCOUNT_RUTA,
@@ -16,7 +17,11 @@ import {
   calculateVatDeclaration,
 } from './vat-declaration'
 import { fetchDynamicVatAccounts } from './vat-revenue-accounts'
-import { normalizeCountryCode } from '@/lib/vat/country-codes'
+import { isEuTradeVatPrefix, normalizeCountryCode, vatNumberCountryPrefix, vatPrefixForCountry } from '@/lib/vat/country-codes'
+import { looksLikeSwedishPersonalNumber, maskPersonnummer } from '@/lib/invariants/personal-number-shape'
+import { VAT_NUMBER_FORMATS, type VatNumberFormat } from '@/lib/invariants/vat-number'
+import { roundOre } from '@/lib/money'
+import { psColumnInFile, psFileVatNumber } from './periodisk-sammanstallning-csv'
 
 /**
  * Periodisk sammanställning (EC Sales List / SKV 5740).
@@ -41,7 +46,11 @@ import { normalizeCountryCode } from '@/lib/vat/country-codes'
  *     same invoice by following reverses_id / correction_of_id (#2351), so a
  *     makulerad sale nets to zero here exactly as it does in ruta 39.
  *   - A posting no invoice points at (a manual, imported or bank-booked EU
- *     sale) has no buyer VAT number to file it under. It cannot be filed,
+ *     sale) is filed under the buyer named on its verifikat
+ *     (journal_entry_eu_buyers, set with setEuSaleBuyer in
+ *     ./eu-sale-buyer.ts), inherited along its storno/rättelse chain the
+ *     way an invoice link is. Without one it has no buyer VAT number to file
+ *     it under. It cannot be filed,
  *     but the declaration counts it, so it is reported as an
  *     UNATTRIBUTED_EU_SALE naming the verifikat (crm#1336): blocking on
  *     ruta 35/38 (goods are always reported per buyer), a warning on ruta
@@ -59,23 +68,44 @@ import { normalizeCountryCode } from '@/lib/vat/country-codes'
 export type PsPeriodType = 'monthly' | 'quarterly'
 
 export interface PsRow {
-  country: string              // 2-char, EL for Grekland
+  country: string              // 2-char, the VAT number's own country code (EL for Grekland)
   vatNumber: string            // normalized, no country prefix
   services: number             // typ 3 (account 3308), hela kronor
   goods: number                // typ 1 (account 3108)
   triangulation: number        // typ 2 (account 3107)
+  /**
+   * The columns with sales or credits for this buyer in the period. The file
+   * writes such a column even when it nets to 0 kr ("Om det sammanlagda
+   * beloppet blir 0 kronor anger du 0") and leaves the others empty ("Om du
+   * inte har haft någon försäljning ska du markera med ett semikolon i
+   * kolumnen"), Skatteverket, "Lämna periodisk sammanställning med
+   * filöverföring".
+   */
+  booked: { services: boolean; goods: boolean; triangulation: boolean }
+  /** The first of `customers`, for a caller that reads one card. */
   customerId: string | null
   customerName: string | null
+  /**
+   * Every customer card with a sale or kreditfaktura on this row, in the
+   * order met. A row is one VAT number ("Varje VAT-nummer får bara förekomma
+   * en gång i den periodiska sammanställningen", Skatteverket, "Periodisk
+   * sammanställning för varor och tjänster"), so cards that share a number
+   * share the row and its sums.
+   */
+  customers: Array<{ id: string; name: string }>
   hasBlockingIssue: boolean
 }
 
 export type PsWarningCode =
   | 'MISSING_COUNTRY'
   | 'MISSING_VAT_NUMBER'
+  /** A customer card's VAT number that cannot be one, whoever holds it. */
+  | 'INVALID_VAT_NUMBER'
   | 'VIES_UNVALIDATED'
   | 'COUNTRY_PREFIX_MISMATCH'
   | 'NON_EU_COUNTRY_ON_EU_ACCOUNT'
   | 'CUSTOMER_NOT_FOUND'
+  /** A buyer whose only postings in the period are bookings their own storno or rättelse takes out: no sale. */
   | 'ZERO_NET_EXCLUDED'
   | 'GOODS_SOLD_WITH_QUARTERLY_PERIOD'
   /** One verifikat linked to invoices of different customers: cannot be split per customer. */
@@ -88,22 +118,28 @@ export type PsWarningCode =
 export interface PsWarning {
   level: 'error' | 'warning'
   code: PsWarningCode
+  /** In Swedish. */
   message: string
+  /** The same in English, on a finding that has it. */
+  messageEn?: string
   customerId?: string
   customerName?: string
   invoiceId?: string
-  /** The verifikat a MIXED_CUSTOMER_SETTLEMENT or UNATTRIBUTED_EU_SALE warning is about. */
+  /** The verifikat a MIXED_CUSTOMER_SETTLEMENT, UNATTRIBUTED_EU_SALE or named-buyer warning is about. */
   journalEntryId?: string
   /** Its voucher label ("A66"). */
   voucher?: string
   /** The momsdeklaration ruta an UNATTRIBUTED_EU_SALE or RUTA_DIFFERENCE is about. */
   ruta?: '35' | '38' | '39'
   /**
-   * How the buyer is added for an UNATTRIBUTED_EU_SALE: register the customer
-   * invoice against the verifikat (any currency its 151x lines carry), which
-   * links it and files the sale under that customer's VAT number.
+   * How the buyer is added for an UNATTRIBUTED_EU_SALE, or chosen again for a
+   * buyer named on the verifikat that the list can no longer file under:
+   * name the buyer on the verifikat (gnubok_set_eu_sale_buyer, or Välj köpare
+   * on the report), which files the sale under that customer's VAT number
+   * under either accounting method. Before, this named
+   * register_booked_invoice, which refuses every kontantmetod company.
    */
-  resolveWith?: 'register_booked_invoice'
+  resolveWith?: 'set_eu_sale_buyer'
   amount?: number
 }
 
@@ -141,9 +177,27 @@ const EU_COUNTRIES = new Set([
   'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
 ])
 
-/** Skatteverket uses EL for Greece; ISO uses GR. */
-function toVatCountryCode(iso: string): string {
-  return iso === 'GR' ? 'EL' : iso.toUpperCase()
+/**
+ * The ISO code of a buyer country this list files without a country
+ * warning: a member state other than Sweden, else null. The write path that
+ * names a buyer on a verifikat (eu-sale-buyer.ts) refuses any other, so what
+ * it accepts is what this report files.
+ */
+export function psBuyerCountry(country: string | null | undefined): string | null {
+  const iso = normalizeCountryCode(country)
+  return iso && iso !== 'SE' && EU_COUNTRIES.has(iso) ? iso : null
+}
+
+/**
+ * Whether the card can be the named buyer of a sale on this list: a VAT
+ * number beyond its country prefix (normalizeVatNumber) and a member state
+ * other than Sweden. setEuSaleBuyer names only such a card, and the close
+ * check counts a named buyer whose card no longer is one as no buyer. A
+ * number that cannot be right still names the buyer: it is corrected on the
+ * card, and the list says so (INVALID_VAT_NUMBER).
+ */
+export function isPsBuyerCard(card: { country: string | null; vat_number: string | null }): boolean {
+  return normalizeVatNumber(card.vat_number) !== '' && psBuyerCountry(card.country) !== null
 }
 
 type PsBucket = 'services' | 'goods' | 'triangulation'
@@ -164,7 +218,7 @@ const BUCKET_RUTA: Readonly<Record<PsBucket, '35' | '38' | '39'>> = { services: 
  * company's own classification. A hardcoded 3308/3108/3107 list missed every
  * EU sale on an account the company gave an EU momskod, while ruta 35/39 kept it.
  */
-async function resolvePsAccountBuckets(
+export async function resolvePsAccountBuckets(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<Map<string, PsBucket>> {
@@ -229,6 +283,22 @@ async function fetchDeclaredEntryIds(
   }
 }
 
+/**
+ * Whether the momsdeklaration counts this verifikat on one of these EU-sale
+ * accounts on its own date: the read the unattributed findings filter on, so
+ * a buyer is only ever named on a sale the declaration has (not on the posted
+ * bokslut or a momsredovisning that moves the same accounts).
+ */
+export async function declarationCountsEntry(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: { id: string; entry_date: string },
+  accounts: string[],
+): Promise<boolean> {
+  const declared = await fetchDeclaredEntryIds(supabase, companyId, entry.entry_date, entry.entry_date, accounts)
+  return declared.has(entry.id)
+}
+
 interface RawEntryLine {
   account_number: string
   debit_amount: number | string | null
@@ -253,37 +323,150 @@ interface RawEntry {
 
 type FlatLine = RawEntryLine & { entry: RawEntry }
 
+interface RawCustomer {
+  id: string
+  name: string
+  country: string | null
+  vat_number: string | null
+  vat_number_validated: boolean | null
+  vat_number_validated_at: string | null
+}
+
 interface RawInvoice {
   id: string
   customer_id: string | null
-  customer: {
-    id: string
-    name: string
-    country: string | null
-    vat_number: string | null
-    vat_number_validated: boolean | null
-    vat_number_validated_at: string | null
-  } | null
+  customer: RawCustomer | null
 }
 
 /**
- * Strip optional leading country prefix and whitespace; uppercase the rest.
+ * Whitespace, dots, hyphens in any of their forms (every dash, Pd, and the
+ * minus sign) and the invisible characters a paste can carry (Cf: the soft
+ * hyphen, a zero-width space, a direction mark), which would make a number
+ * that reads right one that is not.
+ */
+const VAT_NUMBER_SEPARATORS = /[\s.\p{Pd}\p{Cf}\u2212]/gu
+
+/**
+ * A buyer VAT number as the file takes it, its country prefix kept: the
+ * hyphens, dots and whitespace a person types between digit groups left
+ * out, upper-cased. "Köparens VAT-nummer består av landskoden med två
+ * bokstäver, följd av upp till tolv tecken. Giltiga tecken är siffrorna 0-9
+ * och bokstäverna A-Z. Du ska inte ta med eventuella bindestreck, punkter
+ * eller mellanslag." (Skatteverket, "Periodisk sammanställning för varor och
+ * tjänster"). A hyphen pasted as another dash character (a dash, a minus
+ * sign or a soft hyphen) is one too; the Latin-1 file would turn it into a
+ * control byte. The number the file writes and the prefix the card's
+ * country is checked against are both read from this.
+ */
+function vatNumberAsFiled(raw: string): string {
+  return raw.replace(VAT_NUMBER_SEPARATORS, '').toUpperCase()
+}
+
+/**
+ * The buyer VAT number the file writes after the country code: the number
+ * as filed (vatNumberAsFiled) without its optional leading country prefix.
  *
  * Examples:
  *   "SE556677889901" → "556677889901"
  *   "  de 123456789  " → "123456789"
+ *   "BE 0123.456.749" → "0123456749"
  *   "el123" → "123"
  */
 export function normalizeVatNumber(raw: string | null | undefined): string {
   if (!raw) return ''
-  const stripped = raw.replace(/\s+/g, '').toUpperCase()
+  const stripped = vatNumberAsFiled(raw)
   // Skatteverket prefixes are two letters; EL is intentionally treated the same.
   if (/^[A-Z]{2}/.test(stripped)) return stripped.slice(2)
   return stripped
 }
 
-function round(value: number): number {
-  return Math.round(value)
+/**
+ * The country code a buyer's VAT number is filed under: the one the number
+ * itself opens with, since that is where it is registered, whatever country
+ * the card's address is in (a Swiss company registered in Germany, Northern
+ * Ireland's XI, Monaco's French numbers). A number typed without one takes
+ * the card's country's. The file never carries a number nobody typed: before,
+ * the card's country replaced whatever two letters the number opened with, so
+ * "GB123456789" on a German card was filed as DE123456789.
+ */
+function filedCountryCode(rawVat: string, isoCountry: string): string {
+  return vatPrefixForCountry(vatNumberCountryPrefix(vatNumberAsFiled(rawVat)) ?? isoCountry)
+}
+
+/**
+ * What follows the country code where no member state's own form says: a code
+ * without one in VAT_NUMBER_FORMATS (XI), or no member state's at all. "Följd
+ * av upp till tolv tecken. Giltiga tecken är siffrorna 0-9 och bokstäverna
+ * A-Z" (Skatteverket, "Periodisk sammanställning för varor och tjänster");
+ * past twelve the e-tjänst refuses the whole file.
+ */
+const ANY_VAT_NUMBER: VatNumberFormat = {
+  pattern: /^[0-9A-Z]{2,12}$/,
+  sv: 'högst 12 siffror och bokstäver',
+  en: 'at most 12 digits and letters',
+}
+
+/** What is wrong with a buyer's VAT number, as the end of the finding's sentence in Swedish and English. */
+interface VatNumberFault {
+  level: PsWarning['level']
+  sv: string
+  en: string
+}
+
+/**
+ * Why a VAT number, as the file writes it, cannot be a buyer's in another EU
+ * country, or null when it can: it is another member state's (or XI), in the
+ * form that state's numbers have (VAT_NUMBER_FORMATS, which the app asks
+ * before it asks VIES). Only the published form, so a number that can be
+ * right is never held back; whether it is right, VIES answers.
+ *
+ * An error when there is a number to correct on the card. A buyer who is
+ * Swedish or outside the EU has none, however the card is corrected, and the
+ * file must not wait for what cannot be given (a kreditfaktura does not take
+ * the row out of the file), so that is a warning, as the country is.
+ */
+function vatNumberFault(code: string, inFile: string, cardCode: string): VatNumberFault | null {
+  const number = inFile.slice(code.length)
+  const format = (countryCode: string) => VAT_NUMBER_FORMATS[countryCode] ?? ANY_VAT_NUMBER
+  if (isEuTradeVatPrefix(code) && format(code).pattern.test(number)) return null
+
+  // It should be a number of the state it opens with, or of the card's.
+  const states = Array.from(new Set([code, cardCode])).filter(isEuTradeVatPrefix)
+  if (states.length === 0 && code.length === 2 && ANY_VAT_NUMBER.pattern.test(number)) {
+    return {
+      level: 'warning',
+      sv: 'det är inte från ett annat EU-land. Kontrollera kunden och bokföringen',
+      en: 'it is not from another EU country. Check the customer and the booking',
+    }
+  }
+  const sv = states.map((state) => `${state} följt av ${format(state).sv}`).join(', eller ')
+    || `landskoden med två bokstäver följd av ${ANY_VAT_NUMBER.sv}`
+  const en = states.map((state) => `${state} followed by ${format(state).en}`).join(', or ')
+    || `the two-letter country code followed by ${ANY_VAT_NUMBER.en}`
+  return {
+    level: 'error',
+    sv: `det ska vara ${sv}. Rätta numret på kundkortet`,
+    en: `it should be ${en}. Correct it on the customer card`,
+  }
+}
+
+/**
+ * A card's VAT number as a finding names it: as typed, but a Swedish one
+ * without its digits, since a sole trader's is the owner's personnummer.
+ */
+function shownVatNumber(code: string, rawVat: string): { sv: string; en: string } {
+  if (code === 'SE') return { sv: 'ett svenskt VAT-nummer', en: 'a Swedish VAT number' }
+  const typed = looksLikeSwedishPersonalNumber(rawVat) ? maskPersonnummer(rawVat) : rawVat.trim()
+  return { sv: `VAT-nummer "${typed}"`, en: `VAT number "${typed}"` }
+}
+
+/**
+ * Whole kronor, as the file takes them ("Ange inte ören"): to the öre first
+ * (roundOre), so a sum of öre amounts rounds by its decimal value, not its
+ * binary one (15 319,77 + 11 564,97 + 256,76 kr is 27 142, not 27 141).
+ */
+function wholeKronor(value: number): number {
+  return Math.round(roundOre(value))
 }
 
 /** Voucher label for messages ("A123"), or the id when the entry has none. */
@@ -329,45 +512,60 @@ function chainRoot(entry: RawEntry, byId: Map<string, RawEntry>): RawEntry {
   }
 }
 
+/**
+ * The booking chain a verifikat belongs to: its chain's first verifikat in
+ * the period, or the earlier verifikat that one points back at, so a storno
+ * and a rättelse of an earlier month's sale share one chain too.
+ */
+function chainKey(entry: RawEntry, byId: Map<string, RawEntry>): string {
+  const root = chainRoot(entry, byId)
+  return root.reverses_id ?? root.correction_of_id ?? root.id
+}
+
 function byVoucherOrder(a: RawEntry, b: RawEntry): number {
   if (a.entry_date !== b.entry_date) return a.entry_date < b.entry_date ? -1 : 1
   return (a.voucher_number ?? 0) - (b.voucher_number ?? 0)
 }
 
 /**
- * One UNATTRIBUTED_EU_SALE per sale (chain) and account: the posted EU-sale
+ * One UNATTRIBUTED_EU_SALE per booking chain and column: the posted EU-sale
  * amount the declaration counts but no invoice names a buyer for. Blocking
  * for goods and trepartshandel, a warning for services (see below).
- * A chain that nets to zero (a makulerad manual sale) is in neither figure
- * and is not reported.
+ * Whether a chain is a sale is the rule a row's columns are booked by
+ * (chainKey, chainCounts), so a makulerad manual sale, or a storno and
+ * rättelse of an earlier month's sale that net to 0 kr, is no finding, as
+ * it would be no row; a rättelse that moves the sale to another account of
+ * the same ruta stays in its column.
  */
 function unattributedWarnings(
   lines: Array<FlatLine & { bucket: PsBucket }>,
   byId: Map<string, RawEntry>,
 ): PsWarning[] {
-  const groups = new Map<string, { account: string; bucket: PsBucket; net: number; members: Map<string, RawEntry> }>()
+  const groups = new Map<string, { accounts: Set<string>; bucket: PsBucket; net: number; members: Map<string, RawEntry> }>()
   for (const line of lines) {
-    const key = `${chainRoot(line.entry, byId).id}|${line.account_number}`
+    const key = `${chainKey(line.entry, byId)}|${line.bucket}`
     let group = groups.get(key)
     if (!group) {
-      group = { account: line.account_number, bucket: line.bucket, net: 0, members: new Map() }
+      group = { accounts: new Set(), bucket: line.bucket, net: 0, members: new Map() }
       groups.set(key, group)
     }
     group.net += (Number(line.credit_amount) || 0) - (Number(line.debit_amount) || 0)
+    group.accounts.add(line.account_number)
     group.members.set(line.entry.id, line.entry)
   }
 
   const warnings: PsWarning[] = []
   for (const group of groups.values()) {
-    const amount = Math.round(group.net * 100) / 100
-    if (amount === 0) continue
+    if (!chainCounts(group.net)) continue
+    const amount = roundOre(group.net)
     const members = Array.from(group.members.values()).sort(byVoucherOrder)
     // The verifikat to act on: the latest one still posted (a correction
     // rather than the original it replaced).
     const live = members.filter((e) => e.status === 'posted').pop() ?? members[members.length - 1]
     const what =
       `Verifikat ${members.map(voucherLabel).join(', ')} (${live.entry_date}) bokför ${formatCurrency(amount)} ` +
-      `på konto ${group.account} (ruta ${BUCKET_RUTA[group.bucket]}) utan någon kundfaktura som anger köparens VAT-nummer`
+      `på konto ${LIST_SV.format(Array.from(group.accounts).sort())} (ruta ${BUCKET_RUTA[group.bucket]}) ` +
+      'utan någon köpare med VAT-nummer'
     // Services: a PS row is owed only when the buyer has a VAT number and the
     // service is taxed in the buyer's country, so ruta 39 may legitimately
     // differ from the list; the file stays allowed. Goods and trepartshandel
@@ -379,12 +577,12 @@ function unattributedWarnings(
           code: 'UNATTRIBUTED_EU_SALE',
           message:
             `${what}, så sammanställningen kan vara ofullständig. Om köparen har ett VAT-nummer och tjänsten ` +
-            'beskattas i köparens land ska köparen redovisas: koppla verifikatet till kundfakturan, eller lägg till ' +
+            'beskattas i köparens land ska köparen redovisas: välj köparen på verifikatet, eller lägg till ' +
             'raden i Skatteverkets e-tjänst.',
           journalEntryId: live.id,
           voucher: voucherLabel(live),
           ruta: BUCKET_RUTA[group.bucket],
-          resolveWith: 'register_booked_invoice',
+          resolveWith: 'set_eu_sale_buyer',
           amount,
         }
       : {
@@ -392,12 +590,12 @@ function unattributedWarnings(
           code: 'UNATTRIBUTED_EU_SALE',
           message:
             `${what}. Försäljningen ingår i momsdeklarationen men saknas i sammanställningen, och en EU-varuförsäljning ` +
-            'ska alltid redovisas per köpare. Koppla verifikatet till kundfakturan, eller lämna sammanställningen i ' +
+            'ska alltid redovisas per köpare. Välj köparen på verifikatet, eller lämna sammanställningen i ' +
             'Skatteverkets e-tjänst och ta med köparen där.',
           journalEntryId: live.id,
           voucher: voucherLabel(live),
           ruta: BUCKET_RUTA[group.bucket],
-          resolveWith: 'register_booked_invoice',
+          resolveWith: 'set_eu_sale_buyer',
           amount,
         })
   }
@@ -413,6 +611,94 @@ interface PsLedger {
   psAccounts: string[]
   entries: RawEntry[]
   invoiceIdsByEntry: Map<string, string[]>
+  /** Customer id per entry no invoice explains but whose chain names a buyer. */
+  buyerByEntry: Map<string, string>
+  /** The verifikat the declaration counts on the PS accounts, when already read. */
+  declared: Set<string> | null
+}
+
+interface ChainLinks {
+  reverses_id: string | null
+  correction_of_id: string | null
+}
+
+/** The entry a storno or correction points back at: the link invoice attribution and correctionChainRoot follow. */
+function parentOf(entry: ChainLinks): string | null {
+  return entry.correction_of_id ?? entry.reverses_id ?? null
+}
+
+/**
+ * The buyer named on each of these verifikat (journal_entry_eu_buyers), for
+ * the EU sales no register invoice explains. A buyer is stored on the
+ * original of a rättelse chain (setEuSaleBuyer writes the root), so each
+ * entry walks back over correction_of_id / reverses_id, fetching parents
+ * outside the period by id, and takes the nearest buyer on the way: its own
+ * first. Capped at MAX_CHAIN_WALK hops like the invoice attribution, so a
+ * storno, its correction and the original are filed under one buyer and net
+ * the way ruta 39 nets them.
+ */
+export async function getEuSaleBuyersForEntries(
+  supabase: SupabaseClient,
+  companyId: string,
+  entries: ReadonlyArray<{ id: string } & ChainLinks>,
+  /** Entries already read (the period's), so their parents are not fetched again. */
+  alsoKnown: ReadonlyArray<{ id: string } & ChainLinks> = [],
+): Promise<Map<string, string>> {
+  const result = new Map<string, string>()
+  if (entries.length === 0) return result
+
+  const known = new Map<string, ChainLinks>()
+  for (const entry of [...alsoKnown, ...entries]) known.set(entry.id, entry)
+  const notFound = new Set<string>()
+  // Each entry's chain, itself first, one hop longer per round.
+  const chains = entries.map((e) => [e.id])
+  const nextHop = (chain: string[]): string | null => {
+    const parentId = parentOf(known.get(chain[chain.length - 1]) ?? { reverses_id: null, correction_of_id: null })
+    return parentId && !chain.includes(parentId) && !notFound.has(parentId) ? parentId : null
+  }
+  for (let hop = 0; hop < MAX_CHAIN_WALK; hop++) {
+    const missing = new Set<string>()
+    for (const chain of chains) {
+      const parentId = nextHop(chain)
+      if (parentId && !known.has(parentId)) missing.add(parentId)
+    }
+    for (const ids of chunk(Array.from(missing), LINK_LOOKUP_CHUNK)) {
+      const parents = await fetchAllRows<{ id: string } & ChainLinks>(({ from, to }) =>
+        supabase.from('journal_entries').select('id, reverses_id, correction_of_id')
+          .eq('company_id', companyId).in('id', ids)
+          .order('id', { ascending: true }).range(from, to),
+      )
+      for (const parent of parents) known.set(parent.id, parent)
+    }
+    // A parent that is not there (another company's id, a broken link) ends its chain.
+    for (const id of missing) if (!known.has(id)) notFound.add(id)
+
+    let extended = false
+    for (const chain of chains) {
+      const parentId = nextHop(chain)
+      if (!parentId) continue
+      chain.push(parentId)
+      extended = true
+    }
+    if (!extended) break
+  }
+
+  const chainIds = Array.from(new Set(chains.flat()))
+  const buyerOf = new Map<string, string>()
+  for (const ids of chunk(chainIds, LINK_LOOKUP_CHUNK)) {
+    const links = await fetchAllRows<{ journal_entry_id: string; customer_id: string }>(({ from, to }) =>
+      supabase.from('journal_entry_eu_buyers').select('journal_entry_id, customer_id')
+        .eq('company_id', companyId).in('journal_entry_id', ids)
+        .order('journal_entry_id', { ascending: true }).range(from, to),
+    )
+    for (const link of links) buyerOf.set(link.journal_entry_id, link.customer_id)
+  }
+  if (buyerOf.size === 0) return result
+  entries.forEach((entry, i) => {
+    const named = chains[i].find((id) => buyerOf.has(id))
+    if (named) result.set(entry.id, buyerOf.get(named)!)
+  })
+  return result
 }
 
 /**
@@ -509,24 +795,44 @@ async function loadPsLedger(
   // invoices, one customer" from "two customers on one posting".
   const invoiceIdsByEntry = await getInvoicesExplainingJournalEntries(supabase, companyId, entries)
 
-  return { accountBuckets, psAccounts, entries, invoiceIdsByEntry }
+  // What no invoice explains may still have its buyer named on the verifikat.
+  const buyerByEntry = await getEuSaleBuyersForEntries(
+    supabase,
+    companyId,
+    entries.filter((entry) => !invoiceIdsByEntry.get(entry.id) && !INVOICE_SOURCED_ENTRY_TYPES.has(entry.source_type ?? '')),
+    entries,
+  )
+  // setEuSaleBuyer names a buyer only on a sale the declaration counts, but
+  // an inline rättelse can change the verifikat after that. Asked again here:
+  // what the declaration no longer counts is filed nowhere, as an unnamed
+  // one is. The buyer row stays.
+  let declared: Set<string> | null = null
+  if (buyerByEntry.size > 0) {
+    declared = await fetchDeclaredEntryIds(supabase, companyId, start, end, psAccounts)
+    for (const id of Array.from(buyerByEntry.keys())) if (!declared.has(id)) buyerByEntry.delete(id)
+  }
+
+  return { accountBuckets, psAccounts, entries, invoiceIdsByEntry, buyerByEntry, declared }
 }
 
 /**
- * A manual, imported or bank-booked verifikat no register invoice points at:
- * there is no buyer to file it under (see the header). The engine's own
- * entries never qualify: an engine entry whose invoice is gone is a data
- * defect, reported as CUSTOMER_NOT_FOUND.
+ * A manual, imported or bank-booked verifikat no register invoice points at
+ * and no buyer is named on: there is no buyer to file it under (see the
+ * header). The engine's own entries never qualify: an engine entry whose
+ * invoice is gone is a data defect, reported as CUSTOMER_NOT_FOUND.
  */
 function hasNoBuyer(entry: RawEntry, ledger: PsLedger): boolean {
-  return !ledger.invoiceIdsByEntry.get(entry.id) && !INVOICE_SOURCED_ENTRY_TYPES.has(entry.source_type ?? '')
+  return !ledger.invoiceIdsByEntry.get(entry.id)
+    && !INVOICE_SOURCED_ENTRY_TYPES.has(entry.source_type ?? '')
+    && !ledger.buyerByEntry.has(entry.id)
 }
 
 /**
- * What the PS cannot file but the declaration counts (crm#1336). A chain
- * that nets to zero is in neither figure, so the declaration is asked only
- * when an amount is left; it decides which verifikat count (the posted
- * bokslut zeroing 3308 is no sale).
+ * What the PS cannot file but the declaration counts (crm#1336). The
+ * declaration decides which verifikat count (the posted bokslut zeroing 3308
+ * is no sale, nor is a verifikat shaped like a momsredovisning), and only
+ * those are summed into chains: a member it leaves out never cancels one it
+ * counts, so it is asked whenever there is an unattributed posting.
  */
 async function declaredUnattributedWarnings(
   supabase: SupabaseClient,
@@ -538,69 +844,189 @@ async function declaredUnattributedWarnings(
 ): Promise<PsWarning[]> {
   if (unattributed.length === 0) return []
   const byId = new Map(ledger.entries.map((entry) => [entry.id, entry]))
-  if (unattributedWarnings(unattributed, byId).length === 0) return []
-  const declared = await fetchDeclaredEntryIds(supabase, companyId, start, end, ledger.psAccounts)
+  const declared = ledger.declared ?? await fetchDeclaredEntryIds(supabase, companyId, start, end, ledger.psAccounts)
   return unattributedWarnings(unattributed.filter((line) => declared.has(line.entry.id)), byId)
 }
 
 /**
- * The UNATTRIBUTED_EU_SALE findings of the PS for any date range: the EU
- * sales the momsdeklaration counts in rutor 35, 38 and 39 that no invoice
- * names a buyer for, with the PS's own severity (error on 35/38, warning on
- * 39). The VAT close check reads them for its momsperiod, a helårsmoms year
- * included, so "can I close" and the PS never disagree (crm#1362).
+ * The PS's findings on any date range that the VAT close check shows for its
+ * momsperiod, a helårsmoms year included, so "can I close" and the PS never
+ * disagree (crm#1362):
+ *   - UNATTRIBUTED_EU_SALE: the EU sales the momsdeklaration counts in rutor
+ *     35, 38 and 39 that no invoice names a buyer for, and no buyer named on
+ *     the verifikat that the list can file under, with the PS's own severity
+ *     (error on 35/38, warning on 39);
+ *   - INVALID_VAT_NUMBER: the customer cards whose VAT number cannot be right.
  */
-export async function findUnattributedEuSales(
+export async function findEuSaleFindings(
   supabase: SupabaseClient,
   companyId: string,
   start: string,
   end: string,
 ): Promise<PsWarning[]> {
   const ledger = await loadPsLedger(supabase, companyId, start, end)
-  const unattributed: Array<FlatLine & { bucket: PsBucket }> = []
-  for (const entry of ledger.entries) {
-    if (!hasNoBuyer(entry, ledger)) continue
-    for (const line of entry.journal_entry_lines ?? []) {
-      const bucket = ledger.accountBuckets.get(line.account_number)
-      if (bucket) unattributed.push({ ...line, entry, bucket })
-    }
+  // A named buyer counts only while its card can be filed: a card that is
+  // gone, merged past the hops followed, moved to Sweden or outside the EU,
+  // or without a VAT number blocks the file in the report, so here the sale
+  // has no buyer and the close check says so.
+  const named = await namedBuyerCards(supabase, companyId, ledger.buyerByEntry)
+  for (const [entryId, customerId] of Array.from(ledger.buyerByEntry)) {
+    const cardId = named.survivorOf.get(customerId) ?? null
+    const card = cardId ? named.cards.get(cardId) : undefined
+    if (!card || !isPsBuyerCard(card)) ledger.buyerByEntry.delete(entryId)
   }
-  return declaredUnattributedWarnings(supabase, companyId, start, end, ledger, unattributed)
+  const { warnings, unattributed } = await fileUnderBuyers(supabase, companyId, ledger, named)
+  return [
+    ...(await declaredUnattributedWarnings(supabase, companyId, start, end, ledger, unattributed)),
+    ...warnings.filter((w) => w.code === 'INVALID_VAT_NUMBER'),
+  ]
+}
+
+/** A merge chain longer than this is followed no further (merges of merges are rare). */
+const MAX_MERGE_HOPS = 5
+
+/**
+ * The card each customer lives on now: a customer merge archives the
+ * duplicate and moves its invoices to the surviving card (merge_customers),
+ * but leaves a buyer named on a verifikat on the duplicate. Filing it under
+ * the survivor keeps one row per buyer, as the duplicate's invoices are
+ * filed there too. An undone merge no longer counts. Every id maps to
+ * itself when it was never merged, and to null when its chain is longer
+ * than MAX_MERGE_HOPS or loops: never to a card in the middle of the chain,
+ * which would file the sale apart from the survivor's invoices.
+ */
+export async function survivingCustomers(
+  supabase: SupabaseClient,
+  companyId: string,
+  customerIds: ReadonlySet<string>,
+): Promise<Map<string, string | null>> {
+  const result = new Map<string, string | null>(Array.from(customerIds, (id) => [id, id]))
+  let frontier = Array.from(customerIds)
+  for (let hop = 0; frontier.length > 0; hop++) {
+    const survivors = new Map<string, string>()
+    for (const ids of chunk(frontier, LINK_LOOKUP_CHUNK)) {
+      const merges = await fetchAllRows<{ id: string; merged_id: string; survivor_id: string }>(({ from, to }) =>
+        supabase.from('customer_merges').select('id, merged_id, survivor_id')
+          .eq('company_id', companyId).in('merged_id', ids).is('undone_at', null)
+          .order('id', { ascending: true }).range(from, to),
+      )
+      for (const merge of merges) survivors.set(merge.merged_id, merge.survivor_id)
+    }
+    if (survivors.size === 0) break
+    // Past the last hop followed, a card that was merged on is unresolved.
+    for (const [original, current] of result) {
+      const next = current === null ? undefined : survivors.get(current)
+      if (next) result.set(original, hop < MAX_MERGE_HOPS ? next : null)
+    }
+    if (hop >= MAX_MERGE_HOPS) break
+    frontier = Array.from(new Set(survivors.values()))
+  }
+  return result
+}
+
+interface NamedBuyerCards {
+  survivorOf: Map<string, string | null>
+  cards: Map<string, RawCustomer>
+}
+
+/**
+ * The card each buyer named on a verifikat is filed under: its survivor
+ * (survivingCustomers; null when the merge chain does not resolve) and that
+ * card's row, read the same way for the report and the close check.
+ */
+async function namedBuyerCards(
+  supabase: SupabaseClient,
+  companyId: string,
+  buyerByEntry: ReadonlyMap<string, string>,
+): Promise<NamedBuyerCards> {
+  const survivorOf = await survivingCustomers(supabase, companyId, new Set(buyerByEntry.values()))
+  const survivorIds = new Set(Array.from(survivorOf.values()).filter((id): id is string => id !== null))
+  const cards = new Map<string, RawCustomer>()
+  for (const ids of chunk(Array.from(survivorIds), LINK_LOOKUP_CHUNK)) {
+    const customers = await fetchAllRows<RawCustomer>(({ from, to }) =>
+      supabase
+        .from('customers')
+        .select('id, name, country, vat_number, vat_number_validated, vat_number_validated_at')
+        .eq('company_id', companyId)
+        .in('id', ids)
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as PromiseLike<{ data: RawCustomer[] | null; error: { message: string } | null }>,
+    )
+    for (const customer of customers) cards.set(customer.id, customer)
+  }
+  return { survivorOf, cards }
 }
 
 interface Accumulator {
   country: string
   vatNumber: string
-  customerId: string | null
-  customerName: string | null
+  /** Every customer card filed on this row, id to name, in the order met. */
+  cards: Map<string, string>
+  /** The cards with a posting that counts (chainCounts): the row's customers. */
+  counted: Set<string>
   services: number
   goods: number
   triangulation: number
   blocking: boolean
   /** True once we've seen any non-zero posting, even if it later nets to zero. */
   sawActivity: boolean
+  /**
+   * Per column, the net of each booking chain (a verifikat with its stornos
+   * and rättelser, see chainKey) in the period. A chain that nets to 0 is no
+   * sale, so a column is booked only when one of its chains does not.
+   */
+  chainNets: Record<PsBucket, Map<string, number>>
 }
 
-export async function generatePeriodiskSammanstallning(
+/**
+ * Whether a booking chain counts: it does not net to 0 in the whole kronor the
+ * file is in, so a booking its own storno or rättelse takes out is no sale,
+ * and a rättelse that moves a sale by öre is no sale either.
+ */
+function chainCounts(net: number): boolean {
+  return wholeKronor(net) !== 0
+}
+
+/** Whether a column had a sale or a kreditfaktura: a chain of its that counts. */
+function chainsBooked(nets: Map<string, number>): boolean {
+  for (const net of nets.values()) if (chainCounts(net)) return true
+  return false
+}
+
+/**
+ * A posting filed under a customer card, with what the file needs from that
+ * card and does not have. Settled once the period is summed: it stands only
+ * while its chain counts on its row.
+ */
+interface CardPosting {
+  acc: Accumulator
+  bucket: PsBucket
+  chain: string
+  cardId: string
+  findings: PsWarning[]
+  blocking: boolean
+}
+
+const LIST_SV = new Intl.ListFormat('sv', { type: 'conjunction' })
+
+/**
+ * The ledger's postings filed under their buyers: the rows as they add up,
+ * what stops a card's row from being filed, and the postings no buyer is
+ * known for. Read for the report and, over its own dates, for the VAT close
+ * check, so the two answer alike.
+ */
+async function fileUnderBuyers(
   supabase: SupabaseClient,
   companyId: string,
-  periodType: PsPeriodType,
-  year: number,
-  period: number,
-): Promise<PeriodiskSammanstallningReport> {
-  if (periodType !== 'monthly' && periodType !== 'quarterly') {
-    throw new Error(`Invalid PS periodType: ${periodType}`)
-  }
-  if (periodType === 'monthly' && (period < 1 || period > 12)) {
-    throw new Error(`Invalid monthly period: ${period}`)
-  }
-  if (periodType === 'quarterly' && (period < 1 || period > 4)) {
-    throw new Error(`Invalid quarterly period: ${period}`)
-  }
-
-  const { start, end } = calculatePeriodDates(periodType, year, period)
-  const ledger = await loadPsLedger(supabase, companyId, start, end)
-  const { accountBuckets, entries, invoiceIdsByEntry } = ledger
+  ledger: PsLedger,
+  /** The named buyers' cards, when already read. */
+  named?: NamedBuyerCards,
+): Promise<{
+  accumulators: Map<string, Accumulator>
+  warnings: PsWarning[]
+  unattributed: Array<FlatLine & { bucket: PsBucket }>
+}> {
+  const { accountBuckets, entries, invoiceIdsByEntry, buyerByEntry } = ledger
 
   const allInvoiceIds = new Set<string>()
   for (const ids of invoiceIdsByEntry.values()) for (const id of ids) allInvoiceIds.add(id)
@@ -631,6 +1057,10 @@ export async function generatePeriodiskSammanstallning(
     for (const inv of invoices) invoiceMap.set(inv.id, inv)
   }
 
+  // The buyers named on verifikat no invoice explains, each on the card it
+  // was merged into, if any.
+  const { survivorOf, cards: buyerMap } = named ?? await namedBuyerCards(supabase, companyId, buyerByEntry)
+
   // One flat line list with its parent entry, in entry-id then line order.
   const lines: FlatLine[] = []
   for (const entry of entries) {
@@ -639,12 +1069,13 @@ export async function generatePeriodiskSammanstallning(
 
   const accumulators = new Map<string, Accumulator>()
   const warnings: PsWarning[] = []
-  let goodsLineSeen = false
+  const cardPostings: CardPosting[] = []
   // Verifikat already reported as MIXED_CUSTOMER_SETTLEMENT: one warning per
   // verifikat, not one per line.
   const mixedReported = new Set<string>()
   // Postings no register invoice points at: no buyer to file them under.
   const unattributed: Array<FlatLine & { bucket: PsBucket }> = []
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
 
   for (const line of lines) {
     const bucket = accountBuckets.get(line.account_number)
@@ -656,7 +1087,6 @@ export async function generatePeriodiskSammanstallning(
       unattributed.push({ ...line, bucket })
       continue
     }
-    if (bucket === 'goods' || bucket === 'triangulation') goodsLineSeen = true
 
     // One posting, several invoices (a deposit settling more than one): fine
     // while they are the same customer, undecidable when they are not. The
@@ -681,22 +1111,37 @@ export async function generatePeriodiskSammanstallning(
       }
     }
     const invoice = invoiceIds ? invoiceMap.get(invoiceIds[0]) ?? null : null
+    // No invoice explains it, so the buyer named on the verifikat does.
+    const namedBuyerId = invoiceIds ? undefined : buyerByEntry.get(line.entry.id)
 
     const debit = Number(line.debit_amount) || 0
     const credit = Number(line.credit_amount) || 0
     const net = credit - debit
+    const chain = chainKey(line.entry, byId)
 
-    const customer = invoice?.customer ?? null
+    // A named buyer whose merge chain is not resolved has no card to file under.
+    const namedCard = namedBuyerId ? survivorOf.get(namedBuyerId) ?? null : null
+    const customer = namedBuyerId
+      ? (namedCard ? buyerMap.get(namedCard) ?? null : null)
+      : invoice?.customer ?? null
 
-    if (!invoice || !customer) {
+    if (!customer) {
       warnings.push({
         level: 'error',
         code: 'CUSTOMER_NOT_FOUND',
-        message: 'Kund saknas på faktura. Kontakta support innan inlämning.',
+        message: !namedBuyerId
+          ? 'Kund saknas på faktura. Kontakta support innan inlämning.'
+          : namedCard
+            ? `Köparen som valts på verifikat ${voucherLabel(line.entry)} finns inte längre. Välj köparen igen innan inlämning.`
+            : `Köparen som valts på verifikat ${voucherLabel(line.entry)} är sammanslagen med andra kunder i fler led än ` +
+              'rapporten följer, så kunden den redovisas under går inte att avgöra. Välj köparen igen innan inlämning.',
         invoiceId: invoice?.id,
+        ...(namedBuyerId
+          ? { journalEntryId: line.entry.id, voucher: voucherLabel(line.entry), resolveWith: 'set_eu_sale_buyer' as const }
+          : {}),
         amount: net,
       })
-      bucketRow(accumulators, '??', '??', null, null, bucket, net, true)
+      bucketRow(accumulators, '??', '??', null, bucket, net, chain).blocking = true
       continue
     }
 
@@ -704,25 +1149,47 @@ export async function generatePeriodiskSammanstallning(
     // backfill could not map; a name the register knows becomes its code, an
     // unknown one is kept as typed so the warning names it.
     const isoCountry = normalizeCountryCode(customer.country) ?? (customer.country ?? '').trim().toUpperCase()
-    const vatCountry = isoCountry ? toVatCountryCode(isoCountry) : ''
     const rawVat = customer.vat_number ?? ''
     const normalizedVat = normalizeVatNumber(rawVat)
+    const vatCountry = filedCountryCode(rawVat, isoCountry)
+    const cardCountry = vatPrefixForCountry(isoCountry)
 
+    // What the file needs from the card and does not have. Raised only if
+    // the posting counts on its row, decided once the period is summed.
+    const findings: PsWarning[] = []
     let blocking = false
 
     if (!isoCountry) {
-      warnings.push({
+      findings.push({
         level: 'error',
         code: 'MISSING_COUNTRY',
         message: `Kund "${customer.name}" saknar land. Uppdatera kunden innan CSV laddas ner.`,
         customerId: customer.id,
         customerName: customer.name,
-        invoiceId: invoice.id,
+        invoiceId: invoice?.id,
+        amount: net,
+      })
+      blocking = true
+    } else if (namedBuyerId && !psBuyerCountry(isoCountry)) {
+      // setEuSaleBuyer refuses a card outside the EU or in Sweden, but the
+      // card can be changed after it was named: an error, so the file waits
+      // (the non-EU warning below never blocks the CSV).
+      findings.push({
+        level: 'error',
+        code: 'NON_EU_COUNTRY_ON_EU_ACCOUNT',
+        message:
+          `Köparen "${customer.name}" som valts på verifikat ${voucherLabel(line.entry)} är registrerad i ` +
+          `${isoCountry}. Välj en köpare i ett annat EU-land innan inlämning.`,
+        customerId: customer.id,
+        customerName: customer.name,
+        journalEntryId: line.entry.id,
+        voucher: voucherLabel(line.entry),
+        resolveWith: 'set_eu_sale_buyer',
         amount: net,
       })
       blocking = true
     } else if (!EU_COUNTRIES.has(isoCountry)) {
-      warnings.push({
+      findings.push({
         level: 'warning',
         code: 'NON_EU_COUNTRY_ON_EU_ACCOUNT',
         message:
@@ -730,42 +1197,57 @@ export async function generatePeriodiskSammanstallning(
           'är inte EU-land. Kontrollera bokföringen.',
         customerId: customer.id,
         customerName: customer.name,
-        invoiceId: invoice.id,
+        invoiceId: invoice?.id,
         amount: net,
       })
       blocking = true
     }
 
+    // Not asked where there is nothing to hold the number to (no country on
+    // the card or the number: MISSING_COUNTRY), nor of a named buyer outside
+    // the EU or in Sweden, where the finding above asks for another buyer.
+    const fault = vatCountry && !(namedBuyerId && !psBuyerCountry(isoCountry))
+      ? vatNumberFault(vatCountry, psFileVatNumber({ country: vatCountry, vatNumber: normalizedVat }), cardCountry)
+      : null
     if (!normalizedVat) {
-      warnings.push({
+      findings.push({
         level: 'error',
         code: 'MISSING_VAT_NUMBER',
         message: `Kund "${customer.name}" saknar VAT-nummer.`,
         customerId: customer.id,
         customerName: customer.name,
-        invoiceId: invoice.id,
+        invoiceId: invoice?.id,
         amount: net,
       })
       blocking = true
+    } else if (fault) {
+      // The one finding on the number: a prefix off the country or a missing
+      // VIES check says nothing more about one that cannot be right.
+      const shown = shownVatNumber(vatCountry, rawVat)
+      findings.push({
+        level: fault.level,
+        code: 'INVALID_VAT_NUMBER',
+        message: `Kund "${customer.name}" har ${shown.sv}, som inte kan stämma: ${fault.sv} innan periodisk sammanställning lämnas.`,
+        messageEn: `Customer "${customer.name}" has ${shown.en}, which cannot be right: ${fault.en} before the periodisk sammanställning is filed.`,
+        customerId: customer.id,
+        customerName: customer.name,
+      })
+      blocking = true
     } else {
-      // VAT prefix check: if the raw VAT-number starts with a country code,
-      // it must match the customer.country. Skatteverket uses EL for Greece.
-      const rawUpper = rawVat.replace(/\s+/g, '').toUpperCase()
-      const prefixMatch = rawUpper.match(/^([A-Z]{2})/)
-      if (prefixMatch && isoCountry) {
-        const expected = toVatCountryCode(isoCountry)
-        if (prefixMatch[1] !== expected) {
-          warnings.push({
-            level: 'warning',
-            code: 'COUNTRY_PREFIX_MISMATCH',
-            message:
-              `VAT-nr för "${customer.name}" har prefix ${prefixMatch[1]} men ` +
-              `kunden är registrerad i ${isoCountry}.`,
-            customerId: customer.id,
-            customerName: customer.name,
-            invoiceId: invoice.id,
-          })
-        }
+      // VAT prefix check: if the VAT-number as filed starts with a country
+      // code, it should match the customer.country. The file carries the
+      // number's own either way, since that is where it is registered.
+      if (isoCountry && vatCountry !== cardCountry) {
+        findings.push({
+          level: 'warning',
+          code: 'COUNTRY_PREFIX_MISMATCH',
+          message:
+            `VAT-nr för "${customer.name}" har prefix ${vatCountry} men ` +
+            `kunden är registrerad i ${isoCountry}.`,
+          customerId: customer.id,
+          customerName: customer.name,
+          invoiceId: invoice?.id,
+        })
       }
 
       const validatedAt = customer.vat_number_validated_at
@@ -773,7 +1255,7 @@ export async function generatePeriodiskSammanstallning(
         ? (Date.now() - new Date(validatedAt).getTime()) / (1000 * 60 * 60 * 24) > 30
         : true
       if (!customer.vat_number_validated || stale) {
-        warnings.push({
+        findings.push({
           level: 'warning',
           code: 'VIES_UNVALIDATED',
           message:
@@ -785,64 +1267,113 @@ export async function generatePeriodiskSammanstallning(
       }
     }
 
-    bucketRow(
-      accumulators,
-      vatCountry || isoCountry || '??',
-      normalizedVat || '??',
-      customer.id,
-      customer.name,
-      bucket,
-      net,
-      blocking,
-    )
+    const acc = bucketRow(accumulators, vatCountry || '??', normalizedVat || '??', customer, bucket, net, chain)
+    cardPostings.push({ acc, bucket, chain, cardId: customer.id, findings, blocking })
   }
+
+  // A posting counts on its row when its booking chain does there
+  // (chainCounts, the rule the row's columns are booked by). One that does
+  // not, a booking its own storno or rättelse takes out, is no sale and
+  // leaves no row, so it raises nothing about its card and does not make the
+  // card one of the row's customers. A number that cannot be right is said
+  // once per card, however many sales it has: it is one thing to correct.
+  const numberSaid = new Set<string>()
+  for (const posting of cardPostings) {
+    if (!chainCounts(posting.acc.chainNets[posting.bucket].get(posting.chain) ?? 0)) continue
+    for (const finding of posting.findings) {
+      if (finding.code === 'INVALID_VAT_NUMBER') {
+        if (numberSaid.has(posting.cardId)) continue
+        numberSaid.add(posting.cardId)
+      }
+      warnings.push(finding)
+    }
+    if (posting.blocking) posting.acc.blocking = true
+    posting.acc.counted.add(posting.cardId)
+  }
+
+  return { accumulators, warnings, unattributed }
+}
+
+export async function generatePeriodiskSammanstallning(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: PsPeriodType,
+  year: number,
+  period: number,
+): Promise<PeriodiskSammanstallningReport> {
+  if (periodType !== 'monthly' && periodType !== 'quarterly') {
+    throw new Error(`Invalid PS periodType: ${periodType}`)
+  }
+  if (periodType === 'monthly' && (period < 1 || period > 12)) {
+    throw new Error(`Invalid monthly period: ${period}`)
+  }
+  if (periodType === 'quarterly' && (period < 1 || period > 4)) {
+    throw new Error(`Invalid quarterly period: ${period}`)
+  }
+
+  const { start, end } = calculatePeriodDates(periodType, year, period)
+  const ledger = await loadPsLedger(supabase, companyId, start, end)
+  const { accumulators, warnings, unattributed } = await fileUnderBuyers(supabase, companyId, ledger)
 
   warnings.push(...(await declaredUnattributedWarnings(supabase, companyId, start, end, ledger, unattributed)))
 
-  // Goods-sold-with-quarterly-period: blocking under SFL 35 kap. 2 §.
+  // Round and sort. A buyer whose sales in the period net to 0 kr (a sale and
+  // its kreditfaktura) keeps its row, with 0 in the columns that had sales:
+  // "Om det sammanlagda beloppet blir 0 kronor anger du 0" (Skatteverket,
+  // "Lämna periodisk sammanställning med filöverföring"). A booking that its
+  // own storno or rättelse takes out is no sale and leaves no row.
+  const rows: PsRow[] = []
+  for (const acc of accumulators.values()) {
+    const booked = {
+      services: chainsBooked(acc.chainNets.services),
+      goods: chainsBooked(acc.chainNets.goods),
+      triangulation: chainsBooked(acc.chainNets.triangulation),
+    }
+    if (!booked.services && !booked.goods && !booked.triangulation) {
+      if (acc.sawActivity) {
+        const names = Array.from(acc.cards.values(), (name) => `"${name}"`)
+        const [first] = acc.cards
+        warnings.push({
+          level: 'warning',
+          code: 'ZERO_NET_EXCLUDED',
+          message:
+            `${names.length > 1 ? `Kunderna ${LIST_SV.format(names)}` : `Kund ${names[0] ?? `"${acc.vatNumber}"`}`} ` +
+            'nettar till 0 kr för perioden genom storno eller rättelse (makulering), utan försäljning eller ' +
+            'kreditfaktura. Ingen rad i filen.',
+          customerId: first?.[0],
+          customerName: first?.[1],
+        })
+      }
+      continue
+    }
+    const customers = Array.from(acc.cards, ([id, name]) => ({ id, name })).filter((card) => acc.counted.has(card.id))
+    rows.push({
+      country: acc.country,
+      vatNumber: acc.vatNumber,
+      services: wholeKronor(acc.services),
+      goods: wholeKronor(acc.goods),
+      triangulation: wholeKronor(acc.triangulation),
+      booked,
+      customerId: customers[0]?.id ?? null,
+      customerName: customers[0]?.name ?? null,
+      customers,
+      hasBlockingIssue: acc.blocking,
+    })
+  }
+
+  // Goods-sold-with-quarterly-period: blocking under SFL 35 kap. 3 §.
   // Companies selling goods intra-EU must file PS monthly; a quarterly filing
-  // is structurally non-compliant and must not be exportable as CSV.
-  if (goodsLineSeen && periodType === 'quarterly') {
+  // is structurally non-compliant and must not be exportable as CSV. Asked of
+  // the columns the file writes (psColumnInFile), so a goods sale its own
+  // storno or rättelse takes out is no goods sale, while one with a
+  // kreditfaktura is (its 0 is in the file).
+  if (periodType === 'quarterly' && rows.some((row) => psColumnInFile(row, 'goods') || psColumnInFile(row, 'triangulation'))) {
     warnings.push({
       level: 'error',
       code: 'GOODS_SOLD_WITH_QUARTERLY_PERIOD',
       message:
         'Du har varuförsäljning i perioden. Periodisk sammanställning för varor ska ' +
-        'rapporteras månadsvis (35 kap. 2 § SFL). Byt period eller kontakta Skatteverket.',
-    })
-  }
-
-  // Round, drop zero rows, sort.
-  const rows: PsRow[] = []
-  for (const acc of accumulators.values()) {
-    const services = round(acc.services)
-    const goods = round(acc.goods)
-    const triangulation = round(acc.triangulation)
-    if (services === 0 && goods === 0 && triangulation === 0) {
-      // Emit a warning only if there was actual rörelse (a credit note nets
-      // services back to zero: final values are 0 but we saw activity).
-      if (acc.sawActivity) {
-        warnings.push({
-          level: 'warning',
-          code: 'ZERO_NET_EXCLUDED',
-          message:
-            `Kund "${acc.customerName ?? acc.vatNumber}" nettar till 0 kr för perioden ` +
-            '(kreditfaktura eller makulering tar ut originalet). Exkluderad från filen.',
-          customerId: acc.customerId ?? undefined,
-          customerName: acc.customerName ?? undefined,
-        })
-      }
-      continue
-    }
-    rows.push({
-      country: acc.country,
-      vatNumber: acc.vatNumber,
-      services,
-      goods,
-      triangulation,
-      customerId: acc.customerId,
-      customerName: acc.customerName,
-      hasBlockingIssue: acc.blocking,
+        'rapporteras månadsvis (35 kap. 3 § SFL). Byt period eller kontakta Skatteverket.',
     })
   }
 
@@ -882,35 +1413,50 @@ export async function generatePeriodiskSammanstallning(
   }
 }
 
+/**
+ * Adds a posting to the row it is filed on: the buyer's VAT number as the
+ * file writes it (psFileVatNumber), so customer cards that share one are one
+ * row with one sum per column, rounded once ("Varje VAT-nummer får bara
+ * förekomma en gång i den periodiska sammanställningen. Du ska för varje
+ * köpare ange det sammanlagda värdet [...]", Skatteverket, "Periodisk
+ * sammanställning för varor och tjänster"). A card without a country or a
+ * VAT number has no number to file under and keeps a row of its own.
+ */
 function bucketRow(
   map: Map<string, Accumulator>,
   country: string,
   vatNumber: string,
-  customerId: string | null,
-  customerName: string | null,
-  bucket: 'services' | 'goods' | 'triangulation',
+  customer: { id: string; name: string } | null,
+  bucket: PsBucket,
   amount: number,
-  blocking: boolean,
-): void {
-  const key = `${country}|${vatNumber}|${customerId ?? ''}`
+  /** The booking chain the posting belongs to (chainKey). */
+  chain: string,
+): Accumulator {
+  const key = country !== '??' && vatNumber !== '??'
+    ? `vat:${psFileVatNumber({ country, vatNumber })}`
+    : `card:${country}|${vatNumber}|${customer?.id ?? ''}`
   let acc = map.get(key)
   if (!acc) {
     acc = {
       country,
       vatNumber,
-      customerId,
-      customerName,
+      cards: new Map(),
+      counted: new Set(),
       services: 0,
       goods: 0,
       triangulation: 0,
       blocking: false,
       sawActivity: false,
+      chainNets: { services: new Map(), goods: new Map(), triangulation: new Map() },
     }
     map.set(key, acc)
   }
+  if (customer && !acc.cards.has(customer.id)) acc.cards.set(customer.id, customer.name)
   acc[bucket] += amount
+  const nets = acc.chainNets[bucket]
+  nets.set(chain, (nets.get(chain) ?? 0) + amount)
   if (amount !== 0) acc.sawActivity = true
-  if (blocking) acc.blocking = true
+  return acc
 }
 
 /**
@@ -938,7 +1484,7 @@ export function reconciliationWarnings(
     const missing = report.warnings.filter((w) => w.code === 'UNATTRIBUTED_EU_SALE' && w.ruta === ruta)
     const which = missing.length > 0
       ? ` Verifikat utan köparens VAT-nummer: ${missing.map((w) => `${w.voucher ?? w.journalEntryId} (${formatCurrency(w.amount ?? 0)})`).join(', ')}. ` +
-        'Registrera kundfakturan mot verifikatet, så redovisas försäljningen under köparen.'
+        'Välj köparen på verifikatet, så redovisas försäljningen under köparen.'
       : ' Kontrollera bokföringen på EU-försäljningskontona.'
     warnings.push({
       level: 'warning',

@@ -12,6 +12,7 @@ import { resolveRequestAppOrigin } from '@/lib/domains/trusted-app-origin'
 import { readClientProfileChoice, storeClientProfile } from '@/lib/company/client-profile'
 import { PROFILE_IDS } from '@/lib/modules/profiles'
 import { GRANTABLE_COMPANY_ROLES } from '@/lib/company/member-roles'
+import { toError } from '@/lib/errors/to-error'
 
 const InviteSchema = z.object({
   email: z.string().trim().toLowerCase().pipe(z.string().email('Ogiltig e-postadress.')),
@@ -243,11 +244,15 @@ export const POST = withRouteContext(
           invited_by: user.id,
           status: 'pending',
           expires_at: expiresAt.toISOString(),
+          // A link the inviter sends starts the invited person's 30 days over (lib/auth/invite-ttl.ts).
+          invitee_asked_for_link_at: null,
+          inviter_link_expired_at: null,
           role,
         })
         .eq('id', existingInvite.id)
 
       if (error) {
+        log.error('invitation reissue failed', toError(error))
         return NextResponse.json({ error: 'Kunde inte skapa inbjudan.' }, { status: 500 })
       }
     } else {
@@ -264,6 +269,7 @@ export const POST = withRouteContext(
         })
 
       if (error) {
+        log.error('invitation insert failed', toError(error))
         return NextResponse.json({ error: 'Kunde inte skapa inbjudan.' }, { status: 500 })
       }
     }

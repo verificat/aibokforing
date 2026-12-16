@@ -16,7 +16,7 @@ export const SE_IDEELL_FORENING: LegalFormProfile = {
   code: 'ideell_forening',
   label: 'Ideell förening',
   creationFlag: 'NEXT_PUBLIC_IDEELL_FORENING_ENABLED',
-  identity: { orgId: 'organisationsnummer' },
+  identity: { orgId: 'organisationsnummer', companyLaw: null },
   fiscalYear: { calendarOnly: false },
   bookkeeping: {
     defaultMethod: 'accrual',
@@ -39,6 +39,7 @@ export const SE_IDEELL_FORENING: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'INK3',
+    incomeReturnDependsOnIncome: true,
     booksCurrentTax: false,
     corporateTaxDispositions: false,
     arsredovisning: false,

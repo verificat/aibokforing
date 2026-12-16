@@ -6,7 +6,12 @@
  * Each run, in order:
  *   1. removes consent attempts nobody finished: a pending row whose attempt
  *      started more than an hour ago, unless a second signatory is still to
- *      sign (partially_authorised stays, however old);
+ *      sign (isCoSigning: it stays, however old). The bank is asked first
+ *      (askBankAboutAttempt): one signed there without the browser coming
+ *      back is kept and awaits its accounts, and one the bank cannot answer
+ *      about waits for a later run, up to UNANSWERED_ATTEMPT_MS. The consents
+ *      it names are ended with it: one left live holds a place at Connect
+ *      that no row names (dropAttempt in ./service.ts);
  *   2. marks connections whose consent has run out 'expired' (through
  *      persist_bank_sync_failure for synced rows) and sends the existing
  *      consent expiry mail, which is what the bank notices read to ask for a
@@ -40,12 +45,16 @@ import { mapWithConcurrency } from '@/lib/concurrency'
 import { getCompanyIdsWithCapability } from '@/lib/entitlements/has-capability'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import type { Logger } from '@/lib/logger'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { AIS_CONNECT_TIMEOUT_MS, AIS_SYNC_TIMEOUT_MS, getBankFeedConnect } from './connect'
 import { bankFeedPilotAdmits } from './door'
 import { CONSENT_EXPIRED_MESSAGE, runOpenPaymentsSync } from './feed'
 import { SYNC_DUE_AFTER_MS } from './lease'
+import { askBankAboutAttempt, dropAttempt, isCoSigning, type AbandonedAttempt, type AttemptAtBank } from './service'
 
 export const STALE_ATTEMPT_MS = 60 * 60 * 1000
+/** An attempt this old is removed even when the bank cannot say whether it was signed. */
+export const UNANSWERED_ATTEMPT_MS = 24 * 60 * 60 * 1000
 /** Banks synced in parallel; within one bank the connections go one at a time. */
 export const CRON_CONCURRENCY = 4
 /** The route's maxDuration (app/api/bank/open-payments/sync/cron/route.ts). */
@@ -80,6 +89,14 @@ const DAY_MS = 24 * 60 * 60 * 1000
 /** The renew deep link: Kopplingar opens Koppla banken in renew mode for this connection (use-bank-connect-resume.ts). */
 export function renewalDeepLink(baseUrl: string, connectionId: string): string {
   return `${baseUrl}/settings/connections?bank_connect=${encodeURIComponent(connectionId)}&renew=1`
+}
+
+/** Never synced first, then the oldest sync, then id: the order the cron works through its connections in. */
+function byOldestSyncFirst(a: CronConnection, b: CronConnection): number {
+  const synced = (row: CronConnection) => (row.last_synced_at ? new Date(row.last_synced_at).getTime() : Number.NEGATIVE_INFINITY)
+  const bySync = synced(a) - synced(b)
+  if (bySync !== 0 && !Number.isNaN(bySync)) return bySync
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0
 }
 
 /** Rows of one company at one bank are one connection lineage: a newer row is the renewal of an older one. */
@@ -136,6 +153,8 @@ interface CronConnection {
 export interface OpenPaymentsCronResult {
   connector: boolean
   staleAttemptsRemoved: number
+  /** Stale attempts the bank said were signed: kept, awaiting their accounts. */
+  signedAttemptsKept: number
   expired: number
   /** Renewal mails sent for consents inside their last RENEWAL_NOTICE_DAYS. */
   renewalNoticed: number
@@ -167,7 +186,7 @@ export async function runOpenPaymentsCron(
   const now = options.now ?? Date.now()
   const baseUrl = options.baseUrl ?? process.env.NEXT_PUBLIC_APP_URL ?? 'http://localhost:3000'
   const result: OpenPaymentsCronResult = {
-    connector: false, staleAttemptsRemoved: 0, expired: 0, renewalNoticed: 0, due: 0, synced: 0, failed: 0,
+    connector: false, staleAttemptsRemoved: 0, signedAttemptsKept: 0, expired: 0, renewalNoticed: 0, due: 0, synced: 0, failed: 0,
     skipped: { notAdmitted: 0, notEntitled: 0, noAccounts: 0, fresh: 0, leased: 0, notScheduled: 0, budget: 0 },
     caughtUp: 0,
     stuck: 0,
@@ -175,43 +194,67 @@ export async function runOpenPaymentsCron(
     windowEnriched: { yes: 0, no: 0, unknown: 0 },
   }
 
-  // 1. Abandoned attempts. Nothing points at their consent; the bank lets it lapse.
+  // 1. Abandoned attempts, each with the consents it names. Companies in
+  // parallel, one attempt at a time per company: each removal takes the
+  // company's lock, and fails while another holds it. One the budget did not
+  // reach waits for a later run.
+  const connect = getBankFeedConnect()
   const { data: pendingRows, error: pendingError } = await supabase
     .from('bank_connections')
-    .select('id, company_id, bic, bank_name, created_at, consent_attempt')
+    .select('id, company_id, user_id, bic, bank_name, affiliated_aspsp_id, psu_type, session_id, authorization_id, created_at, updated_at, consent_attempt')
     .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
     .eq('status', 'pending')
   if (pendingError) throw pendingError
-  const pending = (pendingRows ?? []) as Array<Pick<CronConnection, 'id' | 'company_id' | 'bic' | 'bank_name' | 'created_at' | 'consent_attempt'>>
+  const pending = (pendingRows ?? []) as Array<Pick<CronConnection, 'id' | 'company_id' | 'user_id' | 'bic' | 'bank_name' | 'created_at'> & AbandonedAttempt>
+  const startedAt = (row: (typeof pending)[number]) => new Date(row.consent_attempt?.started_at ?? row.created_at).getTime()
   const stale = pending
-    .filter((row) => row.consent_attempt?.state !== 'partially_authorised')
-    .filter((row) => new Date(row.consent_attempt?.started_at ?? row.created_at).getTime() < now - STALE_ATTEMPT_MS)
-    .map((row) => row.id)
-  if (stale.length > 0) {
-    const { data: removed, error: removeError } = await supabase
-      .from('bank_connections')
-      .delete()
-      .in('id', stale)
-      .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
-      .eq('status', 'pending')
-      .select('id')
-    if (removeError) log.error('open payments cron: stale attempts not removed', { message: removeError.message })
-    result.staleAttemptsRemoved = (removed ?? []).length
-  }
+    .filter((row) => !isCoSigning(row.consent_attempt))
+    .filter((row) => startedAt(row) < now - STALE_ATTEMPT_MS)
+  /** The stale ones that go on: not swept, so a renewal among them is still in flight below. */
+  const kept = new Set<string>()
+  const staleByCompany = new Map<string, typeof stale>()
+  for (const row of stale) staleByCompany.set(row.company_id, [...(staleByCompany.get(row.company_id) ?? []), row])
+  await mapWithConcurrency([...staleByCompany.values()], CRON_CONCURRENCY, async (attempts) => {
+    for (const row of attempts) {
+      if (Date.now() >= deadlineMs) return
+      const ctx = { supabase, companyId: row.company_id, userId: row.user_id, log }
+      // Without a connector key there is nobody to ask.
+      const asked: AttemptAtBank = connect ? await askBankAboutAttempt(ctx, row) : { state: 'unsigned', attempt: row }
+      if (asked.state === 'signed') result.signedAttemptsKept++
+      const waits = asked.state === 'unanswered' && startedAt(row) >= now - UNANSWERED_ATTEMPT_MS
+      if (asked.state === 'signed' || asked.state === 'partly_signed' || waits) {
+        kept.add(row.id)
+        continue
+      }
+      const abandoned = asked.state === 'unsigned' ? asked.attempt : row
+      if (abandoned && (await dropAttempt(ctx, connect, abandoned))) result.staleAttemptsRemoved++
+    }
+  })
 
-  const { data: rows, error } = await supabase
-    .from('bank_connections')
-    .select('id, company_id, user_id, bank_name, bic, status, session_id, consent_expires, last_synced_at, last_expiry_notification_at, sync_lease_until, created_at, accounts_data, consent_attempt')
-    .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
-    .in('status', ['active', 'error', 'pending_selection'])
-    .is('superseded_by', null)
-    .order('last_synced_at', { ascending: true, nullsFirst: true })
-  if (error) throw error
-  const connections = (rows ?? []) as CronConnection[]
+  // Every live connection: a single read stops at PostgREST's 1000 rows
+  // without an error, so it is read page by page. Paged on id, which never
+  // changes: last_synced_at moves whenever a connection syncs, and a sync
+  // landing between two pages would shift a row past the boundary. Then
+  // sorted oldest sync first, never synced before all, as the steps below
+  // expect.
+  const connections = (
+    await fetchAllRows<CronConnection>(
+      ({ from, to }) =>
+        supabase
+          .from('bank_connections')
+          .select('id, company_id, user_id, bank_name, bic, status, session_id, consent_expires, last_synced_at, last_expiry_notification_at, sync_lease_until, created_at, accounts_data, consent_attempt')
+          .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+          .in('status', ['active', 'error', 'pending_selection'])
+          .is('superseded_by', null)
+          .order('id', { ascending: true })
+          .range(from, to),
+      { dedupeBy: (row) => row.id },
+    )
+  ).sort(byOldestSyncFirst)
 
   // A renewal in flight: a younger row of the same company at the same bank,
   // signing (pending, swept ones excluded) or already live.
-  const swept = new Set(stale)
+  const swept = new Set(stale.map((row) => row.id).filter((id) => !kept.has(id)))
   const lineages = new Map<string, number[]>()
   for (const row of [...pending.filter((r) => !swept.has(r.id)), ...connections]) {
     const key = lineageKey(row)
@@ -270,7 +313,6 @@ export async function runOpenPaymentsCron(
   }
 
   // 3. Due syncs.
-  const connect = getBankFeedConnect()
   if (!connect) return result
   result.connector = true
   const syncable = live.filter((c) => c.status === 'active' || c.status === 'error')

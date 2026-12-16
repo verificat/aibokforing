@@ -6,6 +6,7 @@ import {
   fetchBokioUploads,
   fetchBokioVoucherIndex,
   downloadBokioUpload,
+  downloadBokioSalesDocumentPdf,
   type BokioVoucherRef,
 } from '@/lib/providers/bokio/attachments'
 import { FortnoxApiError } from '@/lib/providers/fortnox/client'
@@ -15,6 +16,7 @@ import {
   fetchFortnoxFinancialYears,
   fetchFortnoxInvoiceBookingVoucher,
   fetchFortnoxInvoicePreview,
+  fetchFortnoxSupplierInvoiceFileConnections,
   type FortnoxFileConnection,
   type FortnoxFinancialYear,
 } from '@/lib/providers/fortnox/attachments'
@@ -38,7 +40,8 @@ import {
   importProviderDocuments,
   ProviderConnectionRefusedError,
 } from '../lib/import-documents'
-import { ExecutionBudgetExceeded } from '@/lib/http/execution-budget'
+import { MAX_FAILED_SAMPLES } from '../lib/document-import-run'
+import { ExecutionBudgetExceeded, withExecutionDeadline } from '@/lib/http/execution-budget'
 import { dbError } from '@/lib/errors/db-error'
 
 // The Bokio client is constructed but never called directly (the attachments
@@ -65,6 +68,7 @@ vi.mock('@/lib/providers/bokio/attachments', () => ({
   fetchBokioUploads: vi.fn(),
   fetchBokioVoucherIndex: vi.fn(),
   downloadBokioUpload: vi.fn(),
+  downloadBokioSalesDocumentPdf: vi.fn(),
 }))
 vi.mock('@/lib/providers/fortnox/attachments', () => ({
   fetchFortnoxFinancialYears: vi.fn(),
@@ -110,6 +114,7 @@ const mockDeleteDocument = vi.mocked(deleteDocument)
 const mockInvoicesWithImportedCopy = vi.mocked(fetchInvoicesWithImportedCopy)
 const mockRecordImportedDelivery = vi.mocked(recordImportedInvoiceDelivery)
 const mockVismaInvoicePdf = vi.mocked(fetchVismaInvoicePdf)
+const mockBokioSalesDocumentPdf = vi.mocked(downloadBokioSalesDocumentPdf)
 
 const COMPANY = 'company-1'
 const USER = 'user-1'
@@ -117,13 +122,23 @@ const USER = 'user-1'
 /**
  * Supabase mock whose chained `.range()` (an offset page) or `.limit()` (a
  * keyset page) resolves to the rows for that table. Fewer rows than a page,
- * so a read ends at its first page.
+ * so a read ends at its first page. `.maybeSingle()` answers the row with
+ * the id asked for, read when it is asked.
  */
 function rangeMockSupabase(byTable: Record<string, unknown[]>): SupabaseClient {
   const builder = (table: string) => {
+    let id: unknown
     const node = {
       select: () => node,
-      eq: () => node,
+      eq: (column: string, value: unknown) => {
+        if (column === 'id') id = value
+        return node
+      },
+      maybeSingle: () =>
+        Promise.resolve({
+          data: (byTable[table] ?? []).find((row) => (row as { id?: unknown }).id === id) ?? null,
+          error: null,
+        }),
       gt: () => node,
       not: () => node,
       in: () => node,
@@ -150,6 +165,34 @@ function refusedByInsertPolicy(): Error {
     { code: '42501', message: 'new row violates row-level security policy for table "document_attachments"' },
     'Failed to create document record',
   )
+}
+
+/**
+ * What uploadDocument throws while an SIE import in the company holds the
+ * verifikat's fiscal year row: guard_sie_held_attachment's FOR SHARE NOWAIT
+ * gives up at once (55P03), the code kept by dbError, as production logged it.
+ */
+function refusedByHeldPeriodRow(): Error {
+  return dbError(
+    { code: '55P03', message: 'could not obtain lock on row in relation "fiscal_periods"' },
+    'Failed to create document record',
+  )
+}
+
+const UPLOAD_CONFLICT = { data: null, error: { message: 'BOKIO_UPLOAD_IDENTITY_CONFLICT', code: 'P0001' } }
+
+/**
+ * record_bokio_upload as the database runs it for an upload an earlier run
+ * recorded: that same document again is accepted while it is on a verifikat
+ * (refused as invalid once its link is gone), any other is refused.
+ */
+function keepsRecordedDocument(supabase: SupabaseClient, recordedDocumentId: string, opts: { unlinked?: boolean } = {}) {
+  vi.mocked(supabase.rpc).mockImplementation((async (_fn: string, args: { p_document_id: string }) =>
+    args.p_document_id !== recordedDocumentId
+      ? UPLOAD_CONFLICT
+      : opts.unlinked
+        ? { data: null, error: { message: 'BOKIO_UPLOAD_INVALID', code: 'P0001' } }
+        : { data: null, error: null }) as never)
 }
 
 beforeEach(() => {
@@ -304,6 +347,242 @@ describe('importProviderDocuments', () => {
     expect(mockDownload).toHaveBeenCalledTimes(1)
     expect(mockUpload).not.toHaveBeenCalled()
     expect(mockRecordDocumentArrival).not.toHaveBeenCalled()
+  })
+
+  describe('a Bokio upload an earlier run recorded against its file', () => {
+    const ARCHIVED = { id: 'earlier-doc', sha256_hash: 'sha-PDFBYTES', journal_entry_id: 'je-1', upload_source: 'api' }
+    const rateLimited = () => new BokioApiError('Bokio API error: 429 Too Many Requests', 429, '')
+
+    function wireRecorded(
+      opts: { existing?: ExistingAttachment[]; periods?: PeriodFixture[]; vouchers?: typeof GNUBOK_VOUCHERS } = {},
+    ) {
+      mockFetchUploads.mockResolvedValue([UPLOAD] as never)
+      mockFetchVoucherIndex.mockResolvedValue(new Map([['bokio-je-1', VOUCHER_REF]]))
+      mockDownload.mockResolvedValue({ bytes: bytesOf('PDFBYTES'), contentType: 'application/pdf' })
+      mockArchivedForOwnEntry.mockResolvedValue(true)
+      return rangeMockSupabase({
+        fiscal_periods: opts.periods ?? PERIODS,
+        journal_entries: opts.vouchers ?? GNUBOK_VOUCHERS,
+        document_attachments: opts.existing ?? [ARCHIVED],
+        migration_source_records: [{ id: 'record-1', source_id: 'up-1', target_id: 'earlier-doc' }],
+      })
+    }
+
+    it('is already there on a re-run while Bokio rate-limits downloads, not a file that could not be fetched', async () => {
+      const supabase = wireRecorded()
+      mockDownload.mockRejectedValue(rateLimited())
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+      expect(result).toMatchObject({ scanned: 1, linked: 0, skipped: 1, failed: 0, failedSamples: [] })
+      expect(mockDownload).not.toHaveBeenCalled()
+      expect(mockUpload).not.toHaveBeenCalled()
+      // Still told to the database: a supplier invoice that came in since
+      // gets its document from the same record.
+      expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
+        p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'earlier-doc',
+      })
+    })
+
+    it('counts as already there in the dry run, not as a file to fetch', async () => {
+      const supabase = wireRecorded()
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1', dryRun: true })
+
+      expect(result).toMatchObject({ scanned: 1, linked: 0, skipped: 1 })
+      expect(supabase.rpc).not.toHaveBeenCalled()
+    })
+
+    it('is already there in a year locked since, without a download', async () => {
+      const supabase = wireRecorded({ periods: [{ ...PERIODS[0], is_closed: true }] })
+      mockDownload.mockRejectedValue(rateLimited())
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+      expect(result).toMatchObject({ skipped: 1, locked: 0, failed: 0 })
+      expect(mockDownload).not.toHaveBeenCalled()
+    })
+
+    it('is fetched for the live verifikat when the recorded file sits on its reversed copy', async () => {
+      const reversedCopy = { ...GNUBOK_VOUCHERS[0], id: 'je-reversed', status: 'reversed' }
+      const supabase = wireRecorded({
+        existing: [{ ...ARCHIVED, journal_entry_id: 'je-reversed' }],
+        vouchers: [reversedCopy, ...GNUBOK_VOUCHERS],
+      })
+      // The database keeps an upload's first document and refuses the new one.
+      keepsRecordedDocument(supabase, 'earlier-doc')
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+      expect(result).toMatchObject({ linked: 1, skipped: 0, failed: 0 })
+      expect(mockDownload).toHaveBeenCalledTimes(1)
+      expect(mockUpload.mock.calls[0][4]).toMatchObject({ journal_entry_id: 'je-1' })
+    })
+
+    it('is already there when a re-sync left the record on the reversed copy and the live one holds the same file', async () => {
+      const reversedCopy = { ...GNUBOK_VOUCHERS[0], id: 'je-reversed', status: 'reversed' }
+      const supabase = wireRecorded({
+        existing: [{ ...ARCHIVED, journal_entry_id: 'je-reversed' }, { ...ARCHIVED, id: 'live-doc' }],
+        vouchers: [reversedCopy, ...GNUBOK_VOUCHERS],
+      })
+      keepsRecordedDocument(supabase, 'earlier-doc')
+      mockDownload.mockRejectedValue(rateLimited())
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+      expect(result).toMatchObject({ linked: 0, skipped: 1, failed: 0, failedSamples: [] })
+      expect(mockDownload).not.toHaveBeenCalled()
+    })
+
+    it('is fetched when the recorded file is gone, and a failed download still counts as failed', async () => {
+      const supabase = wireRecorded({ existing: [] })
+      mockDownload.mockRejectedValue(rateLimited())
+
+      const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+      expect(result).toMatchObject({ linked: 0, skipped: 0, failed: 1 })
+      expect(result.failedSamples).toEqual([
+        { uploadId: 'up-1', kind: 'voucher', label: 'V33', date: '2021-03-01', journalEntryId: 'je-1' },
+      ])
+    })
+
+    // Bokio moves an upload onto the verifikat that corrects the one it was
+    // first on, and a storno correction carries the first file onto its
+    // correction. The record keeps naming that first document, which stays
+    // where it is, and the database refuses any other document for it.
+    describe('listed on another verifikat than the one its recorded file is on', () => {
+      const onFirstVerifikat = { ...ARCHIVED, journal_entry_id: 'je-first' }
+
+      it('is archived on this verifikat too and counts as linked, not failed', async () => {
+        const supabase = wireRecorded({ existing: [onFirstVerifikat] })
+        keepsRecordedDocument(supabase, 'earlier-doc')
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ linked: 1, skipped: 0, failed: 0, failedSamples: [] })
+        expect(mockUpload).toHaveBeenCalledTimes(1)
+        expect(mockUpload.mock.calls[0][4]).toMatchObject({ journal_entry_id: 'je-1', idempotency_key: 'je-1' })
+        // Recorded as its first document again: the record stays as it is.
+        expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
+          p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'earlier-doc',
+        })
+        // How it came in is still kept for the new copy.
+        expect(mockRecordDocumentArrival).toHaveBeenCalledTimes(1)
+        expect(mockRecordDocumentArrival.mock.calls[0][1]).toMatchObject({
+          documentId: 'doc-1',
+          sourceMeta: { provider: 'bokio', provider_attachment_id: 'up-1', journal_entry_id: 'je-1' },
+        })
+      })
+
+      it('is archived on the live copy when a storno correction carries the recorded file and the migration ran again', async () => {
+        // The reversed copy holds no file: the correction (no source ref) has it.
+        const reversedCopy = { ...GNUBOK_VOUCHERS[0], id: 'je-reversed', status: 'reversed' }
+        const supabase = wireRecorded({
+          existing: [{ ...ARCHIVED, journal_entry_id: 'je-correction' }],
+          vouchers: [reversedCopy, ...GNUBOK_VOUCHERS],
+        })
+        keepsRecordedDocument(supabase, 'earlier-doc')
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ linked: 1, failed: 0 })
+        expect(mockUpload.mock.calls[0][4]).toMatchObject({ journal_entry_id: 'je-1' })
+      })
+
+      it('is already there on the next run, without a download or a failure', async () => {
+        const supabase = wireRecorded({
+          existing: [onFirstVerifikat, { ...ARCHIVED, id: 'copy-here', journal_entry_id: 'je-1' }],
+        })
+        keepsRecordedDocument(supabase, 'earlier-doc')
+        mockDownload.mockRejectedValue(rateLimited())
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ linked: 0, skipped: 1, failed: 0, failedSamples: [] })
+        expect(mockDownload).not.toHaveBeenCalled()
+        expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
+          p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'earlier-doc',
+        })
+      })
+
+      it('is already there in a year locked since, not reported as locked', async () => {
+        const supabase = wireRecorded({
+          existing: [onFirstVerifikat, { ...ARCHIVED, id: 'copy-here', journal_entry_id: 'je-1' }],
+          periods: [{ ...PERIODS[0], is_closed: true }],
+        })
+        keepsRecordedDocument(supabase, 'earlier-doc')
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ skipped: 1, locked: 0, failed: 0 })
+        expect(mockDownload).not.toHaveBeenCalled()
+      })
+
+      // A reset or undone year, or a duplicate taken off its verifikat, leaves
+      // the recorded document without a link; its record stays.
+      describe('when the recorded file has left its verifikat', () => {
+        const unlinked = { ...ARCHIVED, journal_entry_id: null }
+
+        it('is archived on this verifikat and counts as linked, not failed', async () => {
+          const supabase = wireRecorded({ existing: [unlinked] })
+          keepsRecordedDocument(supabase, 'earlier-doc', { unlinked: true })
+
+          const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+          expect(result).toMatchObject({ linked: 1, failed: 0, failedSamples: [] })
+          expect(mockUpload.mock.calls[0][4]).toMatchObject({ journal_entry_id: 'je-1' })
+          // Not the unlinked document: the database would refuse it as invalid.
+          expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
+            p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'doc-1',
+          })
+          expect(mockRecordDocumentArrival).toHaveBeenCalledTimes(1)
+        })
+
+        it('is already there on the next run, without a download or a failure', async () => {
+          const supabase = wireRecorded({ existing: [unlinked, { ...ARCHIVED, id: 'copy-here', journal_entry_id: 'je-1' }] })
+          keepsRecordedDocument(supabase, 'earlier-doc', { unlinked: true })
+          mockDownload.mockRejectedValue(rateLimited())
+
+          const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+          expect(result).toMatchObject({ linked: 0, skipped: 1, failed: 0 })
+          expect(mockDownload).not.toHaveBeenCalled()
+        })
+
+        it('still counts as failed when it held other content', async () => {
+          const supabase = wireRecorded({ existing: [{ ...unlinked, sha256_hash: 'sha-OTHER-CONTENT' }] })
+          keepsRecordedDocument(supabase, 'earlier-doc', { unlinked: true })
+
+          const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+          expect(result).toMatchObject({ linked: 0, failed: 1 })
+        })
+      })
+
+      it('still counts as failed when the recorded file holds other content', async () => {
+        const supabase = wireRecorded({ existing: [{ ...onFirstVerifikat, sha256_hash: 'sha-OTHER-CONTENT' }] })
+        keepsRecordedDocument(supabase, 'earlier-doc')
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ linked: 0, failed: 1 })
+        expect(mockRecordDocumentArrival).not.toHaveBeenCalled()
+      })
+
+      it('still counts as failed when the database holds a record this run did not read', async () => {
+        // The same file sits on another verifikat, but the listing knew of no
+        // record for the upload: nothing tells which document the database keeps.
+        const supabase = wireBokio({ existingAttachments: [onFirstVerifikat] })
+        vi.mocked(supabase.rpc).mockResolvedValue(UPLOAD_CONFLICT as never)
+
+        const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
+
+        expect(result).toMatchObject({ linked: 0, failed: 1 })
+        expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
+          p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'doc-1',
+        })
+      })
+    })
   })
 
   it('still archives content already attached to a DIFFERENT verifikat (same contract, several vouchers)', async () => {
@@ -1105,6 +1384,24 @@ describe('importProviderDocuments', () => {
 
       expect(result).toMatchObject({ scanned: 3, linked: 2, failed: 1 })
       expect(mockResolveConsent).toHaveBeenCalledTimes(1)
+      // Named by the verifikat it was meant for, so the page can say which.
+      expect(result.failedSamples).toEqual([
+        { uploadId: expect.any(String), kind: 'voucher', label: 'A12', date: '2021-03-01', journalEntryId: 'je-1' },
+      ])
+    })
+
+    it('names no more failed files than the cap, while the count goes on', async () => {
+      const many: FortnoxFileConnection[] = Array.from({ length: MAX_FAILED_SAMPLES + 3 }, (_, i) => ({
+        ...FORTNOX_CONNECTION,
+        fileId: `f-${String(i).padStart(4, '0')}`,
+      }))
+      const supabase = wireFortnox({ connections: many })
+      mockDownloadFortnoxArchiveFile.mockRejectedValue(new FortnoxApiError('not found', 404))
+
+      const result = await run(supabase)
+
+      expect(result.failed).toBe(MAX_FAILED_SAMPLES + 3)
+      expect(result.failedSamples).toHaveLength(MAX_FAILED_SAMPLES)
     })
 
     it('stops at a Bokio token the provider refuses: it cannot be refreshed', async () => {
@@ -1368,12 +1665,12 @@ describe('importProviderDocuments', () => {
     // The run before the re-run recorded each Bokio upload against the file
     // it put on the first copy, and record_bokio_upload keeps that document:
     // the live copy's document for the same upload is refused as a conflict
-    // (#51). The file is on the live verifikat by then, so it is not a failure.
+    // (#51). The file is on the live verifikat by then, so the upload is
+    // recorded as the first copy's document again and nothing failed.
     describe('a Bokio upload recorded against its file on the reversed copy (#51)', () => {
       const bokioLive = { ...liveCopy, source_voucher_series: 'V', source_voucher_number: 33 }
       const bokioFirstCopy = { ...bokioLive, id: 'je-first-copy', status: 'reversed' }
       const onFirstCopy = { id: 'earlier-run', sha256_hash: 'sha-PDFBYTES', journal_entry_id: 'je-first-copy', upload_source: 'api' }
-      const conflict = { data: null, error: { message: 'BOKIO_UPLOAD_IDENTITY_CONFLICT', code: 'P0001' } }
 
       function wireBokioResync(existingAttachments: ExistingAttachment[]) {
         mockFetchUploads.mockResolvedValue([UPLOAD] as never)
@@ -1384,19 +1681,22 @@ describe('importProviderDocuments', () => {
           fiscal_periods: PERIODS,
           journal_entries: [bokioFirstCopy, bokioLive],
           document_attachments: existingAttachments,
+          // What the run before the re-run recorded: the file on the first copy.
+          migration_source_records: [{ id: 'record-1', source_id: 'up-1', target_id: 'earlier-run' }],
         })
       }
 
       it('links the file to the live copy and counts it linked, not failed', async () => {
         const supabase = wireBokioResync([onFirstCopy])
-        vi.mocked(supabase.rpc).mockResolvedValue(conflict as never)
+        keepsRecordedDocument(supabase, 'earlier-run')
 
         const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
 
         expect(result).toMatchObject({ provider: 'bokio', linked: 1, skipped: 0, failed: 0 })
         expect(mockUpload.mock.calls[0][4]).toMatchObject({ journal_entry_id: 'je-live' })
+        // Recorded as the document on the first copy again, which the database keeps.
         expect(supabase.rpc).toHaveBeenCalledWith('record_bokio_upload', {
-          p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'doc-1',
+          p_company_id: COMPANY, p_consent_id: 'c1', p_upload_id: 'up-1', p_document_id: 'earlier-run',
         })
         expect(mockRecordDocumentArrival).toHaveBeenCalledTimes(1)
       })
@@ -1406,7 +1706,7 @@ describe('importProviderDocuments', () => {
           onFirstCopy,
           { id: 'live-doc', sha256_hash: 'sha-PDFBYTES', journal_entry_id: 'je-live', upload_source: 'api' },
         ])
-        vi.mocked(supabase.rpc).mockResolvedValue(conflict as never)
+        keepsRecordedDocument(supabase, 'earlier-run')
 
         const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
 
@@ -1414,11 +1714,11 @@ describe('importProviderDocuments', () => {
         expect(mockUpload).not.toHaveBeenCalled()
       })
 
-      it('still counts a conflict as failed when no reversed copy holds the same file', async () => {
+      it('still counts a conflict as failed when the recorded file holds other content', async () => {
         const supabase = wireBokioResync([
           { ...onFirstCopy, sha256_hash: 'sha-OTHER-CONTENT' },
         ])
-        vi.mocked(supabase.rpc).mockResolvedValue(conflict as never)
+        keepsRecordedDocument(supabase, 'earlier-run')
 
         const result = await importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1' })
 
@@ -1892,6 +2192,117 @@ describe('importProviderDocuments', () => {
         expect(result.companyContextRefused).toBeUndefined()
       })
     })
+
+    describe('an SIE import in the company holds the verifikat\'s year for a moment (55P03)', () => {
+      // Distinct bytes per file, so no file is skipped as already archived.
+      const wireThreeFiles = () => {
+        const supabase = wireFortnox({ connections: THREE_CONNECTIONS })
+        mockDownloadFortnoxArchiveFile.mockImplementation(async (_client, _token, id) => ({
+          bytes: bytesOf('PDF-' + id),
+          contentType: 'application/pdf',
+        }))
+        return supabase
+      }
+      const sweep = (supabase: SupabaseClient, cursor: string | null = null) =>
+        importProviderDocuments({ supabase, companyId: COMPANY, userId: USER, consentId: 'c1', cursor, timeBudgetMs: 10 * 60_000 })
+
+      beforeEach(() => {
+        vi.useFakeTimers()
+      })
+      afterEach(() => {
+        vi.useRealTimers()
+      })
+
+      it('writes the file once the lock frees, instead of counting it failed', async () => {
+        const supabase = wireThreeFiles()
+        mockUpload
+          .mockResolvedValueOnce({ id: 'doc-a' } as never)
+          .mockRejectedValueOnce(refusedByHeldPeriodRow())
+          .mockRejectedValueOnce(refusedByHeldPeriodRow())
+          .mockResolvedValueOnce({ id: 'doc-b' } as never)
+          .mockResolvedValueOnce({ id: 'doc-c' } as never)
+
+        const running = sweep(supabase)
+        await vi.runAllTimersAsync()
+        const result = await running
+
+        expect(result).toMatchObject({ scanned: 3, linked: 3, failed: 0, partial: false, nextCursor: null })
+        expect(result.failedSamples).toEqual([])
+        // file-b's bytes are fetched once and written on the third try.
+        expect(mockDownloadFortnoxArchiveFile).toHaveBeenCalledTimes(3)
+        expect(mockUpload).toHaveBeenCalledTimes(5)
+        expect(mockUpload.mock.calls.map((call) => (call[3] as { name: string }).name)).toEqual([
+          'a.pdf',
+          'b.pdf',
+          'b.pdf',
+          'b.pdf',
+          'c.pdf',
+        ])
+      })
+
+      it('counts the file failed after a bounded number of tries when the lock never frees, and carries on', async () => {
+        const supabase = wireThreeFiles()
+        mockUpload.mockImplementation((async (_supabase: unknown, _user: unknown, _company: unknown, file: { name: string }) => {
+          if (file.name === 'b.pdf') throw refusedByHeldPeriodRow()
+          return { id: 'doc-' + file.name }
+        }) as never)
+
+        const running = sweep(supabase)
+        await vi.runAllTimersAsync()
+        const result = await running
+
+        expect(result).toMatchObject({ scanned: 3, linked: 2, failed: 1, partial: false, nextCursor: null })
+        expect(result.failedSamples).toEqual([expect.objectContaining({ uploadId: 'file-b', kind: 'voucher', journalEntryId: 'je-1' })])
+        // One write and five more after waits: never an endless wait on one file.
+        expect(mockUpload.mock.calls.filter((call) => (call[3] as { name: string }).name === 'b.pdf')).toHaveLength(6)
+      })
+
+      it('writes nothing after the wait when the import that held the year reversed the verifikat', async () => {
+        // A re-sync's lock: when it lets go, je-1 is the reversed copy, and
+        // a file on it could never be moved to the live one.
+        const entry = { id: 'je-1', fiscal_period_id: 'fp-2021', entry_date: '2021-03-01', source_voucher_series: 'A', source_voucher_number: 12, status: 'posted' }
+        const supabase = wireFortnox({ connections: THREE_CONNECTIONS, vouchers: [entry] })
+        mockDownloadFortnoxArchiveFile.mockImplementation(async (_client, _token, id) => ({
+          bytes: bytesOf('PDF-' + id),
+          contentType: 'application/pdf',
+        }))
+        mockUpload.mockImplementation((async (_supabase: unknown, _user: unknown, _company: unknown, file: { name: string }) => {
+          if (file.name === 'b.pdf') {
+            entry.status = 'reversed'
+            throw refusedByHeldPeriodRow()
+          }
+          return { id: 'doc-' + file.name }
+        }) as never)
+
+        const running = sweep(supabase)
+        await vi.runAllTimersAsync()
+        const result = await running
+
+        expect(result.failedSamples).toEqual([expect.objectContaining({ uploadId: 'file-b', journalEntryId: 'je-1' })])
+        expect(mockUpload.mock.calls.filter((call) => (call[3] as { name: string }).name === 'b.pdf')).toHaveLength(1)
+      })
+
+      it('leaves the file next in line when the wait does not fit the hard stop, and the next slice attaches it', async () => {
+        const supabase = wireThreeFiles()
+        mockUpload
+          .mockResolvedValueOnce({ id: 'doc-a' } as never)
+          .mockRejectedValueOnce(refusedByHeldPeriodRow())
+
+        // Half a second to the server's hard stop: no room for the first wait.
+        const cut = await withExecutionDeadline(Date.now() + 500, 'underlag-test', () => sweep(supabase))
+
+        expect(cut).toMatchObject({ scanned: 1, linked: 1, failed: 0, partial: true, nextCursor: 'file-a' })
+        expect(cut.failedSamples).toEqual([])
+
+        mockUpload.mockImplementation((async (_supabase: unknown, _user: unknown, _company: unknown, file: { name: string }) => ({
+          id: 'doc-' + file.name,
+        })) as never)
+        const next = await sweep(supabase, cut.nextCursor)
+
+        expect(next).toMatchObject({ scanned: 2, linked: 2, failed: 0, partial: false, nextCursor: null })
+        expect(mockUpload.mock.calls.map((call) => (call[3] as { name: string }).name)).toEqual(['a.pdf', 'b.pdf', 'b.pdf', 'c.pdf'])
+      })
+    })
   })
 })
 
@@ -1901,6 +2312,8 @@ describe('Fortnox customer invoice copies (#165)', () => {
     status: string
     journal_entry_id: string | null
     invoice_number?: string
+    total?: number
+    credited_invoice_id?: string | null
   }
 
   /**
@@ -1915,11 +2328,14 @@ describe('Fortnox customer invoice copies (#165)', () => {
       documentNumbers?: Record<string, string>
       existingAttachments?: ExistingAttachment[]
       anchorRefused?: boolean
+      /** The first tries of the anchoring update meet a held fiscal year row (55P03). */
+      anchorLockedTries?: number
       /** The stored customer_invoice_copy_refusals value, as an earlier run left it. */
       copyRefusals?: unknown
     } = {},
   ) {
     const anchors: { id: string; values: Record<string, unknown> }[] = []
+    let lockedTriesLeft = opts.anchorLockedTries ?? 0
     // extension_data, the one key this import reads and writes.
     const kept: { value: unknown; writes: number } = { value: opts.copyRefusals ?? null, writes: 0 }
     const supabase = {
@@ -1975,6 +2391,13 @@ describe('Fortnox customer invoice copies (#165)', () => {
             select: (): unknown => {
               if (!updating) return node
               if (opts.anchorRefused) return Promise.resolve({ data: null, error: { message: 'period is locked' } })
+              if (lockedTriesLeft > 0) {
+                lockedTriesLeft--
+                return Promise.resolve({
+                  data: null,
+                  error: { code: '55P03', message: 'could not obtain lock on row in relation "fiscal_periods"' },
+                })
+              }
               anchors.push({ id: documentId, values: updating })
               return Promise.resolve({ data: [{ id: documentId }], error: null })
             },
@@ -2169,6 +2592,61 @@ describe('Fortnox customer invoice copies (#165)', () => {
     })
   })
 
+  // An ordinary Fortnox connect asks for neither Arkiv nor Koppla fil (only
+  // the underlag reconnect does), so Fortnox refuses the voucher files. The
+  // copies need only the invoice scope: they used to wait for that reconnect.
+  describe('a connection without Arkiv and Koppla fil', () => {
+    const scopeRefusal = () =>
+      new FortnoxApiError(
+        'bad request',
+        400,
+        JSON.stringify({ ErrorInformation: { error: 1, message: 'Har inte behörighet för scope.', code: 2000663 } }),
+      )
+
+    it('brings the copies and reports the files on the verifikat it held back', async () => {
+      const { supabase, anchors } = withCustomerInvoices(wireCustomerInvoices(), [PAID])
+      mockFetchFortnoxFileConnections.mockRejectedValue(scopeRefusal())
+
+      const result = await run(supabase)
+
+      expect(result).toMatchObject({ total: 1, scanned: 1, linked: 1, failed: 0, partial: false })
+      expect(result.customerInvoicePdfs).toMatchObject({ scanned: 1, linked: 1 })
+      expect(anchors).toHaveLength(1)
+      expect(result.unreachableSources).toEqual([
+        { source: 'voucher_files', scope: 'connectfile', reason: 'permission', providerMessage: 'Har inte behörighet för scope.' },
+      ])
+      // The supplier-invoice files are Koppla fil too: not asked, not reported twice.
+      expect(vi.mocked(fetchFortnoxSupplierInvoiceFileConnections)).not.toHaveBeenCalled()
+    })
+
+    it('counts the copies in the dry run, with the same note', async () => {
+      const { supabase } = withCustomerInvoices(wireCustomerInvoices(), [PAID])
+      mockFetchFortnoxFileConnections.mockRejectedValue(scopeRefusal())
+
+      const result = await run(supabase, true)
+
+      expect(result).toMatchObject({ dryRun: true, total: 1, scanned: 1 })
+      expect(result.unreachableSources).toEqual([expect.objectContaining({ source: 'voucher_files', reason: 'permission' })])
+      expect(mockUpload).not.toHaveBeenCalled()
+    })
+
+    it('still asks for the reconnect when the migration brought no invoice to copy', async () => {
+      const { supabase } = withCustomerInvoices(wireCustomerInvoices(), [])
+      mockFetchFortnoxFileConnections.mockRejectedValue(scopeRefusal())
+
+      await expect(run(supabase)).rejects.toBeInstanceOf(FortnoxDocumentScopesRequiredError)
+      expect(mockUpload).not.toHaveBeenCalled()
+    })
+
+    it('still stops at a voucher listing that fails for another reason', async () => {
+      const { supabase } = withCustomerInvoices(wireCustomerInvoices(), [PAID])
+      mockFetchFortnoxFileConnections.mockRejectedValue(new FortnoxApiError('unavailable', 503))
+
+      await expect(run(supabase)).rejects.toMatchObject({ statusCode: 503 })
+      expect(mockInvoicePreview).not.toHaveBeenCalled()
+    })
+  })
+
   it('reports a verifikat in a locked year as locked, without downloading', async () => {
     const { supabase } = withCustomerInvoices(
       wireCustomerInvoices([ENTRY_B7], [{ ...PERIODS[0], locked_at: '2021-04-01T00:00:00Z' }]),
@@ -2229,6 +2707,10 @@ describe('Fortnox customer invoice copies (#165)', () => {
     expect(mockDeleteDocument).toHaveBeenCalledWith(supabase, COMPANY, 'doc-1')
     expect(result.customerInvoicePdfs).toMatchObject({ failed: 1, linked: 0 })
     expect(anchors).toEqual([])
+    // Named by its invoice number, with the verifikat that booked it.
+    expect(result.failedSamples).toEqual([
+      { uploadId: expect.any(String), kind: 'customer_invoice', label: '1001', date: '2021-03-05', journalEntryId: 'je-b7' },
+    ])
   })
 
   it('keeps a held copy on the invoice when the verifikat link is refused', async () => {
@@ -2238,6 +2720,22 @@ describe('Fortnox customer invoice copies (#165)', () => {
 
     expect(result.customerInvoicePdfs).toMatchObject({ linked: 0, invoiceOnly: 1, failed: 0 })
     expect(mockDeleteDocument).not.toHaveBeenCalled()
+  })
+
+  it('anchors the copy on its verifikat once a held fiscal year row frees, instead of leaving it on the invoice for good', async () => {
+    vi.useFakeTimers()
+    try {
+      const { supabase, anchors } = withCustomerInvoices(wireCustomerInvoices(), [PAID], { anchorLockedTries: 2 })
+
+      const running = run(supabase)
+      await vi.runAllTimersAsync()
+      const result = await running
+
+      expect(result.customerInvoicePdfs).toMatchObject({ linked: 1, invoiceOnly: 0, failed: 0 })
+      expect(anchors).toEqual([expect.objectContaining({ id: 'doc-1', values: expect.objectContaining({ journal_entry_id: 'je-b7' }) })])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('stores nothing when Fortnox answers with something other than a PDF', async () => {
@@ -2329,6 +2827,10 @@ describe('Fortnox customer invoice copies (#165)', () => {
       expect(mockInvoiceBookingVoucher).not.toHaveBeenCalled()
       expect(result).toMatchObject({ failed: 1, linked: 0 })
       expect(result.customerInvoicePdfs).toMatchObject({ scanned: 1, failed: 1, refused: 1 })
+      // Named as one Fortnox will not hand out: asking again does not bring it.
+      expect(result.failedSamples).toEqual([
+        { uploadId: expect.any(String), kind: 'customer_invoice', label: '1001', date: '2021-03-05', journalEntryId: 'je-b7', refused: true },
+      ])
       expect(kept.writes).toBe(0)
       expect(errorSpy).not.toHaveBeenCalled()
     })
@@ -2566,6 +3068,208 @@ describe('Fortnox customer invoice copies (#165)', () => {
 
       expect(error).toBeInstanceOf(ProviderConnectionRefusedError)
       expect(error).toMatchObject({ provider: 'visma', code: 'PROVIDER_AUTH_EXPIRED' })
+    })
+  })
+
+  describe('from a Bokio connection', () => {
+    // Bokio keys an invoice and a credit note by its own id: the source
+    // record holds it, the printed number is the invoice's own.
+    const BOKIO_PAID: ImportedInvoiceRow = { id: 'inv-1', status: 'paid', journal_entry_id: 'je-b7', invoice_number: '1042', total: 12500 }
+    const BOKIO_CREDIT: ImportedInvoiceRow = {
+      id: 'inv-2', status: 'credited', journal_entry_id: null, invoice_number: '1043', total: -2500, credited_invoice_id: 'inv-1',
+    }
+    // An imported credit note the pairing pass could not link: its total says what it is.
+    const BOKIO_UNPAIRED_CREDIT: ImportedInvoiceRow = { id: 'inv-3', status: 'credited', journal_entry_id: null, invoice_number: '1044', total: -900 }
+    const BOKIO_IDS = { 'inv-1': 'bokio-inv-guid', 'inv-2': 'bokio-cn-guid', 'inv-3': 'bokio-cn-guid-2' }
+    /** The connection's account key: its organisation number, as the migration keys it. */
+    const BOKIO_ACCOUNT = '5591234567'
+
+    /**
+     * The Bokio wiring (one upload on V33) plus the migration's records, and
+     * the kept refusals (customer_invoice_copy_refusals) an earlier run left.
+     */
+    function wireBokioCopyStore(invoices: ImportedInvoiceRow[], copyRefusals?: unknown) {
+      wireBokio()
+      mockResolveConsent.mockResolvedValue({
+        consent: { provider: 'bokio', org_number: '559123-4567' },
+        accessToken: 'bokio-token',
+        providerCompanyId: 'bokio-co',
+      } as never)
+      return withCustomerInvoices(
+        rangeMockSupabase({ fiscal_periods: PERIODS, journal_entries: [...GNUBOK_VOUCHERS, ENTRY_B7], document_attachments: [] }),
+        invoices,
+        { documentNumbers: BOKIO_IDS, copyRefusals },
+      )
+    }
+
+    function wireBokioCopies(invoices: ImportedInvoiceRow[]): SupabaseClient {
+      return wireBokioCopyStore(invoices).supabase
+    }
+
+    beforeEach(() => {
+      mockBokioSalesDocumentPdf.mockResolvedValue({ bytes: bytesOf('BOKIO-PDF'), contentType: 'application/pdf' })
+    })
+
+    it("archives Bokio's PDF on the invoice and the verifikat the migration linked, beside the uploads", async () => {
+      const result = await run(wireBokioCopies([BOKIO_PAID]))
+
+      expect(result.customerInvoicePdfs).toEqual({ scanned: 1, linked: 1, invoiceOnly: 0, skipped: 0, locked: 0, failed: 0, refused: 0 })
+      expect(mockBokioSalesDocumentPdf).toHaveBeenCalledWith(expect.anything(), 'bokio-token', 'bokio-co', 'bokio-inv-guid', false)
+      expect(mockRecordImportedDelivery).toHaveBeenCalledWith({
+        companyId: COMPANY,
+        userId: USER,
+        invoiceId: 'inv-1',
+        provider: 'bokio',
+        providerMessageId: 'invoice:1042:inv-1',
+        documentId: 'doc-1',
+      })
+      const names = mockUpload.mock.calls.map(([, , , file]) => (file as { name: string }).name)
+      expect(names).toEqual(expect.arrayContaining(['Faktura 1042.pdf', 'Kvitto.pdf']))
+      // The upload still lands on its own verifikat.
+      expect(mockDownload).toHaveBeenCalledWith(expect.anything(), 'bokio-token', 'bokio-co', 'up-1')
+      expect(result.linked).toBe(2)
+    })
+
+    it("asks for a credit note's PDF from Bokio's credit-note register, linked or not", async () => {
+      const result = await run(wireBokioCopies([BOKIO_CREDIT, BOKIO_UNPAIRED_CREDIT]))
+
+      expect(mockBokioSalesDocumentPdf).toHaveBeenCalledWith(expect.anything(), 'bokio-token', 'bokio-co', 'bokio-cn-guid', true)
+      expect(mockBokioSalesDocumentPdf).toHaveBeenCalledWith(expect.anything(), 'bokio-token', 'bokio-co', 'bokio-cn-guid-2', true)
+      // No verifikat linked by the migration: on the credit note only, no guess.
+      expect(result.customerInvoicePdfs).toMatchObject({ scanned: 2, linked: 0, invoiceOnly: 2, failed: 0 })
+    })
+
+    it('counts the copies in the dry run without a download', async () => {
+      const result = await run(wireBokioCopies([BOKIO_PAID, BOKIO_CREDIT]), true)
+
+      expect(result.customerInvoicePdfs).toMatchObject({ scanned: 2, linked: 1, invoiceOnly: 1 })
+      expect(mockBokioSalesDocumentPdf).not.toHaveBeenCalled()
+      expect(mockUpload).not.toHaveBeenCalled()
+    })
+
+    it('reports refused invoice registers once and still brings the uploads', async () => {
+      mockBokioSalesDocumentPdf.mockRejectedValue(new BokioApiError('forbidden', 403))
+
+      const result = await run(wireBokioCopies([BOKIO_PAID, BOKIO_CREDIT]))
+
+      expect(mockBokioSalesDocumentPdf).toHaveBeenCalledTimes(1)
+      expect(result.unreachableSources).toEqual([
+        { source: 'customer_invoice_files', scope: 'invoice', reason: 'permission', providerMessage: null },
+      ])
+      expect(mockRecordImportedDelivery).not.toHaveBeenCalled()
+      expect(mockDownload).toHaveBeenCalledTimes(1)
+      expect(result).toMatchObject({ linked: 1, failed: 0 })
+    })
+
+    describe('an invoice Bokio will not hand out: a credited one is no longer in published status', () => {
+      // Bokio renders an invoice's PDF only while it is in published status and
+      // answers this for any other (docs.bokio.se/reference/download-invoice).
+      const notPublished = () =>
+        new BokioApiError(
+          'Bokio API error: 400 Bad Request',
+          400,
+          JSON.stringify({
+            code: 'operation-not-allowed',
+            message: 'The invoice must be in a published status to download',
+            bokioErrorId: '9b408943-7a1e-47ac-85a7-ac52b2c210d3',
+          }),
+        )
+      const BOKIO_CREDITED: ImportedInvoiceRow = { ...BOKIO_PAID, status: 'credited' }
+      const refusedSample = {
+        uploadId: 'ci:bokio-inv-guid',
+        kind: 'customer_invoice',
+        label: '1042',
+        date: '2021-03-05',
+        journalEntryId: 'je-b7',
+        refused: true,
+      }
+      let errorSpy: ReturnType<typeof vi.spyOn>
+      let warnSpy: ReturnType<typeof vi.spyOn>
+
+      beforeEach(() => {
+        mockBokioSalesDocumentPdf.mockImplementation(async (_client, _token, _company, documentId) => {
+          if (documentId === 'bokio-inv-guid') throw notPublished()
+          return { bytes: bytesOf('BOKIO-PDF'), contentType: 'application/pdf' }
+        })
+        errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+        warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      })
+
+      afterEach(() => {
+        vi.unstubAllEnvs()
+        errorSpy.mockRestore()
+        warnSpy.mockRestore()
+      })
+
+      it("counts it as refused, keeps it under Bokio's own id with Bokio's code, names it, and carries on", async () => {
+        const { supabase, kept } = wireBokioCopyStore([BOKIO_CREDITED, BOKIO_CREDIT])
+
+        const result = await run(supabase)
+
+        expect(result.customerInvoicePdfs).toMatchObject({ scanned: 2, failed: 1, invoiceOnly: 1, refused: 1 })
+        expect(result.unreachableSources).toEqual([])
+        expect(kept.value).toEqual({
+          [BOKIO_ACCOUNT]: {
+            'bokio-inv-guid': { status: 400, code: 'operation-not-allowed', message: null, at: expect.any(String) },
+          },
+        })
+        expect(result.failedSamples).toEqual([refusedSample])
+      })
+
+      it('logs no error for it: one warning for the call, naming Bokio and its code, never the invoice', async () => {
+        const { supabase } = wireBokioCopyStore([BOKIO_CREDITED, BOKIO_CREDIT])
+        // The logger keeps warnings off the console under test; this test reads them.
+        vi.stubEnv('NODE_ENV', 'development')
+
+        await run(supabase)
+
+        expect(errorSpy).not.toHaveBeenCalled()
+        const lines = warnSpy.mock.calls
+          .map((call: unknown[]) => call.map(String).join(' '))
+          .filter((line: string) => line.includes('would not hand out'))
+        expect(lines).toHaveLength(1)
+        expect(lines[0]).toContain('bokio')
+        expect(lines[0]).toContain('operation-not-allowed')
+        expect(lines[0]).not.toContain('bokio-inv-guid')
+        expect(lines[0]).not.toContain('1042')
+      })
+
+      it('does not ask Bokio again on the next run, and still lists it as one to keep from Bokio', async () => {
+        const at = new Date(Date.now() - 24 * 60 * 60_000).toISOString()
+        const { supabase, kept } = wireBokioCopyStore([BOKIO_CREDITED], {
+          [BOKIO_ACCOUNT]: { 'bokio-inv-guid': { status: 400, code: 'operation-not-allowed', message: null, at } },
+        })
+
+        const result = await run(supabase)
+
+        expect(mockBokioSalesDocumentPdf).not.toHaveBeenCalled()
+        expect(result.customerInvoicePdfs).toMatchObject({ scanned: 1, failed: 1, refused: 1 })
+        expect(result.failedSamples).toEqual([refusedSample])
+        expect(kept.writes).toBe(0)
+        expect(errorSpy).not.toHaveBeenCalled()
+      })
+
+      it('still asks for a credit note that shares the refused invoice\'s printed number: Bokio numbers them apart', async () => {
+        const at = new Date(Date.now() - 24 * 60 * 60_000).toISOString()
+        const { supabase } = wireBokioCopyStore([BOKIO_CREDITED, { ...BOKIO_CREDIT, invoice_number: '1042' }], {
+          [BOKIO_ACCOUNT]: { 'bokio-inv-guid': { status: 400, code: 'operation-not-allowed', message: null, at } },
+        })
+
+        const result = await run(supabase)
+
+        expect(mockBokioSalesDocumentPdf).toHaveBeenCalledTimes(1)
+        expect(mockBokioSalesDocumentPdf).toHaveBeenCalledWith(expect.anything(), 'bokio-token', 'bokio-co', 'bokio-cn-guid', true)
+        expect(result.customerInvoicePdfs).toMatchObject({ scanned: 2, invoiceOnly: 1, failed: 1, refused: 1 })
+      })
+    })
+
+    it('stops the sweep at a token Bokio no longer accepts', async () => {
+      mockBokioSalesDocumentPdf.mockRejectedValue(new BokioApiError('unauthorized', 401))
+
+      const error = await run(wireBokioCopies([BOKIO_PAID])).catch((e) => e)
+
+      expect(error).toBeInstanceOf(ProviderConnectionRefusedError)
+      expect(error).toMatchObject({ provider: 'bokio', code: 'PROVIDER_AUTH_EXPIRED' })
     })
   })
 })

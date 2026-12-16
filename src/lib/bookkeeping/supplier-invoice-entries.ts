@@ -1,4 +1,5 @@
 import { bankBookingContext } from '@/lib/bookkeeping/bank-booking-context'
+import { fiscalPeriodForBooking, type FiscalPeriodLookup } from './booking-period'
 import { findFiscalPeriod } from './engine'
 import { fxDifferenceLine } from './ore-rounding'
 import { buildCurrencyMetadata, isLedgerCurrency } from './currency-utils'
@@ -38,6 +39,7 @@ import {
   inputVatLines,
   isSupplierInvoiceReverseCharge,
   itemsHaveVat,
+  reverseChargeNonDeductibleVat,
   slpBaseSek,
   supplierInvoiceRegistrationLines,
   supplierInvoiceRowLines,
@@ -65,30 +67,31 @@ export {
 const log = createLogger('supplier-invoice-entries')
 
 /**
- * The least a credit note's tolerance ever is, in SEK (see
- * creditNotePayableToleranceSek). The rows are compared in SEK, where each
+ * The least that tolerance ever is, in SEK (see
+ * supplierRowsPayableToleranceSek). The rows are compared in SEK, where each
  * cost bucket and moms group of a foreign invoice is rounded to the öre on
  * its own. The registration's rule counts in the invoice's currency and knows
  * nothing of that rounding, which outgrows it at a rate below 1 SEK.
  */
-const CREDIT_NOTE_PAYABLE_TOLERANCE_FLOOR_SEK = 1
+const ROWS_PAYABLE_TOLERANCE_FLOOR_SEK = 1
 
 /**
- * How far a credit note's reversal of the rows may sit from the invoice's
- * payable, in SEK, before it is refused: what the registration itself accepts
- * between a document total and its lines (supplierInvoiceTotalsTolerance:
- * öresavrundning plus per-line moms rounding, capped), at the invoice's rate,
- * and never under the floor. One rule for both: what the registration
- * accepts as rounding, the credit note accepts too.
+ * How far a verifikat built from an invoice's stored rows may put 244x from
+ * the invoice's payable, in SEK, before it is refused (a credit note's
+ * reversal, the kontantmetod year-end carry): what the registration itself
+ * accepts between a document total and its lines
+ * (supplierInvoiceTotalsTolerance: öresavrundning plus per-line moms
+ * rounding, capped), at the invoice's rate, and never under the floor. One
+ * rule for all: what the registration accepts as rounding, they accept too.
  */
-function creditNotePayableToleranceSek(
+export function supplierRowsPayableToleranceSek(
   invoice: Pick<SupplierInvoice, 'currency' | 'exchange_rate'>,
   lineCount: number,
 ): number {
   const rate = invoice.currency !== 'SEK' && invoice.exchange_rate != null && invoice.exchange_rate > 0
     ? invoice.exchange_rate
     : 1
-  return Math.max(CREDIT_NOTE_PAYABLE_TOLERANCE_FLOOR_SEK, supplierInvoiceTotalsTolerance(lineCount) * rate)
+  return Math.max(ROWS_PAYABLE_TOLERANCE_FLOOR_SEK, supplierInvoiceTotalsTolerance(lineCount) * rate)
 }
 
 /**
@@ -150,7 +153,7 @@ export async function createSupplierInvoiceRegistrationEntry(
   posting?: () => SupplierInvoicePostingContext,
 ): Promise<JournalEntry | null> {
   const input = await buildSupplierInvoiceRegistrationEntryInput(
-    supabase, companyId, invoice, items, supplierType, supplierName
+    supabase, companyId, invoice, items, supplierType, supplierName, fiscalPeriodForBooking,
   )
   if (!input) return null
   return postingPort.postJournalEntry({
@@ -179,13 +182,15 @@ export async function buildSupplierInvoiceRegistrationEntryInput(
   invoice: SupplierInvoice,
   items: SupplierInvoiceItem[],
   supplierType: string,
-  supplierName?: string
+  supplierName?: string,
+  // How the date's year is found; the booking and its dry run pass the lookups of booking-period.ts.
+  findPeriod: FiscalPeriodLookup = findFiscalPeriod,
 ): Promise<CreateJournalEntryInput | null> {
   // The invoice date, or for an EU goods acquisition at the latest the 15th
   // of the month after its delivery (ML 7 kap. 26 and 40 §§).
   const entryDate = supplierInvoiceRegistrationDate(invoice, supplierType)
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, entryDate)
-  if (!fiscalPeriodId) {
+  const fiscalPeriodId = await findPeriod(supabase, companyId, entryDate)
+  if (fiscalPeriodId === null) {
     log.warn('No open fiscal period found for registration date:', entryDate)
     return null
   }
@@ -446,7 +451,7 @@ export async function createSupplierInvoicePaymentEntry(
     sekClearingDebt,
     apInInvoiceCurrency,
   })
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -563,11 +568,25 @@ export function buildSupplierInvoiceCashLines(
   // can be folded into the largest one (öresavrundning step below).
   const expenseLines: CreateJournalEntryLineInput[] = []
 
+  const isReverseCharge = (supplierType === 'eu_business' || supplierType === 'non_eu_business' || supplierType === 'swedish_business') && invoice.reverse_charge
+  // No answer without the chart (costAccountRcBasisRate): read as "no
+  // momskod", it would put a basis pair beside an account that reports
+  // ruta 20-24 itself (crm#1096).
+  if (isReverseCharge && !chartVatTreatments) {
+    throw new Error('buildSupplierInvoiceCashLines: a reverse-charge invoice needs the company momskoder (fetchChartVatTreatments)')
+  }
+  // Read before the cost lines: a row that deducts only part of its fiktiv
+  // moms books the rest on its own cost line, as the registration does.
+  const rcByRate = isReverseCharge && chartVatTreatments
+    ? groupReverseChargeByRate(items, chartVatTreatments, (item) => item.account_number, invoice.currency, effectiveRate)
+    : null
+  const rcNonDeductible = rcByRate ? reverseChargeNonDeductibleVat(rcByRate) : null
+
   // Aggregate expense amounts by (account, dimensions) and convert to SEK
   const expenseBuckets = groupExpenseBuckets(
     items,
     (item) => item.account_number,
-    (item) => toSekOrThrow(item.line_total, invoice.currency, effectiveRate),
+    (item) => toSekOrThrow(item.line_total, invoice.currency, effectiveRate) + (rcNonDeductible?.byItem.get(item) ?? 0),
     defaultDimensions
   )
 
@@ -584,9 +603,7 @@ export function buildSupplierInvoiceCashLines(
     expenseLines.push(line)
   }
 
-  const isReverseCharge = (supplierType === 'eu_business' || supplierType === 'non_eu_business' || supplierType === 'swedish_business') && invoice.reverse_charge
-
-  if (isReverseCharge) {
+  if (rcByRate) {
     // Reverse charge: fiktiv moms entries per rate group
     // Domestic (byggtjänster etc.): 2647/26x4, EU/non-EU: 2645/26x4
     //
@@ -599,24 +616,18 @@ export function buildSupplierInvoiceCashLines(
     // Drive iteration off the basis (line_total per rate): fiktiv moms is
     // always statutory base × rate; manual vat_amount overrides don't apply.
     // effectiveRate (payment-date rate under kontantmetoden) keeps the fiktiv
-    // moms base consistent with the expense lines above.
-    // No answer without the chart (costAccountRcBasisRate): read as "no
-    // momskod", it would put a basis pair beside an account that reports
-    // ruta 20-24 itself (crm#1096).
-    if (!chartVatTreatments) {
-      throw new Error('buildSupplierInvoiceCashLines: a reverse-charge invoice needs the company momskoder (fetchChartVatTreatments)')
-    }
-    const rcByRate = groupReverseChargeByRate(
-      items, chartVatTreatments, (item) => item.account_number, invoice.currency, effectiveRate,
-    )
+    // moms base consistent with the expense lines above. Under bokslutsmetoden
+    // the deduction is made in the period the output moms is reported
+    // (Skatteverket), so a limited one is booked here, at payment, too.
     const rcSupplierType = supplierType as 'eu_business' | 'non_eu_business' | 'swedish_business'
     for (const [rate, { base, basisBase }] of rcByRate) {
-      if (rate > 0 && base > 0) {
+      if (rate > 0 && roundOre(base) !== 0) {
         const rcLines = generateReverseChargePurchaseLines({
           base,
           rate,
           kind: supplierInvoiceReverseChargeKind(rcSupplierType, invoice.reverse_charge_kind),
           basisBase,
+          nonDeductibleVat: rcNonDeductible?.byRate.get(rate) ?? 0,
         })
         lines.push(...rcLines.map((l) => ({ ...l, dimensions: defaultDimensions })))
       }
@@ -731,8 +742,10 @@ export async function createSupplierInvoiceCashEntry(
   bankTransaction?: Pick<Transaction, 'id' | 'cash_account_id' | 'date' | 'amount' | 'currency'>,
   bankFeeSek?: number,
   posting?: () => SupplierPaymentPostingContext,
+  // The momskoder the caller already read (and priced the lines with); read here when absent.
+  chartVatTreatments?: ChartVatTreatments,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -743,7 +756,9 @@ export async function createSupplierInvoiceCashEntry(
     paymentAccount,
     settledBankSek,
     bankFeeSek,
-    chartVatTreatments: invoice.reverse_charge ? await fetchChartVatTreatments(supabase, companyId) : undefined,
+    chartVatTreatments: invoice.reverse_charge
+      ? (chartVatTreatments ?? await fetchChartVatTreatments(supabase, companyId))
+      : undefined,
   })
 
   const input: CreateJournalEntryInput = {
@@ -812,13 +827,28 @@ export function buildSupplierInvoicePrivatelyPaidLines(
   // tagging rides the same merge rules as the registration entry.
   const defaultDimensions = coerceDimensionsBag(invoice.default_dimensions)
 
+  // Omvänd skattskyldighet: the seller charged no moms, so there is no 2641;
+  // the buyer self-assesses per rate group exactly as the registration
+  // verifikat does (supplierInvoiceRowLines). Rate 1 keeps the amounts in
+  // the invoice currency, as the cost lines below. Read first: a row that
+  // deducts only part of its fiktiv moms books the rest on its cost line.
+  const reverseCharge = isSupplierInvoiceReverseCharge(invoice, options.supplierType)
+  const chart = options.chartVatTreatments
+  if (reverseCharge && !chart) {
+    throw new Error('buildSupplierInvoicePrivatelyPaidLines: a reverse-charge invoice needs the company momskoder (fetchChartVatTreatments)')
+  }
+  const rcByRate = reverseCharge && chart
+    ? groupReverseChargeByRate(items, chart, (item) => item.account_number, invoice.currency, 1)
+    : null
+  const rcNonDeductible = rcByRate ? reverseChargeNonDeductibleVat(rcByRate) : null
+
   // Debit: expense accounts, aggregated per (account, dimensions). A bucket
   // that nets below zero (discount rows) becomes a credit so every line keeps
   // exactly one side; an empty bucket is dropped.
   const expenseBuckets = groupExpenseBuckets(
     items,
     (item) => item.account_number,
-    (item) => item.line_total ?? 0,
+    (item) => (item.line_total ?? 0) + (rcNonDeductible?.byItem.get(item) ?? 0),
     defaultDimensions
   )
   for (const bucket of expenseBuckets) {
@@ -832,23 +862,15 @@ export function buildSupplierInvoicePrivatelyPaidLines(
     })
   }
 
-  if (isSupplierInvoiceReverseCharge(invoice, options.supplierType)) {
-    // Omvänd skattskyldighet: the seller charged no moms, so there is no 2641;
-    // the buyer self-assesses per rate group exactly as the registration
-    // verifikat does (supplierInvoiceRowLines). Rate 1 keeps the amounts in
-    // the invoice currency, as the cost lines above.
-    const chart = options.chartVatTreatments
-    if (!chart) {
-      throw new Error('buildSupplierInvoicePrivatelyPaidLines: a reverse-charge invoice needs the company momskoder (fetchChartVatTreatments)')
-    }
-    const rcByRate = groupReverseChargeByRate(items, chart, (item) => item.account_number, invoice.currency, 1)
+  if (rcByRate) {
     const kind = supplierInvoiceReverseChargeKind(
       options.supplierType as 'eu_business' | 'non_eu_business' | 'swedish_business',
       invoice.reverse_charge_kind,
     )
     for (const [rate, { base, basisBase }] of rcByRate) {
-      if (rate > 0 && base > 0) {
-        for (const l of generateReverseChargePurchaseLines({ base, rate, kind, basisBase })) {
+      if (rate > 0 && roundOre(base) !== 0) {
+        const nonDeductibleVat = rcNonDeductible?.byRate.get(rate) ?? 0
+        for (const l of generateReverseChargePurchaseLines({ base, rate, kind, basisBase, nonDeductibleVat })) {
           lines.push({
             account_number: l.account_number,
             debit_amount: l.debit_amount,
@@ -950,7 +972,7 @@ export function largestExpenseAccount(items: SupplierInvoiceItem[]): string {
  *
  * `invoicePayableSek` is what the original owes in SEK (its total_sek). When
  * given, the lines must move 244x by it, the original's own 244x rows
- * included, to within creditNotePayableToleranceSek; otherwise
+ * included, to within supplierRowsPayableToleranceSek; otherwise
  * SupplierCreditNoteRowsMismatchError is thrown and nothing is posted
  * (buildSupplierCreditNoteLines, which creditSupplierInvoice also asks before
  * it writes anything: assertSupplierCreditNoteRowsMatchPayable).
@@ -966,7 +988,7 @@ export async function createSupplierCreditNoteEntry(
   invoicePayableSek?: number | null,
   posting?: () => SupplierInvoicePostingContext,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, creditNote.invoice_date)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, creditNote.invoice_date)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for credit note date:', creditNote.invoice_date)
     return null
@@ -1058,7 +1080,7 @@ async function buildSupplierCreditNoteLines(
       .filter((l) => l.account_number.startsWith('244'))
       .reduce((sum, l) => sum + l.debit_amount - l.credit_amount, 0))
     const gapSek = Math.abs(roundOre(rowsPayableSek - invoicePayableSek))
-    if (gapSek > creditNotePayableToleranceSek(header, items.length)) {
+    if (gapSek > supplierRowsPayableToleranceSek(header, items.length)) {
       throw new SupplierCreditNoteRowsMismatchError(rowsPayableSek, roundOre(invoicePayableSek))
     }
   }

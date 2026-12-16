@@ -9,7 +9,7 @@ import {
 describe('parseNewEditorParams', () => {
   it('reads the document type', () => {
     for (const type of ['invoice', 'proforma', 'quote', 'delivery_note'] as const) {
-      expect(parseNewEditorParams({ type })).toEqual({ documentType: type, selfBilled: false, copyFromId: null })
+      expect(parseNewEditorParams({ type })).toEqual({ documentType: type, selfBilled: false, copyFromId: null, inboxItemId: null, customerId: null })
     }
   })
 
@@ -18,7 +18,32 @@ describe('parseNewEditorParams', () => {
       documentType: null,
       selfBilled: true,
       copyFromId: null,
+      inboxItemId: null,
+      customerId: null,
     })
+  })
+
+  it('reads the Inkorg document a självfaktura is registered from, and nothing else as one', () => {
+    const id = '0f8c2b6e-5a1d-4c3b-9e7f-1a2b3c4d5e6f'
+    expect(parseNewEditorParams({ type: 'self_billed', inbox: id }).inboxItemId).toBe(id)
+    // Only for a självfaktura, and only an id.
+    expect(parseNewEditorParams({ type: 'invoice', inbox: id }).inboxItemId).toBeNull()
+    expect(parseNewEditorParams({ copy: 'inv-1', inbox: id }).inboxItemId).toBeNull()
+    expect(parseNewEditorParams({ type: 'self_billed', inbox: '../x' }).inboxItemId).toBeNull()
+  })
+
+  it('reads the customer a new invoice is for, only as an id and never on a copy or a självfaktura', () => {
+    const id = '7d3e9a10-2b4c-4f6d-8e1a-3c5b7d9f0a2e'
+    expect(parseNewEditorParams({ customer: id }).customerId).toBe(id)
+    expect(parseNewEditorParams(new URLSearchParams(`type=quote&customer=${id}`)).customerId).toBe(id)
+    // The copy's own customer and the självfaktura's issuer are not this parameter's.
+    expect(parseNewEditorParams({ copy: 'inv-1', customer: id }).customerId).toBeNull()
+    expect(parseNewEditorParams({ type: 'self_billed', customer: id }).customerId).toBeNull()
+    // Anything that is not an id is no customer: a name, a path, an e-mail.
+    expect(parseNewEditorParams({ customer: 'Acme AB' }).customerId).toBeNull()
+    expect(parseNewEditorParams({ customer: '../x' }).customerId).toBeNull()
+    expect(parseNewEditorParams({ customer: 'a@example.com' }).customerId).toBeNull()
+    expect(parseNewEditorParams({}).customerId).toBeNull()
   })
 
   it('keeps the legacy list flags working', () => {
@@ -32,6 +57,8 @@ describe('parseNewEditorParams', () => {
       documentType: null,
       selfBilled: false,
       copyFromId: 'inv-1',
+      inboxItemId: null,
+      customerId: null,
     })
   })
 
@@ -48,6 +75,15 @@ describe('newEditorHref', () => {
     expect(newEditorHref({ type: 'quote' })).toBe('/invoices/new?type=quote')
     expect(newEditorHref({ type: 'self_billed' })).toBe('/invoices/new?type=self_billed')
     expect(newEditorHref({ copyFromId: 'inv-1' })).toBe('/invoices/new?copy=inv-1')
+    expect(newEditorHref({ type: 'self_billed', inboxItemId: 'item-1' })).toBe('/invoices/new?type=self_billed&inbox=item-1')
+    expect(newEditorHref({ type: 'quote', inboxItemId: 'item-1' })).toBe('/invoices/new?type=quote')
+  })
+
+  it('carries the customer on a new invoice only', () => {
+    expect(newEditorHref({ customerId: 'cust-1' })).toBe('/invoices/new?customer=cust-1')
+    expect(newEditorHref({ type: 'quote', customerId: 'cust-1' })).toBe('/invoices/new?type=quote&customer=cust-1')
+    expect(newEditorHref({ copyFromId: 'inv-1', customerId: 'cust-1' })).toBe('/invoices/new?copy=inv-1')
+    expect(newEditorHref({ type: 'self_billed', customerId: 'cust-1' })).toBe('/invoices/new?type=self_billed')
   })
 })
 

@@ -28,10 +28,12 @@ import { computeVatDeclaration, isMomsAccount, type MomsredovisningDetection, rc
 import { revenueAccountWithoutRutaFinding, vatAccountWithoutRutaFinding, runVatDeclarationChecks, selfAssessedVatWithoutAnyInputVat, type VatCheckReviewMark, type VatDeclarationCheck, type VatDeclarationCheckStatus } from '@/lib/reports/vat-declaration-checks'
 import { listVatCheckReviews } from '@/lib/vat/check-review-store'
 import { fetchKontantmetodCutoffVatFacts } from '@/lib/vat/kontantmetod-cutoff-vat-facts'
+import { helarsmomsDecisionsNote } from '@/lib/reports/vat-skatteverket-decisions'
+import { vmbForenkladNote } from '@/lib/reports/vat-vmb-forenklad'
 import { applyVatCheckReviews, isReviewableVatCheck, type VatCheckReview, type VatCheckReviewInputs } from '@/lib/vat/check-reviews'
 import { isFilingBlocked, type RcBasisGapScan, withRcBasisGapFindings } from '@/lib/reports/vat-filing-gate'
 import { buildFiledAmounts } from '@/lib/reports/vat-manual-filing'
-import { findUnattributedEuSales, type PsWarning } from '@/lib/reports/periodisk-sammanstallning'
+import { findEuSaleFindings, type PsWarning } from '@/lib/reports/periodisk-sammanstallning'
 import { euTradeInRutor, formatEuTradeBoxes, helarsmomsHasEuTrade } from '@/lib/reports/eu-trade'
 import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { formatCurrency } from '@/lib/utils'
@@ -40,6 +42,8 @@ import { buildRangeDataStatus, type ReportDataStatusResult } from '@/lib/reports
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { getVatDeadlineForPeriod, type VatDeadlineCalculationSettings } from '@/lib/tax/deadline-config'
+import { readIncomeReturnAnswer } from '@/lib/company/income-return-answer'
+import { readVatByraanstand } from '@/lib/company/vat-byraanstand'
 import { adjustDeadlineToNextBankingDay } from '@/lib/tax/swedish-holidays'
 import { countUnbookedBankTransactions } from '@/lib/transactions/unbooked'
 import type { KontantmetodCutoffVatFacts, MomsPeriod, VatDeclaration, VatDeclarationRutor } from '@/types'
@@ -340,11 +344,14 @@ async function computeVatReportWithRutor(
   const warnings: string[] = []
   const totalReverseChargeOutput = ruta30 + ruta31 + ruta32
   const totalReverseChargeInput = calculatedInput2645 + calculatedInput2647
-  if (totalReverseChargeOutput > 0 && totalReverseChargeInput === 0) {
+  // Not when a purchase of the period states a deduction share: then the
+  // missing input moms is the company's own statement (rcDeductionShareStated).
+  if (totalReverseChargeOutput > 0 && totalReverseChargeInput === 0 && declaration.rcDeductionShareStated !== true) {
     warnings.push(
       'Omvänd betalningsskyldighet: utgående moms har bokförts (rutor 30/31/32) men ingen ' +
       'beräknad ingående moms (varken 2645 EU eller 2647 inhemsk). Kontrollera att den ' +
-      'motsvarande ingående bokningen finns: båda sidor krävs enligt ML 2023:200.'
+      'ingående bokningen finns: den moms du själv beräknat får dras av helt eller delvis ' +
+      'efter avdragsrätten (ML 2023:200 13 kap.).'
     )
   }
   // Class 3 balances the declaration puts in no ruta (#3387): the same
@@ -367,6 +374,15 @@ async function computeVatReportWithRutor(
       'Siffrorna gäller bara de datumen.'
     : null
   if (notDeclarationPeriod) warnings.push(notDeclarationPeriod)
+  // A helårsmoms period of a räkenskapsår Skatteverket decided in shorter
+  // periods up to a switch: where it starts and why, as the Moms page says it.
+  if (declaration.helarsmomsDecisions) {
+    warnings.push(helarsmomsDecisionsNote(declaration.helarsmomsDecisions, endDate))
+  }
+  // Förenklad vinstmarginalbeskattning: what ruta 07 carried in from earlier
+  // periods and on to the next, as the Moms page says it.
+  const vmbCarried = vmbForenkladNote(declaration.vmbForenklad?.groups ?? [])
+  if (vmbCarried) warnings.push(vmbCarried)
 
   const report: VatReportResult = {
     period: { type: periodType, year, period, start: startDate, end: endDate },
@@ -400,7 +416,7 @@ async function computeVatReportWithRutor(
 }
 
 /** The company's moms_period, as a sentence reads it. */
-const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
+export const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
   monthly: 'per månad',
   quarterly: 'per kvartal',
   yearly: 'per helår (räkenskapsår)',
@@ -409,9 +425,10 @@ const MOMS_PERIOD_SV: Record<MomsPeriod, string> = {
 /**
  * The company's moms_period: the cadence it declares VAT in. Null when it is
  * not set or cannot be read; a period is then not called a non-declaration
- * period.
+ * period, and the agent's filing door (gnubok_vat_declaration_submit) has
+ * nothing to hold a period of another cadence against.
  */
-async function readMomsPeriod(supabase: SupabaseClient, companyId: string): Promise<MomsPeriod | null> {
+export async function readMomsPeriod(supabase: SupabaseClient, companyId: string): Promise<MomsPeriod | null> {
   const { data, error } = await supabase
     .from('company_settings')
     .select('moms_period')
@@ -488,6 +505,9 @@ export async function vatFilingVerdict(
       revenueAccountsWithoutRuta: declaration.revenueAccountsWithoutRuta,
       vatAccountsWithoutRuta: declaration.vatAccountsWithoutRuta,
       kontantmetodCutoff: options.kontantmetodCutoff ?? declaration.kontantmetodCutoff,
+      vmbOutputVatByRate: declaration.vmbOutputVatByRate,
+      negativeVinstmarginal: declaration.negativeVinstmarginal,
+      vmbForenklad: declaration.vmbForenklad?.answer,
     }),
     scan,
     declaration.rcBasisByRate
@@ -643,6 +663,7 @@ interface VatCloseBlocker {
     | 'momsredovisning_entries_excluded'
     | 'eu_trade_setting_off'
     | 'unattributed_eu_sale'
+    | 'invalid_buyer_vat_number'
     | 'earlier_vat_on_settlement_account'
   severity: 'high' | 'medium' | 'low'
   count: number
@@ -660,6 +681,12 @@ interface VatCloseBlocker {
    * EXCLUDED_SETTLEMENT_ENTRIES_CAP; `count` is the uncapped total.
    */
   eu_sales?: Array<{ journal_entry_id: string | null; amount: number | null; message: string }>
+  /**
+   * Only on `invalid_buyer_vat_number`: one item per customer card, the
+   * periodisk sammanställning's own finding, capped at
+   * EXCLUDED_SETTLEMENT_ENTRIES_CAP; `count` is the uncapped total.
+   */
+  customers?: Array<{ customer_id: string | null; customer_name: string | null; message: string; message_en: string | null }>
   /**
    * Only on `earlier_vat_on_settlement_account`: the day the finding
    * describes, which is today's books whatever period was asked for.
@@ -784,6 +811,32 @@ export const BANK_ROWS_MISSING_HINT =
   'eller en signerad avstämning ersätter inte bankraderna.'
 
 /**
+ * Hint for the same situation as BANK_ROWS_MISSING_HINT when the period has
+ * ignored bank rows. Ignored rows are outside the unmatched count, so the
+ * period read as "the bank has no rows" while the verifikat's own bank rows
+ * were among the ignored ones, and importing the statement again does not
+ * clear the gate. A row is linked only once it is restored: the match itself
+ * refuses an ignored row (TRANSACTION_IGNORED). Verifikat dated before the
+ * bank's first row sit in bucket "before_history", not "unmatched_ledger".
+ * An ignored row that has a linked twin with the same date and amount may be
+ * a feed duplicate (restoring and linking it would hide a verifikat booked
+ * twice) or a second, real payment of the same size. Date and amount do not
+ * tell them apart, so the hint has the texts compared and a person asked when
+ * those do not settle it, as the matcher leaves two same-amount rows on one
+ * date to a person. Exported so the test can pin the contract.
+ */
+export const IGNORED_BANK_ROWS_HINT =
+  'Jämför först de ignorerade raderna (gnubok_list_reconciliation_items, bucket "ignored") med verifikaten utan ' +
+  'bankrad (bucket "unmatched_ledger", och "before_history" för datum före bankens första rad). Är en ignorerad rad ' +
+  'bankraden till ett verifikat: återställ den med gnubok_ignore_transaction (restore: true) och koppla den med ' +
+  'gnubok_reconcile_match, ingenting bokförs på nytt. ' +
+  'Har en kopplad bankrad (bucket "matched") samma datum och belopp kan den ignorerade raden vara en dubblett: ' +
+  'jämför texten på de två raderna. Är de samma bankhändelse, återställ den inte, och kontrollera om verifikatet är ' +
+  'samma affärshändelse bokförd två gånger. Är de två olika betalningar, återställ och koppla den. ' +
+  'Avgör inte texten saken, fråga användaren. ' +
+  'Bara för datum där banken saknar rad: ' + BANK_ROWS_MISSING_HINT
+
+/**
  * Hint for bank_unreconciled when nothing is left to match and the period's
  * whole difference is verifikat settled against a rättelse dated outside the
  * period (crm#1074). There is no bank row to import and nothing to link, so
@@ -822,14 +875,27 @@ export const VAT_ACCOUNT_WITHOUT_RUTA_HINT =
 /**
  * Hint for the unattributed_eu_sale blocker (crm#1362): the sale is already
  * booked, so the fix names a buyer for it without booking it again, or files
- * the buyer in Skatteverket's e-tjänst. Exported so the test can pin the
- * contract.
+ * the buyer in Skatteverket's e-tjänst. Naming the buyer on the verifikat
+ * works under either accounting method; linking an invoice only when the
+ * invoice is in the register. Exported so the test can pin the contract.
  */
 export const UNATTRIBUTED_EU_SALE_HINT =
-  'Bokför inget på nytt. Finns en kundfaktura till köparen (kund med land och VAT-nummer), koppla den till ' +
-  'verifikatet: under kontantmetoden med gnubok_link_invoice_to_voucher, under faktureringsmetoden en redan bokförd ' +
-  'faktura med gnubok_register_booked_invoice. Annars lägg till köparen i periodisk sammanställning i Skatteverkets ' +
+  'Bokför inget på nytt. Fråga användaren vem köparen är och ange den på verifikatet med ' +
+  'gnubok_set_eu_sale_buyer (en kund i ett annat EU-land med VAT-nummer); det gäller både kontantmetoden och ' +
+  'faktureringsmetoden och ändrar inget verifikat. Finns kundfakturan redan i Accounted, koppla den i stället ' +
+  '(gnubok_link_invoice_to_voucher). Annars lägg till köparen i periodisk sammanställning i Skatteverkets ' +
   'e-tjänst. Verifikaten står i eu_sales; per köpare: gnubok_get_periodisk_sammanstallning.'
+
+/**
+ * Hint for the invalid_buyer_vat_number blocker: the number is corrected on
+ * the customer card, and goods to another EU country are as a rule exempt
+ * only with one (ML 10 kap. 43 § 2). Exported so the test can pin the
+ * contract.
+ */
+export const INVALID_BUYER_VAT_NUMBER_HINT =
+  'Fråga användaren efter kundens rätta VAT-nummer och ändra det på kunden med gnubok_update_customer; gissa aldrig ' +
+  'ett nummer. Varor till ett annat EU-land är i regel momsfria bara när köparen har lämnat sitt VAT-nummer (ML 10 kap. 43 §): ' +
+  'har köparen inget, låt användaren kontrollera momsen på försäljningen före inlämning. Kunderna står i customers.'
 
 /**
  * Hint for KONTANTMETOD_CUTOFF_INCOMPLETE in the close check (#88): what
@@ -868,7 +934,7 @@ function unattributedEuSaleBlockers(sales: PsWarning[] | null): VatCloseBlocker[
     if (group.length === 0) continue
     const total = roundOre(group.reduce((sum, sale) => sum + (sale.amount ?? 0), 0))
     const what = `${group.length} verifikat bokför EU-försäljning ${level === 'error' ? 'av varor eller trepartshandel (ruta 35/38)' : 'av tjänster (ruta 39)'} ` +
-      `på sammanlagt ${formatCurrency(total)} utan någon kundfaktura som anger köparens VAT-nummer`
+      `på sammanlagt ${formatCurrency(total)} utan någon köpare med VAT-nummer`
     blockers.push({
       kind: 'unattributed_eu_sale',
       severity: level === 'error' ? 'high' : 'medium',
@@ -889,6 +955,37 @@ function unattributedEuSaleBlockers(sales: PsWarning[] | null): VatCloseBlocker[
     })
   }
   return blockers
+}
+
+/**
+ * The periodisk sammanställning's INVALID_VAT_NUMBER findings as one
+ * close-check blocker: the customers whose VAT number cannot be right. Never
+ * `high`, although most of them keep the PS from being made as a file: the
+ * momsdeklaration is a filing of its own, and a number mistyped on a card
+ * changes none of its rutor.
+ */
+function invalidBuyerNumberBlocker(findings: PsWarning[]): VatCloseBlocker | null {
+  if (findings.length === 0) return null
+  const named = findings.slice(0, EXCLUDED_SETTLEMENT_ENTRIES_CAP)
+  const more = findings.length - named.length
+  return {
+    kind: 'invalid_buyer_vat_number',
+    severity: 'medium',
+    count: findings.length,
+    // One card: the PS's own words. Several: their names, each one's in customers.
+    message: findings.length === 1
+      ? findings[0].message
+      : `${findings.length} kunder med EU-försäljning i perioden har ett VAT-nummer som inte kan stämma: ` +
+        `${named.map((f) => f.customerName).join(', ')}${more > 0 ? ` och ${more} till` : ''}. ` +
+        'Gå igenom dem innan periodisk sammanställning lämnas.',
+    hint: INVALID_BUYER_VAT_NUMBER_HINT,
+    customers: named.map((f) => ({
+      customer_id: f.customerId ?? null,
+      customer_name: f.customerName ?? null,
+      message: f.message,
+      message_en: f.messageEn ?? null,
+    })),
+  }
 }
 
 /**
@@ -1228,6 +1325,11 @@ export async function computeVatCloseCheck(
         fiscal_year_start_month: reportStartMonth,
         vat_has_eu_trade: euTrade,
         vat_filing_method: settings.vat_filing_method,
+        // A förening that files no inkomstdeklaration declares by the 26 kap.
+        // 33 § date, as on its deadline row (answeredIncomeReturn).
+        income_return_required: await readIncomeReturnAnswer(supabase, companyId, entityType),
+        // An enskild firma's byråanstånd: 26 June (SFL 36 kap. 6 §).
+        vat_byraanstand: await readVatByraanstand(supabase, companyId, entityType),
       }
       deadline = computeMomsDeadline('yearly', Number(year), Number(period), deadlineSettings)
     }
@@ -1251,7 +1353,7 @@ export async function computeVatCloseCheck(
   const cashMethod = settings?.accounting_method === 'cash'
 
   // 4) Blocker scans: run in parallel
-  const [unbooked, unapprovedRes, recon, missingUnderlag, unattributedEuSales] = await Promise.all([
+  const [unbooked, unapprovedRes, recon, missingUnderlag, euSaleFindings] = await Promise.all([
     // The shared "no verifikat" predicate (lib/transactions/unbooked.ts), the
     // same one the period-lock guard, attention and report data_status use.
     // The local journal_entry_id IS NULL count it replaced also counted
@@ -1278,10 +1380,11 @@ export async function computeVatCloseCheck(
     // scan that used to sit here got wrong.
     missingUnderlagInPeriod(supabase, companyId, start, end),
     // EU sales in rutor 35/38/39 that the periodisk sammanställning has no
-    // buyer for (crm#1362), found by the PS itself over this momsperiod. Asked
-    // only when the declaration holds EU sales at all.
+    // buyer for (crm#1362), and buyers whose VAT number cannot be right, found
+    // by the PS itself over this momsperiod. Asked only when the declaration
+    // holds EU sales at all.
     ledgerEuTrade.sales.length > 0
-      ? findUnattributedEuSales(supabase, companyId, start, end).catch((err: unknown) => {
+      ? findEuSaleFindings(supabase, companyId, start, end).catch((err: unknown) => {
           log.warn('periodisk sammanställning check unavailable', {
             companyId,
             error: err instanceof Error ? err.message : String(err),
@@ -1392,6 +1495,10 @@ export async function computeVatCloseCheck(
       ledgerWithoutBankRow > 0 &&
       typeof reconRes.unexplained_difference === 'number' &&
       Math.abs(reconRes.unexplained_difference) < 0.005
+    // Ignored rows are outside unmatched_transaction_count. When the period
+    // has any, "the bank has no rows for those dates" may be false: the
+    // verifikat's own bank rows can be among them.
+    const ignoredInPeriod = reconRes.ignored_transaction_count ?? 0
     // Nothing is left to match, and the whole difference is verifikat that
     // are settled against a rättelse dated outside the period (crm#1074).
     // The gate itself is unchanged (the period's bank and ledger movements do
@@ -1426,6 +1533,9 @@ export async function computeVatCloseCheck(
       // account with no lines on it.
       message: settledElsewhere
         ? `${reconRes.settled_gl_entry_count} verifikat på ${recon.scope.accountNumber} är kopplade mot verifikat daterade utanför perioden: periodens differens ${AGENT_AMOUNT_FORMAT.format(periodDifference)} kr är rättad i en annan period`
+        : bankRowsMissing && ignoredInPeriod > 0
+        ? `${ledgerWithoutBankRow} verifikat på ${recon.scope.accountNumber} saknar kopplad banktransaktion, och perioden har ` +
+          `${ignoredInPeriod} ignorerade bankrader: kontrollera om någon av dem är bankraden till ett verifikat innan kontoutdraget importeras`
         : bankRowsMissing
         ? `${ledgerWithoutBankRow} verifikat på ${recon.scope.accountNumber} saknar banktransaktion: banken har inga rader för de datumen`
         : `Bankavstämning visar differens ${AGENT_AMOUNT_FORMAT.format(periodDifference)} kr i rörelsen på ${recon.scope.accountNumber}: ` +
@@ -1437,6 +1547,8 @@ export async function computeVatCloseCheck(
             : ''),
       hint: settledElsewhere
         ? SETTLED_ELSEWHERE_HINT
+        : bankRowsMissing && ignoredInPeriod > 0
+        ? IGNORED_BANK_ROWS_HINT
         : bankRowsMissing
         ? BANK_ROWS_MISSING_HINT
         : 'Granska via gnubok_get_reconciliation_status och matcha: moms beräknas från huvudboken så differenser döljer fel.',
@@ -1468,8 +1580,10 @@ export async function computeVatCloseCheck(
   // and 39 and a filing of its own: a sale those rutor count with no buyer
   // to file it under means the two filings disagree. Until crm#1362 nothing
   // here read the PS, so such a period answered ready with no finding.
-  const euSaleBlockers = unattributedEuSaleBlockers(unattributedEuSales)
+  const euSaleBlockers = unattributedEuSaleBlockers(euSaleFindings?.filter((f) => f.code === 'UNATTRIBUTED_EU_SALE') ?? null)
   blockers.push(...euSaleBlockers)
+  const buyerNumberBlocker = invalidBuyerNumberBlocker(euSaleFindings?.filter((f) => f.code === 'INVALID_VAT_NUMBER') ?? [])
+  if (buyerNumberBlocker) blockers.push(buyerNumberBlocker)
   // Untagged verifikat the report classified as momsredovisning BY SHAPE and
   // therefore kept out of the rutor. Informational (severity low, never part
   // of ready_to_close): a manual or imported settlement is supposed to be
@@ -1520,10 +1634,12 @@ export async function computeVatCloseCheck(
   } = await vatFilingVerdictWithReviews(supabase, companyId, declaration)
 
   // Zero deductible input VAT against self-assessed utgående moms is
-  // unambiguous: rutor 30-32 (omvänd skattskyldighet, 2614/2624/2634) and
-  // rutor 60-62 (import since 2015, 2615/2625/2635) each require the matching
-  // ingående moms on 2645/2647 (ML 2023:200); with ruta 48 at zero there is no
-  // partial-deduction story that explains it.
+  // unambiguous unless the period states a limited deduction: rutor 30-32
+  // (omvänd skattskyldighet, 2614/2624/2634) and rutor 60-62 (import since
+  // 2015, 2615/2625/2635) carry the matching ingående moms on 2645/2647 at
+  // full avdragsrätt (ML 2023:200), and with ruta 48 at zero there is no
+  // partial-deduction story, except a reverse-charge purchase of the period
+  // that states a deduction share (declaration.rcDeductionShareStated).
   //
   // The shared RC_INPUT_VAT_MISMATCH now isolates the RC share exactly (it reads
   // the declaration's 2645/2647 pair, rcInputAccountTotals) and still stays a WARNING,
@@ -1538,12 +1654,13 @@ export async function computeVatCloseCheck(
   const eps = 0.5
   const rcOutput = declarationRutor.ruta30 + declarationRutor.ruta31 + declarationRutor.ruta32
   const noInputVatAtAll = selfAssessedVatWithoutAnyInputVat(declarationRutor)
+  const rcShareStated = declaration.rcDeductionShareStated === true
 
   for (const check of declarationChecks) {
     if (check.review) continue
     const escalated =
       check.status === 'ERROR' ||
-      (check.code === 'RC_INPUT_VAT_MISMATCH' && noInputVatAtAll) ||
+      (check.code === 'RC_INPUT_VAT_MISMATCH' && noInputVatAtAll && !rcShareStated) ||
       // Kontantmetoden's year-end cut-off not booked (or not checkable):
       // filed now, the moms on invoices unpaid at balansdagen is missing from
       // this period. A WARNING to the filing gate (product decision
@@ -1654,14 +1771,18 @@ export async function computeVatCloseCheck(
   const direction: 'pay' | 'refund' | 'zero' = netDue > 0 ? 'pay' : netDue < 0 ? 'refund' : 'zero'
 
   const declarationErrors = declarationChecks.filter((c) => c.status === 'ERROR').length
-  // A ruta 39 sale without a buyer does not stop the close, but "klart" must
-  // not read as "nothing for the periodisk sammanställning" (crm#1362).
+  // A ruta 39 sale without a buyer, or a buyer whose VAT number cannot be
+  // right, does not stop the close, but "klart" must not read as "nothing for
+  // the periodisk sammanställning" (crm#1362).
   const psWarning = euSaleBlockers.find((b) => b.severity !== 'high')
-  const psNote = !psWarning
+  const psNote = (!psWarning
     ? ''
     : psWarning.count > 0
       ? ` Periodisk sammanställning: ${psWarning.count} EU-försäljning${psWarning.count === 1 ? '' : 'ar'} i ruta 39 saknar köpare.`
-      : ' Periodisk sammanställning kunde inte stämmas av.'
+      : ' Periodisk sammanställning kunde inte stämmas av.')
+    + (buyerNumberBlocker
+      ? ` Periodisk sammanställning: ${buyerNumberBlocker.count} ${buyerNumberBlocker.count === 1 ? 'kund' : 'kunder'} har ett VAT-nummer som inte kan stämma.`
+      : '')
   // The cadence finding does not stop the close either, so "klart" names it.
   const cadenceNote = notDeclarationPeriod
     ? ' Perioden är ingen deklarationsperiod enligt moms_period och har inget inlämningsdatum (not_declaration_period).'

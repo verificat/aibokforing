@@ -40,11 +40,22 @@ vi.mock('@/lib/salary/ytd', () => ({
 vi.mock('@/lib/api/v1/check-period-lock', () => ({
   checkPeriodLock: vi.fn().mockResolvedValue({ locked: false }),
 }))
+// The check for a net pay a bank row already booked has its own tests
+// (book-run.test.ts, net-pay-booked-from-bank.test.ts); none is booked here.
+vi.mock('@/lib/salary/net-pay-booked-from-bank', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/salary/net-pay-booked-from-bank')>()),
+  findNetPayBookedFromBank: vi.fn().mockResolvedValue(null),
+}))
+vi.mock('@/lib/bookkeeping/settlement-account', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/settlement-account')>()),
+  resolvePrimaryBankAccount: vi.fn().mockResolvedValue('1930'),
+}))
 
 import { POST } from '../route'
 import { requireAuth } from '@/lib/auth/require-auth'
 import { eventBus } from '@/lib/events'
 import { createSalaryRunEntries, SalaryRunPartiallyBookedError } from '@/lib/salary/salary-entries'
+import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 
 const mockUser = { id: 'user-1', email: 'test@test.se' }
 
@@ -332,5 +343,45 @@ describe('POST /api/salary/runs/[id]/book: payment date still ahead', () => {
 
     expect(status).toBe(200)
     expect(createSalaryRunEntries).toHaveBeenCalledTimes(1)
+  })
+})
+
+// A payment date no fiscal year covers, past the year the booking would open
+// itself: the verifikat has no fiscal year to post in. It used to fail inside the posting as a 500
+// "Lönekörningen kunde inte bokföras."; the person is now told to create the
+// year, before anything is claimed or posted.
+describe('POST /api/salary/runs/[id]/book: no fiscal year covers the payment date', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('answers 400 NO_OPEN_PERIOD_FOR_DATE in Swedish and posts nothing', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    vi.mocked(requireAuth).mockResolvedValue({ user: mockUser as never, supabase: supabase as never, error: null })
+    vi.mocked(checkPeriodLock).mockResolvedValueOnce({ locked: false, reason: 'no_fiscal_period' })
+    // What the posting does on such a date (createSalaryRunEntries).
+    vi.mocked(createSalaryRunEntries).mockRejectedValue(new Error('Ingen öppen räkenskapsperiod för datum 2026-04-25'))
+    enqueueMany([
+      { data: makePaidRun({ total_gross: 30000, total_tax: 7000, total_net: 23000, total_avgifter: 9426 }) },
+      // The latest recorded year: the payment date is not in the one after it.
+      { data: [{ period_start: '2024-01-01', period_end: '2024-12-31' }] },
+      { data: [{ employee_id: 'e1', employee: { employment_type: 'employee' }, line_items: [] }] },
+      { data: 'booking-claim-1' }, // claim_salary_run_booking
+    ])
+
+    const request = createMockRequest('/api/salary/runs/run-1/book', { method: 'POST' })
+    const response = await POST(request, createMockRouteParams({ id: 'run-1' }))
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; details: Record<string, unknown> }
+    }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('NO_OPEN_PERIOD_FOR_DATE')
+    expect(body.error.message).toBe(
+      'Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring → Räkenskapsår. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+    )
+    expect(body.error.details).toEqual({ date: '2026-04-25' })
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 })

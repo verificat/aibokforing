@@ -20,6 +20,7 @@ import { CompanySetupSchema, planCompanySetup } from '@/lib/company/onboarding-i
 import { createLogger } from '@/lib/logger'
 import { createSupplierInvoice } from '@/lib/supplier-invoices/create'
 import { monthKey, vatKey, type AnswerKey } from './answer-key'
+import { holdAnnualMeeting, signArsredovisning, type ArsredovisningFlow } from './arsredovisning-flow'
 import { installSimClock, setSimDay } from './clock'
 import { SimDoors } from './doors'
 import { SIM_COMPANY, type SimEvent, type SimPlan } from './generate'
@@ -70,7 +71,7 @@ const ANNUAL_REPORT_ANSWERS = {
   k2_assessment_confirmed: true,
 }
 
-async function ensurePayrollYears(supabase: SupabaseClient): Promise<void> {
+export async function ensurePayrollYears(supabase: SupabaseClient): Promise<void> {
   const { data: current, error } = await supabase.from('salary_payroll_config').select('*').eq('config_year', 2026).single()
   if (error) throw new Error(`no 2026 payroll figures: ${error.message}`)
   const { id: _id, created_at: _created, updated_at: _updated, ...figures } = current as Record<string, unknown>
@@ -80,19 +81,31 @@ async function ensurePayrollYears(supabase: SupabaseClient): Promise<void> {
   if (upsertError) throw new Error(`could not add earlier payroll years: ${upsertError.message}`)
 }
 
-async function createCompany(supabase: SupabaseClient, userId: string): Promise<string> {
+/** What a simulated aktiebolag is set up with. */
+export interface SimCompanySetup {
+  name: string
+  orgNumber: string
+  address: { line1: string; postalCode: string; city: string }
+  firstFiscalYear: { start: string; end: string }
+}
+
+export async function createCompany(
+  supabase: SupabaseClient,
+  userId: string,
+  company: SimCompanySetup = { ...SIM_COMPANY, firstFiscalYear: { start: '2024-01-01', end: '2024-12-31' } },
+): Promise<string> {
   const setup = CompanySetupSchema.parse({
-    name: SIM_COMPANY.name,
+    name: company.name,
     entity_type: 'aktiebolag',
-    org_number: SIM_COMPANY.orgNumber,
+    org_number: company.orgNumber,
     vat_registered: true,
     moms_period: 'quarterly',
     accounting_method: 'accrual',
     f_skatt: true,
-    first_fiscal_year: { start: '2024-01-01', end: '2024-12-31' },
-    address_line1: SIM_COMPANY.address.line1,
-    postal_code: SIM_COMPANY.address.postalCode,
-    city: SIM_COMPANY.address.city,
+    first_fiscal_year: company.firstFiscalYear,
+    address_line1: company.address.line1,
+    postal_code: company.address.postalCode,
+    city: company.address.city,
   })
   const plan = planCompanySetup(setup)
   if (!plan.ok) throw new Error(`company setup refused: ${plan.error}`)
@@ -112,13 +125,53 @@ async function createCompany(supabase: SupabaseClient, userId: string): Promise<
  * Two genuine payments can look alike, and the duplicate guards then ask a
  * person. The event is the person's answer here: it happened, so it is confirmed.
  */
-async function confirmingDuplicate<T>(attempt: () => Promise<T>, confirmed: (refusal: string) => Promise<T>): Promise<T> {
+export async function confirmingDuplicate<T>(attempt: () => Promise<T>, confirmed: (refusal: string) => Promise<T>): Promise<T> {
   try {
     return await attempt()
   } catch (error) {
     if (!(error instanceof Error) || !/double booking|dubbelbok|dubblettbok|dubbelbetalning/i.test(error.message)) throw error
     return confirmed(error.message)
   }
+}
+
+/** The bank rows and verifikat of a simulated company, each through its tools. */
+export function simBooks(doors: SimDoors) {
+  const bankRow = async (date: string, amount: number, description: string): Promise<string> => {
+    const stagedRows = await doors.call('gnubok_create_transactions', {
+      transactions: [{ date, amount, description, ledger_account: '1930' }],
+    })
+    const committed = await doors.approve('gnubok_create_transactions', stagedRows.operations[0].operation_id)
+    return committed.transaction_id
+  }
+  const voucher = (date: string, description: string, lines: Array<Record<string, unknown>>, acknowledged?: string[]) =>
+    doors.write('gnubok_create_voucher', {
+      entry_date: date,
+      description,
+      lines,
+      ...(acknowledged ? { acknowledged_warnings: acknowledged } : {}),
+    })
+  /** Every krona on 1930 has its bank row, so the bank and the ledger can be compared to the öre. */
+  const bankVoucher = async (
+    date: string,
+    description: string,
+    amount: number,
+    otherLines: Array<Record<string, unknown>>,
+    acknowledged?: string[],
+  ) => {
+    const bankLine = amount > 0 ? { debit_amount: amount } : { credit_amount: -amount }
+    const posted = await voucher(date, description, [...otherLines, { account_number: '1930', ...bankLine }], acknowledged)
+    await linkBankRow(date, amount, description, posted.journal_entry_id)
+    return posted
+  }
+  const linkBankRow = async (date: string, amount: number, description: string, journalEntryId: string) => {
+    const transactionId = await bankRow(date, amount, description)
+    const link = { tx_ids: [transactionId], existing_journal_entry_id: journalEntryId }
+    await confirmingDuplicate(
+      () => doors.write('gnubok_bulk_book_transactions', link),
+      () => doors.write('gnubok_bulk_book_transactions', { ...link, force: true }),
+    )
+  }
+  return { bankRow, voucher, bankVoucher, linkBankRow }
 }
 
 export interface BuildOptions {
@@ -149,6 +202,14 @@ export async function buildSimCompany(plan: SimPlan, key: AnswerKey, options: Bu
   if (roundingError) throw new Error(`could not turn öresavrundning off: ${roundingError.message}`)
   const doors = new SimDoors(supabase, companyId, userId)
   const log = createLogger('sim')
+  const arsredovisningFlow = (year: number): ArsredovisningFlow => ({
+    doors,
+    supabase,
+    log,
+    plan,
+    year,
+    fiscalPeriodId: fiscalPeriods[year],
+  })
 
   await doors.write('gnubok_update_company_settings', {
     bankgiro: SIM_COMPANY.bankgiro,
@@ -207,41 +268,7 @@ export async function buildSimCompany(plan: SimPlan, key: AnswerKey, options: Bu
   const invoices = new Map<string, string>()
   const supplierInvoices = new Map<string, { id: string; gross: number }>()
 
-  const bankRow = async (date: string, amount: number, description: string): Promise<string> => {
-    const stagedRows = await doors.call('gnubok_create_transactions', {
-      transactions: [{ date, amount, description, ledger_account: '1930' }],
-    })
-    const committed = await doors.approve('gnubok_create_transactions', stagedRows.operations[0].operation_id)
-    return committed.transaction_id
-  }
-  const voucher = (date: string, description: string, lines: Array<Record<string, unknown>>, acknowledged?: string[]) =>
-    doors.write('gnubok_create_voucher', {
-      entry_date: date,
-      description,
-      lines,
-      ...(acknowledged ? { acknowledged_warnings: acknowledged } : {}),
-    })
-  /** Every krona on 1930 has its bank row, so the bank and the ledger can be compared to the öre. */
-  const bankVoucher = async (
-    date: string,
-    description: string,
-    amount: number,
-    otherLines: Array<Record<string, unknown>>,
-    acknowledged?: string[],
-  ) => {
-    const bankLine = amount > 0 ? { debit_amount: amount } : { credit_amount: -amount }
-    const posted = await voucher(date, description, [...otherLines, { account_number: '1930', ...bankLine }], acknowledged)
-    await linkBankRow(date, amount, description, posted.journal_entry_id)
-    return posted
-  }
-  const linkBankRow = async (date: string, amount: number, description: string, journalEntryId: string) => {
-    const transactionId = await bankRow(date, amount, description)
-    const link = { tx_ids: [transactionId], existing_journal_entry_id: journalEntryId }
-    await confirmingDuplicate(
-      () => doors.write('gnubok_bulk_book_transactions', link),
-      () => doors.write('gnubok_bulk_book_transactions', { ...link, force: true }),
-    )
-  }
+  const { bankRow, voucher, bankVoucher, linkBankRow } = simBooks(doors)
 
   async function play(event: SimEvent): Promise<void> {
     switch (event.type) {
@@ -520,6 +547,12 @@ export async function buildSimCompany(plan: SimPlan, key: AnswerKey, options: Bu
         await doors.write('gnubok_update_arsredovisning_compliance', { fiscal_period_id, ...ANNUAL_REPORT_ANSWERS })
         return
       }
+      case 'annual_report_signed':
+        await signArsredovisning(arsredovisningFlow(event.year))
+        return
+      case 'annual_meeting':
+        await holdAnnualMeeting(arsredovisningFlow(event.year), event.date, key.years[event.year].result)
+        return
       case 'corporate_tax_paid': {
         const tax = key.corporateTax[event.year]
         const pension = key.pensionTax[event.year] ?? 0
@@ -539,7 +572,8 @@ export async function buildSimCompany(plan: SimPlan, key: AnswerKey, options: Bu
     try {
       await play(event)
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
+      // A database refusal arrives as a plain object: its fields are the finding.
+      const message = error instanceof Error ? error.message : JSON.stringify(error)
       throw new Error(`${event.date} ${event.type}: ${message}\n${JSON.stringify(event)}`, { cause: error })
     }
     played += 1

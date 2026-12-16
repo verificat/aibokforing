@@ -1,6 +1,6 @@
 import { randomUUID } from 'crypto'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { getPool, withUserContext } from './setup'
+import { getClient, getPool, withUserContext } from './setup'
 import {
   seedCompany,
   insertCashAccount,
@@ -228,20 +228,31 @@ describe('list_verifikat_missing_underlag', () => {
     // company is not this company's underlag. a1 and a2 stay missing, so the
     // totals the other cases expect are unchanged.
     const other = await seedCompany()
-    await getPool().query(
-      `INSERT INTO public.document_attachments
-         (id, user_id, company_id, journal_entry_id, file_name, mime_type,
-          file_size_bytes, storage_path, sha256_hash, upload_source)
-       VALUES ($1, $2, $3, $4, 'annat-bolag.pdf', 'application/pdf', 1024, $5, $6, 'file_upload')`,
-      [
-        randomUUID(),
-        other.userId,
-        other.companyId,
-        a1,
-        `documents/${other.companyId}/annat-bolag.pdf`,
-        randomUUID().replace(/-/g, '').padEnd(64, '0'),
-      ],
-    )
+    // A document goes on its own company's verifikat (20261211063050): off for this one.
+    const client = await getClient()
+    try {
+      await client.query('BEGIN')
+      await client.query('ALTER TABLE public.document_attachments DISABLE TRIGGER document_attachments_same_company')
+      await client.query(
+        `INSERT INTO public.document_attachments
+           (id, user_id, company_id, journal_entry_id, file_name, mime_type,
+            file_size_bytes, storage_path, sha256_hash, upload_source)
+         VALUES ($1, $2, $3, $4, 'annat-bolag.pdf', 'application/pdf', 1024, $5, $6, 'file_upload')`,
+        [
+          randomUUID(),
+          other.userId,
+          other.companyId,
+          a1,
+          `documents/${other.companyId}/annat-bolag.pdf`,
+          randomUUID().replace(/-/g, '').padEnd(64, '0'),
+        ],
+      )
+      await client.query('ALTER TABLE public.document_attachments ENABLE TRIGGER document_attachments_same_company')
+      await client.query('COMMIT')
+    } finally {
+      await client.query('ROLLBACK').catch(() => {})
+      client.release()
+    }
     await getPool().query(
       `INSERT INTO public.journal_entry_no_doc_required (journal_entry_id, company_id, user_id, reason)
        VALUES ($1, $2, $3, 'annat bolag')`,
@@ -355,8 +366,8 @@ describe('list_verifikat_missing_underlag', () => {
   it('is not executable by anon', async () => {
     const { rows } = await getPool().query<{ anon: boolean; authenticated: boolean }>(
       `SELECT
-         has_function_privilege('anon', 'public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer)', 'EXECUTE') AS anon,
-         has_function_privilege('authenticated', 'public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer)', 'EXECUTE') AS authenticated`,
+         has_function_privilege('anon', 'public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer, boolean)', 'EXECUTE') AS anon,
+         has_function_privilege('authenticated', 'public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer, boolean)', 'EXECUTE') AS authenticated`,
     )
     expect(rows[0]).toEqual({ anon: false, authenticated: true })
   })
@@ -610,7 +621,7 @@ describe('list_verifikat_missing_underlag sorted by Belopp', () => {
     const { rows } = await getPool().query<{ per_row: boolean; set: boolean; definition: string }>(
       `SELECT to_regprocedure('public.display_amount(public.journal_entries)') IS NOT NULL AS per_row,
               to_regprocedure('public.verifikat_display_amounts(uuid, uuid[])') IS NOT NULL AS set,
-              pg_get_functiondef('public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer)'::regprocedure) AS definition`,
+              pg_get_functiondef('public.list_verifikat_missing_underlag(uuid, uuid, text, date, date, text, text, integer, text[], integer, integer, boolean)'::regprocedure) AS definition`,
     )
     expect({ per_row: rows[0].per_row, set: rows[0].set }).toEqual({ per_row: false, set: true })
     // No body of the rule of its own: the amounts come from the set function.

@@ -46,6 +46,7 @@
  * it always has. Every failure here is logged and answered the same way.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { stagedAccountsToAdd } from '@/lib/bookkeeping/accounts-on-approval'
 import type { Logger } from '@/lib/logger'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
 import { commitPendingOperation, type CommitResult } from '@/lib/pending-operations/commit'
@@ -139,13 +140,18 @@ export async function applyCompanyGrant(
   // Hard blocks (accounted#130 step 2): a booking a booking review rule
   // matches is never let through by a grant. Asked before the claim, so no
   // use is claimed; the approval gate and commit_journal_entry refuse it too.
-  const { data: staged } = await supabase
+  const { data: staged, error: stagedError } = await supabase
     .from('pending_operations')
     .select('operation_type, params, preview_data')
     .eq('id', operationId)
     .eq('company_id', companyId)
     .maybeSingle()
-  if (staged && (await stagedBookingReview(supabase, companyId, staged as Pick<PendingOperation, 'operation_type' | 'params' | 'preview_data'>))) {
+  // Unread, the blocks below cannot be asked: the operation waits for a person.
+  if (stagedError) {
+    log.warn('grant not applied: the staged operation could not be read; the operation waits for a person', { operationId, code: stagedError.code })
+    return { applied: false, reason: 'claim_failed' }
+  }
+  if (staged &&(await stagedBookingReview(supabase, companyId, staged as Pick<PendingOperation, 'operation_type' | 'params' | 'preview_data'>))) {
     log.info('grant did not apply: a booking review rule matches', { operationId })
     return { applied: false, reason: 'booking_review_rule' }
   }
@@ -154,6 +160,27 @@ export async function applyCompanyGrant(
   if (staged?.operation_type === 'categorize_transaction' && (staged.params as Record<string, unknown> | null)?.confirm_foreign_seller_vat === true) {
     log.info('grant did not apply: the booking confirms a foreign seller VAT', { operationId })
     return { applied: false, reason: 'foreign_seller_vat' }
+  }
+  // A booking that also pins a document (document_id) waits for a person: a
+  // rule names a bank line's accounts, never its underlag, and once booked
+  // the document is the verifikat's underlag for good.
+  if (staged?.operation_type === 'categorize_transaction' && (staged.params as Record<string, unknown> | null)?.document_id != null) {
+    log.info('grant did not apply: the booking attaches a document', { operationId })
+    return { applied: false, reason: 'document_attach' }
+  }
+  // A booking whose approval adds an account to the chart waits for a person:
+  // a rule names accounts the chart has, and only a person adds one.
+  if (stagedAccountsToAdd(staged?.preview_data).length > 0) {
+    log.info('grant did not apply: the booking adds an account to the chart', { operationId })
+    return { applied: false, reason: 'adds_account' }
+  }
+  // A representation meal staged with its head count waits for a person: the
+  // deduction rests on who took part and why, which a rule never covers, and
+  // the claim does not read the head count or the receipt's VAT per rate.
+  const stagedParams = staged?.operation_type === 'categorize_transaction' ? (staged.params as Record<string, unknown> | null) : null
+  if (stagedParams?.representation_participants != null || stagedParams?.representation_vat_breakdown != null) {
+    log.info('grant did not apply: the booking states a representation head count', { operationId })
+    return { applied: false, reason: 'representation' }
   }
 
   let claim: ClaimResult

@@ -54,7 +54,23 @@ vi.mock('@/lib/stripe/client', () => ({
   priceIdForPlan: vi.fn().mockReturnValue('price_123'),
 }))
 
+// The byrå's ask to pay (lib/byra-billing) has its own tests; here only how
+// it moves the first charge. None by default.
+const readByraPayRequestMock = vi.hoisted(() => vi.fn())
+const byraBillingOnMock = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/byra-billing/actions', () => ({
+  readByraPayRequest: (...args: unknown[]) => readByraPayRequestMock(...args),
+}))
+vi.mock('@/lib/byra-billing/config', () => ({ byraBillingConfigured: () => byraBillingOnMock() }))
+// Which price a byrå's client is sold has its own tests
+// (lib/byra-billing/__tests__/client-price.test.ts); the list prices by default.
+const byraClientPriceMock = vi.hoisted(() => vi.fn())
+vi.mock('@/lib/byra-billing/client-price', () => ({
+  byraClientPrice: (...args: unknown[]) => byraClientPriceMock(...args),
+}))
+
 import { POST } from '../checkout/route'
+import { priceIdForPlan } from '@/lib/stripe/client'
 
 const routeParams = { params: Promise.resolve({}) }
 
@@ -81,6 +97,9 @@ beforeEach(() => {
     lookupFailed: false,
   }))
   guardSandboxMock.mockResolvedValue(null)
+  readByraPayRequestMock.mockResolvedValue(null)
+  byraBillingOnMock.mockReturnValue(true)
+  byraClientPriceMock.mockResolvedValue('list')
   requireAuthMock.mockResolvedValue({
     user: { id: 'user-1', email: 'u@example.com', is_anonymous: false },
     supabase: userSupabase,
@@ -329,6 +348,96 @@ describe('POST /api/billing/checkout', () => {
     )
   })
 
+  it("defers the first charge to the end of the byrå's test for a client its byrå asked to pay itself", async () => {
+    const testEnd = new Date(Date.now() + 20 * 24 * 3600 * 1000).toISOString()
+    readByraPayRequestMock.mockResolvedValue({ teamName: 'Byrån AB', chargeFrom: testEnd })
+    enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
+    enqueue({ data: null }) // no trial grant: byrå clients have none
+    sessionsCreate.mockResolvedValue({ url: 'https://stripe.test/session' })
+
+    const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: {} })
+    const { status } = await parseJsonResponse(await POST(req, routeParams))
+
+    expect(status).toBe(200)
+    expect(readByraPayRequestMock).toHaveBeenCalledWith(serviceSupabase, 'company-1')
+    expect(sessionsCreate.mock.calls[0][0].subscription_data.trial_end).toBe(Math.floor(new Date(testEnd).getTime() / 1000))
+  })
+
+  describe("a byrå's client", () => {
+    it('is charged the byrå price whatever plan was picked', async () => {
+      byraClientPriceMock.mockResolvedValue({ priceId: 'price_byra', plan: 'monthly', amountExVat: 199 })
+      enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
+      enqueue({ data: null }) // no trial grant
+      sessionsCreate.mockResolvedValue({ url: 'https://stripe.test/session' })
+
+      const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: { plan: 'yearly' } })
+      const { status } = await parseJsonResponse(await POST(req, routeParams))
+
+      expect(status).toBe(200)
+      expect(byraClientPriceMock).toHaveBeenCalledWith(serviceSupabase, expect.any(Function), 'company-1')
+      expect(sessionsCreate.mock.calls[0][0].line_items).toEqual([{ price: 'price_byra', quantity: 1 }])
+    })
+
+    it('is refused (502, no customer, no session) when the byrå price cannot be read', async () => {
+      byraClientPriceMock.mockResolvedValue('unreadable')
+
+      const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: {} })
+      const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await POST(req, routeParams))
+
+      expect(status).toBe(502)
+      expect(body.error.code).toBe('PRICE_LOOKUP_FAILED')
+      expect(customersCreate).not.toHaveBeenCalled()
+      expect(sessionsCreate).not.toHaveBeenCalled()
+    })
+
+    it('fails closed (500, no session) when it cannot be read whether the company is one', async () => {
+      byraClientPriceMock.mockRejectedValue(new Error('companies read failed'))
+
+      const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: {} })
+      const res = await POST(req, routeParams)
+
+      expect(res.status).toBe(500)
+      expect(sessionsCreate).not.toHaveBeenCalled()
+    })
+  })
+
+  it('charges the list price of the plan picked for everyone else', async () => {
+    vi.mocked(priceIdForPlan).mockReturnValueOnce('price_yearly')
+    enqueue({ data: { stripe_customer_id: 'cus_existing' } })
+    enqueue({ data: null })
+    sessionsCreate.mockResolvedValue({ url: 'https://stripe.test/session' })
+
+    const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: { plan: 'yearly' } })
+    await POST(req, routeParams)
+
+    expect(priceIdForPlan).toHaveBeenCalledWith('yearly')
+    expect(sessionsCreate.mock.calls[0][0].line_items).toEqual([{ price: 'price_yearly', quantity: 1 }])
+  })
+
+  it('asks nothing of byrå billing where it is off', async () => {
+    byraBillingOnMock.mockReturnValue(false)
+    readByraPayRequestMock.mockRejectedValue(new Error('relation does not exist'))
+    enqueue({ data: { stripe_customer_id: 'cus_existing' } })
+    enqueue({ data: null })
+    sessionsCreate.mockResolvedValue({ url: 'https://stripe.test/session' })
+
+    const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: {} })
+    const res = await POST(req, routeParams)
+    expect(res.status).toBe(200)
+    expect(readByraPayRequestMock).not.toHaveBeenCalled()
+  })
+
+  it('fails closed (500, no Stripe session) when the byrå ask cannot be read', async () => {
+    readByraPayRequestMock.mockRejectedValue(new Error('byra_company_payers read failed'))
+    enqueue({ data: { stripe_customer_id: 'cus_existing' } })
+    enqueue({ data: null })
+
+    const req = createMockRequest('/api/billing/checkout', { method: 'POST', body: {} })
+    const res = await POST(req, routeParams)
+    expect(res.status).toBe(500)
+    expect(sessionsCreate).not.toHaveBeenCalled()
+  })
+
   it('bills immediately when the trial is inside the 48h Stripe floor', async () => {
     const trialEnd = new Date(Date.now() + 24 * 3600 * 1000).toISOString()
     enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
@@ -467,6 +576,7 @@ describe('POST /api/billing/checkout', () => {
     const ADDRESS = { line1: 'Storgatan 1', postal_code: '111 22', city: 'Stockholm', country: 'SE' }
 
     function companyRows(kind: 'ab' | 'ef') {
+      enqueueUser({ data: { email: 'u@example.com' } }) // the payer's profile
       if (kind === 'ab') {
         enqueueUser({ data: { name: 'Bolaget AB', org_number: '5566778899', entity_type: 'aktiebolag' } })
         enqueueUser({
@@ -644,16 +754,17 @@ describe('POST /api/billing/checkout', () => {
       expect(sessionsCreate.mock.calls[0][0].custom_text).toBeUndefined()
     })
 
-    it('opens Checkout as before, touching no customer, when the company read fails', async () => {
+    it('opens Checkout as before, writing no identity, when the company read fails', async () => {
       enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
       enqueue({ data: null }) // no trial grant
+      enqueueUser({ data: { email: 'u@example.com' } }) // the payer's profile
       enqueueUser({ data: null, error: { message: 'boom' } })
       enqueueUser({ data: null })
 
       const { status } = await parseJsonResponse(await checkout())
 
       expect(status).toBe(200)
-      expect(customersUpdate).not.toHaveBeenCalled()
+      expect(customersUpdate.mock.calls).toEqual([['cus_existing', { email: 'u@example.com' }]])
       expect(sessionsCreate).toHaveBeenCalledWith(
         expect.objectContaining({
           tax_id_collection: { enabled: true },
@@ -661,6 +772,86 @@ describe('POST /api/billing/checkout', () => {
           customer_update: { name: 'auto', address: 'auto' },
         }),
       )
+    })
+  })
+
+  // Checkout shows the email the Stripe customer holds and does not let the
+  // payer change it, so a customer left by an unfinished checkout must not
+  // keep the address the account had then.
+  describe("the payer's email", () => {
+    function signedInAs(email: string | null) {
+      requireAuthMock.mockResolvedValue({
+        user: { id: 'user-1', email, is_anonymous: false },
+        supabase: userSupabase,
+        error: null,
+      })
+    }
+
+    function checkout() {
+      sessionsCreate.mockResolvedValue({ url: 'https://stripe.test/session' })
+      return POST(createMockRequest('/api/billing/checkout', { method: 'POST', body: {} }), routeParams)
+    }
+
+    it('puts the new address on a reused customer before Checkout opens, after the account changed address', async () => {
+      signedInAs('new@example.com')
+      enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // left by an unfinished checkout
+      enqueue({ data: null }) // no trial grant
+      enqueueUser({ data: { email: 'new@example.com' } })
+
+      const { status } = await parseJsonResponse(await checkout())
+
+      expect(status).toBe(200)
+      expect(customersCreate).not.toHaveBeenCalled()
+      expect(customersUpdate).toHaveBeenCalledWith('cus_existing', { email: 'new@example.com' })
+      expect(customersUpdate.mock.invocationCallOrder[0]).toBeLessThan(sessionsCreate.mock.invocationCallOrder[0])
+    })
+
+    it('takes the address the account has now when the access token still carries the old one', async () => {
+      signedInAs('old@example.com')
+      enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
+      enqueue({ data: null }) // no trial grant
+      enqueueUser({ data: { email: 'new@example.com' } })
+
+      await checkout()
+
+      expect(customersUpdate).toHaveBeenCalledWith('cus_existing', { email: 'new@example.com' })
+    })
+
+    it('creates the customer under the address the account has now', async () => {
+      signedInAs('old@example.com')
+      enqueue({ data: null }) // no subscription row
+      enqueue({ data: null }) // no trial grant
+      enqueue({ data: null }) // upsert result
+      customersCreate.mockResolvedValue({ id: 'cus_new' })
+      enqueueUser({ data: { email: 'new@example.com' } })
+
+      await checkout()
+
+      expect(customersCreate).toHaveBeenCalledWith({ email: 'new@example.com', metadata: { company_id: 'company-1' } })
+      expect(customersUpdate).not.toHaveBeenCalled()
+    })
+
+    it('never touches the customer of a company that already pays: its address is changed in the portal', async () => {
+      enqueue({ data: { stripe_customer_id: 'cus_existing', stripe_subscription_id: 'sub_1' } }) // subscription row
+      enqueue({ data: null }) // no trial grant
+      subscriptionsList.mockResolvedValue({ data: [{ id: 'sub_1', status: 'active', metadata: {} }] })
+
+      const { status } = await parseJsonResponse(await checkout())
+
+      expect(status).toBe(409)
+      expect(customersUpdate).not.toHaveBeenCalled()
+    })
+
+    it('opens Checkout when Stripe refuses the address', async () => {
+      enqueue({ data: { stripe_customer_id: 'cus_existing' } }) // subscription row
+      enqueue({ data: null }) // no trial grant
+      enqueueUser({ data: { email: 'new@example.com' } })
+      customersUpdate.mockRejectedValue(new Error('email_invalid'))
+
+      const { status } = await parseJsonResponse(await checkout())
+
+      expect(status).toBe(200)
+      expect(sessionsCreate).toHaveBeenCalled()
     })
   })
 })

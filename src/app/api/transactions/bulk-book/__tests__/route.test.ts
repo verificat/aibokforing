@@ -104,6 +104,11 @@ vi.mock('@/lib/reports/vat-revenue-accounts', async (importOriginal) => ({
 // with the booking's own queries: no question unless a test sets one.
 const filedVat = vi.hoisted(() => ({ filedPeriodBulkBookWarning: vi.fn() }))
 vi.mock('@/lib/transactions/filed-vat-bulk-book', () => filedVat)
+// The question about rows dated after today reads the rows
+// (lib/transactions/dated-ahead-booking.ts, tested there): stubbed the same
+// way, no question unless a test sets one.
+const datedAhead = vi.hoisted(() => ({ bulkBookDatedAheadWarning: vi.fn() }))
+vi.mock('@/lib/transactions/dated-ahead-booking', () => datedAhead)
 
 import { POST } from '../route'
 import { eventBus } from '@/lib/events/bus'
@@ -651,6 +656,59 @@ describe('POST /api/transactions/bulk-book: mixed-currency guard', () => {
     expect(mockSupabase.rpc).not.toHaveBeenCalled()
   })
 
+  it('links a homogeneous non-SEK selection to a posted verifikat through the RPC, which measures it in that currency', async () => {
+    // A link posts no line, so no rate is needed: the RPC measures the rows
+    // against the verifikat's lines in USD (amount_in_currency).
+    enqueue({
+      data: [
+        { id: TX1, amount: 100, currency: 'USD', description: 'Stripe 1', date: '2026-12-01' },
+        { id: TX2, amount: 25, currency: 'USD', description: 'Stripe 2', date: '2026-12-01' },
+      ],
+      error: null,
+    })
+    enqueue({
+      data: { ok: true, mode: 'link_existing', journal_entry_id: JE, linked_tx_count: 2, tx_sum: 125 },
+      error: null,
+    })
+    enqueue({ data: [], error: null })
+
+    const request = createMockRequest('/api/transactions/bulk-book', {
+      method: 'POST',
+      body: { tx_ids: [TX1, TX2], existing_journal_entry_id: JE },
+    })
+    const response = await POST(request, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ data: { mode: string; tx_sum: number } }>(response)
+    expect(status).toBe(200)
+    expect(body.data).toMatchObject({ mode: 'link_existing', tx_sum: 125 })
+    expect(mockSupabase.rpc).toHaveBeenCalledWith(
+      'bulk_book_transactions',
+      expect.objectContaining({ p_existing_journal_entry_id: JE, p_new_entry: null }),
+    )
+  })
+
+  it('passes on the RPC refusal of a verifikat whose line states no amount in the rows\' currency', async () => {
+    enqueue({
+      data: [
+        { id: TX1, amount: 100, currency: 'USD', description: 'Stripe 1', date: '2026-12-01' },
+        { id: TX2, amount: 25, currency: 'USD', description: 'Stripe 2', date: '2026-12-01' },
+      ],
+      error: null,
+    })
+    enqueue({
+      data: { ok: false, code: 'BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT', details: { account: '1932', currency: 'USD' } },
+      error: null,
+    })
+
+    const request = createMockRequest('/api/transactions/bulk-book', {
+      method: 'POST',
+      body: { tx_ids: [TX1, TX2], existing_journal_entry_id: JE },
+    })
+    const response = await POST(request, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT')
+  })
+
   it('books a single-currency manual_lines selection', async () => {
     // Tx fetch: both SEK.
     enqueue({
@@ -864,12 +922,13 @@ describe('POST /api/transactions/bulk-book: duplicate guard', () => {
     )
   })
 
-  it('passes each row\'s provider identity, so two Stripe bookings with different ids never pair (crm#1271)', async () => {
+  it('passes each row\'s provider identity and bank balance, so two Stripe bookings with different ids never pair (crm#1271)', async () => {
     const STRIPE_TXS = SEK_TXS.map((tx, i) => ({
       ...tx,
       external_id: `stripe_acct_A_txn_${i}_fee`,
       import_source: 'stripe',
       bank_connection_id: null,
+      balance_after: 10_000 + i,
     }))
     enqueue({ data: STRIPE_TXS, error: null })
     enqueue({
@@ -895,6 +954,7 @@ describe('POST /api/transactions/bulk-book: duplicate guard', () => {
         external_id: 'stripe_acct_A_txn_1_fee',
         import_source: 'stripe',
         bank_connection_id: null,
+        balance_after: 10_001,
       }),
       expect.anything(),
     )
@@ -1432,6 +1492,102 @@ describe('POST /api/transactions/bulk-book: the filed-momsperiod question', () =
     enqueueBooking()
 
     const { status } = await parseJsonResponse(await post({ ...BODY, confirm_filed_vat_period: true }))
+
+    expect(status).toBe(200)
+    expect(acknowledged()).toHaveLength(0)
+  })
+})
+
+// A new samlingsverifikat dated after today is asked as a typed verifikat is
+// (VOUCHER_NEEDS_CONFIRMATION, acknowledged_warnings).
+describe('POST /api/transactions/bulk-book: the date-ahead question', () => {
+  const mockUser = { id: 'user-1', email: 'test@test.se' }
+  const AHEAD = {
+    code: 'VOUCHER_DATED_AHEAD',
+    message_sv: 'Verifikationen är daterad 2027-01-20, efter dagens datum 2026-12-16. Stäm av datumet mot underlaget.',
+    message_en: "The voucher is dated 2027-01-20, after today's date 2026-12-16. Check the date against the underlag.",
+    details: { entry_date: '2027-01-20', today: '2026-12-16' },
+  }
+  const BODY = {
+    tx_ids: [TX1, TX2],
+    entry_description: 'Samlingsverifikation',
+    manual_lines: [
+      { account_number: '1930', debit_amount: 200, credit_amount: 0, currency: 'SEK' },
+      { account_number: '3001', debit_amount: 0, credit_amount: 200, currency: 'SEK' },
+    ],
+  }
+  function enqueueBooking() {
+    enqueue({
+      data: [
+        { id: TX1, amount: 100, currency: 'SEK', description: 'Swish', date: '2027-01-20' },
+        { id: TX2, amount: 100, currency: 'SEK', description: 'Swish', date: '2027-01-20' },
+      ],
+      error: null,
+    })
+    enqueue({ data: [], error: null })
+    enqueue({ data: [{ account_number: '1930' }, { account_number: '3001' }], error: null })
+    enqueue({ data: [], error: null })
+    enqueue({
+      data: { ok: true, mode: 'create_new', journal_entry_id: JE, voucher_series: 'A', voucher_number: 14, linked_tx_count: 2, tx_sum: 200 },
+      error: null,
+    })
+    enqueue({ data: [], error: null })
+  }
+  const post = (body: Record<string, unknown>) =>
+    POST(createMockRequest('/api/transactions/bulk-book', { method: 'POST', body }), createMockRouteParams({}))
+  const acknowledged = () =>
+    vi.mocked(appendProcessingHistory).mock.calls.filter(([event]) => event.eventType === 'VoucherWarningsAcknowledged')
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    reset()
+    mockSupabase.auth.getUser.mockResolvedValue({ data: { user: mockUser } })
+    vi.mocked(detectBookingDuplicate).mockResolvedValue(null)
+    filedVat.filedPeriodBulkBookWarning.mockResolvedValue(null)
+    datedAhead.bulkBookDatedAheadWarning.mockResolvedValue(null)
+  })
+
+  it('refuses with VOUCHER_NEEDS_CONFIRMATION and the warning until the code is acknowledged, and books nothing', async () => {
+    datedAhead.bulkBookDatedAheadWarning.mockResolvedValue(AHEAD)
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string; details: { warnings: unknown[] } } }>(await post(BODY))
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('VOUCHER_NEEDS_CONFIRMATION')
+    expect(body.error.details.warnings).toEqual([AHEAD])
+    expect(mockSupabase.from).not.toHaveBeenCalled()
+    expect(mockSupabase.rpc).not.toHaveBeenCalled()
+    expect(datedAhead.bulkBookDatedAheadWarning).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: 'company-1', userId: 'user-1' }),
+      expect.objectContaining({ tx_ids: [TX1, TX2] }),
+    )
+  })
+
+  it('books with the code acknowledged and records the verifikat as booked past the warning', async () => {
+    datedAhead.bulkBookDatedAheadWarning.mockResolvedValue(AHEAD)
+    enqueueBooking()
+
+    const { status, body } = await parseJsonResponse<{ data: { journal_entry_id: string } }>(
+      await post({ ...BODY, acknowledged_warnings: ['VOUCHER_DATED_AHEAD'] }),
+    )
+
+    expect(status, JSON.stringify(body)).toBe(200)
+    expect(body.data.journal_entry_id).toBe(JE)
+    // The answer stays at the door: neither the question nor the RPC is handed it.
+    const asked = datedAhead.bulkBookDatedAheadWarning.mock.calls[0][1] as Record<string, unknown>
+    expect(asked).not.toHaveProperty('acknowledged_warnings')
+    expect(JSON.stringify(mockSupabase.rpc.mock.calls)).not.toContain('acknowledged_warnings')
+    expect(acknowledged()).toHaveLength(1)
+    expect(acknowledged()[0][0]).toMatchObject({
+      aggregateId: JE,
+      payload: { journal_entry_id: JE, door: 'dashboard_bulk_book', codes: ['VOUCHER_DATED_AHEAD'] },
+    })
+  })
+
+  it('books without a question, and records nothing, when the rows are not dated ahead', async () => {
+    enqueueBooking()
+
+    const { status } = await parseJsonResponse(await post(BODY))
 
     expect(status).toBe(200)
     expect(acknowledged()).toHaveLength(0)

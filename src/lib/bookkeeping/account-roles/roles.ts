@@ -48,6 +48,10 @@ export const ACCOUNT_ROLES = [
   'operating_fx_gain',
   /** Exchange-rate losses on operating receivables and payables (not on financial items). */
   'operating_fx_loss',
+  /** Exchange-rate gains on short-term financial items: a bank account kept in a foreign currency. */
+  'financial_fx_gain',
+  /** Exchange-rate losses on short-term financial items: a bank account kept in a foreign currency. */
+  'financial_fx_loss',
   /** Input VAT the buyer self-assesses on a reverse-charge acquisition from abroad (EU or third country). */
   'input_vat_reverse_charge_foreign',
   /** Input VAT the buyer self-assesses on a domestic reverse-charge purchase. */
@@ -80,6 +84,19 @@ export const ACCOUNT_ROLES = [
    * no supply and no VAT.
    */
   'late_payment_interest_income',
+  /**
+   * Output VAT the buyer self-assesses on a reverse-charge purchase at 25 %:
+   * the credit of the self-assessed pair whose debit is the reverse-charge
+   * input VAT of the same purchase.
+   */
+  'output_vat_reverse_charge_25',
+  /**
+   * A card acquirer's or payment provider's balance: what it owes the company
+   * for a sale until its payout reaches the bank.
+   */
+  'payment_provider_balance',
+  /** Exercise and wellness the employer pays for its staff (in Sweden friskvård). */
+  'staff_wellness',
 ] as const
 
 export type AccountRole = (typeof ACCOUNT_ROLES)[number]

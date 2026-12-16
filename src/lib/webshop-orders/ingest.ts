@@ -8,7 +8,9 @@ import { createLogger } from '@/lib/logger'
 import type { Currency, WebshopOrder } from '@/types'
 import type {
   WebshopOrderRemovalResult,
+  WebshopOrderRowOutcome,
   WebshopOrderUpsert,
+  WebshopOrderUpsertOptions,
   WebshopOrderUpsertResult,
 } from './types'
 
@@ -38,10 +40,19 @@ const log = createLogger('webshop-orders/ingest')
  *   legacy_transaction_id set, and the booking route refuses to double-book.
  * - Refund parenting: refund rows resolve parent_external_id to
  *   parent_order_id (parent in the same batch or already in the table).
+ * - The answer per row (result.rows): what was done with each incoming row,
+ *   for a caller that names every row in its own answer (the API import).
+ *   With `dryRun` the same decisions are made and nothing is written.
  */
 
 /** Batch size for selects/inserts; keeps PostgREST URLs and payloads sane. */
 const CHUNK_SIZE = 200
+
+/**
+ * Stands in for the id of a row a dry run would insert, so a refund later in
+ * the same call finds its order as it would after the insert. Never written.
+ */
+const DRY_RUN_ROW_ID = 'dry-run'
 
 /** Financial fields the freeze protects; compared to detect remote drift. */
 const FINANCIAL_FIELDS = [
@@ -85,11 +96,15 @@ type ExistingRow = Pick<
   | 'customer_email'
   | 'customer_orgnr'
   | 'customer_country'
+  | 'customer_country_taxed'
+  | 'customer_address_country'
   | 'customer_address_line1'
   | 'customer_address_line2'
   | 'customer_postal_code'
   | 'customer_city'
+  | 'customer_vat_number'
   | 'ships_nothing'
+  | 'ships_everything'
   | 'vat_breakdown'
   | 'line_items'
 >
@@ -119,15 +134,23 @@ function isFrozen(
  * values are identical (that bug falsely flagged every booked row as
  * remote-changed on the first re-poll). Array ORDER is preserved by jsonb,
  * so element-by-element field comparison is exact.
+ *
+ * `ignoreNet`: a booked Shopify row compares the rate and tax per bucket
+ * only. Shopify reports no net, the sync works it out from the total and the
+ * tax, so with the total, the total tax and every rate's tax unchanged a
+ * moved net is our reading of the same order changing (the one-rate net
+ * became total less tax), not the store. Platforms that report their own
+ * nets keep comparing them.
  */
 function sameVatBreakdown(
   a: ExistingRow['vat_breakdown'],
   b: WebshopOrderUpsert['vat_breakdown'],
+  { ignoreNet = false }: { ignoreNet?: boolean } = {},
 ): boolean {
   if (a.length !== b.length) return false
   return a.every(
     (bucket, i) =>
-      bucket.rate === b[i].rate && bucket.net === b[i].net && bucket.tax === b[i].tax,
+      bucket.rate === b[i].rate && (ignoreNet || bucket.net === b[i].net) && bucket.tax === b[i].tax,
   )
 }
 
@@ -159,9 +182,24 @@ function isUtcDayOfSameInstant(stored: string | null, incoming: string | null): 
 }
 
 /**
+ * Whether the row's sender states every figure itself: a row sent over the
+ * API (platform 'api', lib/webshop-orders/api-import.ts). No reading of ours
+ * stands between the sender and the row, so nothing it sends differently is
+ * our reading changing: a booked api row is compared as it is.
+ */
+function senderStatesEveryFigure(incoming: Pick<WebshopOrderUpsert, 'platform'>): boolean {
+  return incoming.platform === 'api'
+}
+
+/**
  * `frozen`: a booked row compares its dates with isUtcDayOfSameInstant, so a
  * row booked on the UTC day is not flagged as changed in the store after
- * booking. Its verifikat keeps the date it was booked with.
+ * booking. Its verifikat keeps the date it was booked with. Not for a row
+ * sent over the API, which was never stored on a UTC day: its sender states
+ * the Swedish day, so a date one day later is a changed date (a sale moved
+ * from 31 December to 1 January is another VAT period and another year). A
+ * Shopify row's VAT buckets are compared without their nets
+ * (sameVatBreakdown).
  */
 function financialsDiffer(
   existing: ExistingRow,
@@ -174,6 +212,7 @@ function financialsDiffer(
     if (before === after) continue
     if (
       frozen &&
+      !senderStatesEveryFigure(incoming) &&
       (field === 'order_date' || field === 'paid_date') &&
       isUtcDayOfSameInstant(before as string | null, after as string | null)
     ) {
@@ -181,7 +220,9 @@ function financialsDiffer(
     }
     return true
   }
-  return !sameVatBreakdown(existing.vat_breakdown, incoming.vat_breakdown)
+  return !sameVatBreakdown(existing.vat_breakdown, incoming.vat_breakdown, {
+    ignoreNet: frozen && incoming.platform === 'shopify',
+  })
 }
 
 /** Non-financial fields that keep syncing on every row, frozen or not. */
@@ -241,7 +282,10 @@ export async function upsertWebshopOrders(
   companyId: string,
   userId: string,
   rows: WebshopOrderUpsert[],
+  { dryRun = false }: WebshopOrderUpsertOptions = {},
 ): Promise<WebshopOrderUpsertResult> {
+  // What was done with each row, answered as result.rows.
+  const outcomes: WebshopOrderRowOutcome[] = []
   const result: WebshopOrderUpsertResult = {
     inserted: 0,
     updated: 0,
@@ -249,6 +293,7 @@ export async function upsertWebshopOrders(
     frozenFlagged: 0,
     crossMarked: 0,
     errors: 0,
+    rows: outcomes,
   }
   if (rows.length === 0) return result
 
@@ -284,7 +329,7 @@ export async function upsertWebshopOrders(
     const { data: existingData, error: existingError } = await supabase
       .from('webshop_orders')
       .select(
-        'id, external_id, parent_order_id, journal_entry_id, invoice_id, manually_booked_at, legacy_transaction_id, remote_changed_after_freeze, total, total_tax, total_sek, exchange_rate, currency, order_date, paid_date, is_paid, payment_method, payment_method_title, gateway_reference, order_number, status, refunded_total, store_label, connection_id, customer_name, customer_company, customer_email, customer_orgnr, customer_country, customer_address_line1, customer_address_line2, customer_postal_code, customer_city, ships_nothing, vat_breakdown, line_items',
+        'id, external_id, parent_order_id, journal_entry_id, invoice_id, manually_booked_at, legacy_transaction_id, remote_changed_after_freeze, total, total_tax, total_sek, exchange_rate, currency, order_date, paid_date, is_paid, payment_method, payment_method_title, gateway_reference, order_number, status, refunded_total, store_label, connection_id, customer_name, customer_company, customer_email, customer_orgnr, customer_country, customer_country_taxed, customer_address_country, customer_address_line1, customer_address_line2, customer_postal_code, customer_city, customer_vat_number, ships_nothing, ships_everything, vat_breakdown, line_items',
       )
       .eq('company_id', companyId)
       .in('external_id', lookupIds)
@@ -314,6 +359,8 @@ export async function upsertWebshopOrders(
     }
 
     const inserts: Array<Record<string, unknown>> = []
+    // external_ids of this batch's inserts stored without a SEK amount.
+    const insertsWithoutSek = new Set<string>()
 
     for (const incoming of batch) {
       const existing = existingByExternalId.get(incoming.external_id)
@@ -323,7 +370,15 @@ export async function upsertWebshopOrders(
         : null
 
       if (!existing) {
+        if (dryRun) {
+          knownIds.set(incoming.external_id, DRY_RUN_ROW_ID)
+          result.inserted += 1
+          if (legacyTransactionId) result.crossMarked += 1
+          outcomes.push({ external_id: incoming.external_id, id: null, outcome: 'inserted' })
+          continue
+        }
         const fx = await resolveFx(supabase, incoming, fxCache)
+        if (fx.total_sek === null) insertsWithoutSek.add(incoming.external_id)
         inserts.push({
           company_id: companyId,
           user_id: userId,
@@ -352,11 +407,15 @@ export async function upsertWebshopOrders(
           customer_email: incoming.customer_email,
           customer_orgnr: incoming.customer_orgnr,
           customer_country: incoming.customer_country,
+          customer_country_taxed: incoming.customer_country_taxed === true,
+          customer_address_country: incoming.customer_address_country ?? null,
           customer_address_line1: incoming.customer_address_line1 ?? null,
           customer_address_line2: incoming.customer_address_line2 ?? null,
           customer_postal_code: incoming.customer_postal_code ?? null,
           customer_city: incoming.customer_city ?? null,
+          customer_vat_number: incoming.customer_vat_number ?? null,
           ships_nothing: incoming.ships_nothing === true,
+          ships_everything: incoming.ships_everything === true,
           payment_method: incoming.payment_method,
           payment_method_title: incoming.payment_method_title,
           gateway_reference: incoming.gateway_reference,
@@ -368,7 +427,15 @@ export async function upsertWebshopOrders(
       }
 
       if (isFrozen(existing)) {
-        const drifted = financialsDiffer(existing, incoming, { frozen: true })
+        // A row sent over the API states the country its sale is taxed in,
+        // and the accounts it was booked on follow that country: another
+        // country, or one where there was none, is a change to what was
+        // booked, flagged like a changed figure. The row keeps the country
+        // it was booked with.
+        const taxedCountryChanged =
+          senderStatesEveryFigure(incoming) &&
+          (existing.customer_country ?? null) !== (incoming.customer_country ?? null)
+        const drifted = financialsDiffer(existing, incoming, { frozen: true }) || taxedCountryChanged
         const update: Record<string, unknown> = { ...safeFields(incoming) }
         if (drifted && !existing.remote_changed_after_freeze) {
           update.remote_changed_after_freeze = true
@@ -377,32 +444,67 @@ export async function upsertWebshopOrders(
         // cleared: rows booked before the sync read a country (Shopify,
         // crm#1032) get it on Hämta äldre ordrar, a known country stays the
         // one the order was booked with, and a store that later withholds
-        // addresses cannot erase it. Not a financial field, so the freeze
-        // trigger allows the write.
+        // addresses cannot erase it. The reading the country was stored with
+        // (customer_country_taxed) moves with it: a WooCommerce row booked on
+        // its billing country keeps that country and says so. Not financial
+        // fields, so the freeze trigger allows the write. Never a row sent
+        // over the API: its country was stated when it was booked (above).
         const countryFilled =
-          existing.customer_country === null && incoming.customer_country !== null
-        if (countryFilled) update.customer_country = incoming.customer_country
+          !senderStatesEveryFigure(incoming) &&
+          existing.customer_country === null &&
+          incoming.customer_country !== null
+        if (countryFilled) {
+          update.customer_country = incoming.customer_country
+          update.customer_country_taxed = incoming.customer_country_taxed === true
+        }
+        // The store's statement that every line ships is filled in the same
+        // way, once, for the OSS underlag (orderSupplyOf): the row was booked
+        // before it was stored, or stored by a run that could not read it.
+        // Not when the store changed the order after it was booked, whose
+        // lines are then not the booked ones, and not over ships_nothing,
+        // which chose the account. ships_nothing itself stays as booked: a
+        // refund books by its order's.
+        const goodsFilled =
+          !drifted &&
+          existing.remote_changed_after_freeze !== true &&
+          existing.ships_nothing !== true &&
+          existing.ships_everything !== true &&
+          incoming.ships_everything === true
+        if (goodsFilled) {
+          update.ships_everything = true
+        }
         const changedSafe =
           existing.status !== incoming.status ||
           existing.refunded_total !== incoming.refunded_total ||
           existing.store_label !== incoming.store_label ||
           existing.connection_id !== incoming.connection_id ||
           countryFilled ||
+          goodsFilled ||
           update.remote_changed_after_freeze === true
+        const frozenOutcome: WebshopOrderRowOutcome = {
+          external_id: incoming.external_id,
+          id: existing.id,
+          outcome: 'frozen',
+          remote_changed_after_freeze: drifted || existing.remote_changed_after_freeze === true,
+        }
         if (!changedSafe) {
           result.unchanged += 1
+          outcomes.push(frozenOutcome)
           continue
         }
-        const { error } = await supabase
-          .from('webshop_orders')
-          .update(update)
-          .eq('id', existing.id)
-          .eq('company_id', companyId)
+        const { error } = dryRun
+          ? { error: null }
+          : await supabase
+              .from('webshop_orders')
+              .update(update)
+              .eq('id', existing.id)
+              .eq('company_id', companyId)
         if (error) {
           recordError(error)
         } else {
           result.updated += 1
           if (drifted) result.frozenFlagged += 1
+          outcomes.push(frozenOutcome)
         }
         continue
       }
@@ -412,9 +514,12 @@ export async function upsertWebshopOrders(
       // retry a previously unresolved rate).
       const moneyMoved = financialsDiffer(existing, incoming)
       const needsFx = moneyMoved || existing.total_sek === null
-      const fx = needsFx
-        ? await resolveFx(supabase, incoming, fxCache)
-        : { total_sek: existing.total_sek, exchange_rate: existing.exchange_rate }
+      // A dry run fetches no rate: the row is decided as updated either way.
+      const fx =
+        needsFx && !dryRun
+          ? await resolveFx(supabase, incoming, fxCache)
+          : { total_sek: existing.total_sek, exchange_rate: existing.exchange_rate }
+      const fxUnresolved = dryRun ? {} : { fx_unresolved: fx.total_sek === null }
 
       const update: Record<string, unknown> = {
         ...safeFields(incoming),
@@ -434,11 +539,15 @@ export async function upsertWebshopOrders(
         customer_email: incoming.customer_email,
         customer_orgnr: incoming.customer_orgnr,
         customer_country: incoming.customer_country,
+        customer_country_taxed: incoming.customer_country_taxed === true,
+        customer_address_country: incoming.customer_address_country ?? null,
         customer_address_line1: incoming.customer_address_line1 ?? null,
         customer_address_line2: incoming.customer_address_line2 ?? null,
         customer_postal_code: incoming.customer_postal_code ?? null,
         customer_city: incoming.customer_city ?? null,
+        customer_vat_number: incoming.customer_vat_number ?? null,
         ships_nothing: incoming.ships_nothing === true,
+        ships_everything: incoming.ships_everything === true,
         payment_method: incoming.payment_method,
         payment_method_title: incoming.payment_method_title,
         gateway_reference: incoming.gateway_reference,
@@ -477,24 +586,35 @@ export async function upsertWebshopOrders(
         (existing.customer_email ?? null) === (incoming.customer_email ?? null) &&
         (existing.customer_orgnr ?? null) === (incoming.customer_orgnr ?? null) &&
         (existing.customer_country ?? null) === (incoming.customer_country ?? null) &&
+        (existing.customer_country_taxed ?? false) === (incoming.customer_country_taxed === true) &&
+        (existing.customer_address_country ?? null) === (incoming.customer_address_country ?? null) &&
         (existing.customer_address_line1 ?? null) === (incoming.customer_address_line1 ?? null) &&
         (existing.customer_address_line2 ?? null) === (incoming.customer_address_line2 ?? null) &&
         (existing.customer_postal_code ?? null) === (incoming.customer_postal_code ?? null) &&
         (existing.customer_city ?? null) === (incoming.customer_city ?? null) &&
+        (existing.customer_vat_number ?? null) === (incoming.customer_vat_number ?? null) &&
         (existing.ships_nothing ?? false) === (incoming.ships_nothing === true) &&
+        (existing.ships_everything ?? false) === (incoming.ships_everything === true) &&
         sameLineItems(existing.line_items, incoming.line_items)
       if (unchanged) {
         result.unchanged += 1
+        outcomes.push({ external_id: incoming.external_id, id: existing.id, outcome: 'unchanged', ...fxUnresolved })
         continue
       }
 
-      const { error } = await supabase
-        .from('webshop_orders')
-        .update(update)
-        .eq('id', existing.id)
-        .eq('company_id', companyId)
-      if (error) recordError(error)
-      else result.updated += 1
+      const { error } = dryRun
+        ? { error: null }
+        : await supabase
+            .from('webshop_orders')
+            .update(update)
+            .eq('id', existing.id)
+            .eq('company_id', companyId)
+      if (error) {
+        recordError(error)
+      } else {
+        result.updated += 1
+        outcomes.push({ external_id: incoming.external_id, id: existing.id, outcome: 'updated', ...fxUnresolved })
+      }
     }
 
     if (inserts.length > 0) {
@@ -513,6 +633,12 @@ export async function upsertWebshopOrders(
         result.inserted += insertedRows?.length ?? 0
         for (const row of (insertedRows ?? []) as Array<{ id: string; external_id: string }>) {
           knownIds.set(row.external_id, row.id)
+          outcomes.push({
+            external_id: row.external_id,
+            id: row.id,
+            outcome: 'inserted',
+            fx_unresolved: insertsWithoutSek.has(row.external_id),
+          })
         }
       }
     }

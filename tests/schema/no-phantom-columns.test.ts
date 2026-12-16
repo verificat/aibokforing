@@ -318,7 +318,74 @@ const KNOWN_STALE_ON_CONFLICT: Record<string, string> = {}
 // on record whole or not at all before any mail goes out. Every other select,
 // payload and filter of the attest mail is a literal; the lease is a plain
 // lt() against a '-infinity' default, not an .or().
-const UNRESOLVED_CEILING = 451
+// 457 (2026-11-27): +6 for the spend family's shared column lists
+// (lib/spend/types.ts): SPEND_CONNECTION_COLUMNS is the member-readable set
+// the column grants allow (select * is refused, the handle and the OAuth
+// state are withheld), SPEND_CONNECTION_SERVER_COLUMNS adds the server-only
+// ones, and SPEND_ITEM_SUMMARY_COLUMNS is the list row every expense read
+// returns. One definition keeps a read from naming a withheld column; the
+// writes are object literals and stay checked.
+// 462 (2026-12-04): +5 (six sites, one inside the old headroom), from the
+// invoice and payroll changes merged together that day:
+// - lib/invoices/recurring-schedule-run.ts: the run that bills a schedule's
+//   last date before its end date pauses it in the same update that moves
+//   next_run_date, a conditional spread of status.
+// - lib/invoices/partial-credit.ts: a partial credit note's rows are inserted
+//   in one request built from the plan (partialCreditNoteItems), so a failed
+//   insert leaves no half credit note; its header spreads the copied fields.
+// - lib/invoices/issue-credit-note.ts and lib/bookkeeping/payment-sync.ts:
+//   the original's status after a credit or a payment storno writes paid_at
+//   only when the invoice is or stays settled, a conditional spread.
+// - lib/salary/payslip-adjustment.ts: the manual tax and avgifter adjustment
+//   moved here from the employee route (its update(patch) moved with it) and
+//   reads the payslip through one column list shared by the preview and the
+//   approval's staleness check.
+// 463 (2026-12-04): +1 for the agent briefing's Arkiv document count
+// (extensions/general/mcp-server/server.ts), which now applies
+// NOT_STRUCTURED_MIME_FILTER, the shared .or() that every other Arkiv read
+// (list, search, map, graph) already carries, so all of them count the same
+// documents. Its columns (mime_type) are literals in that one definition.
+// 464 (2026-12-10): +1 for the webshop order's buyer card
+// (lib/invoices/create-from-webshop-order.ts), moved out of the Orders page's
+// route so v1 serves it too: the card is built once and either inserted or,
+// on a dry run, used as the draft's customer, so the preview and the write
+// read the same columns. The route inserted the same columns as a literal;
+// the invoice and its rows keep the payloads they had there.
+// 466 (2026-12-10): +2 for salary_runs.external_pay_lines in the run's
+// insert (lib/salary/create-run.ts) and the correction run's
+// (lib/salary/correct-run.ts): a conditional spread beside the run_number
+// and notes ones there, so a run without the mark names no column the
+// code can meet before migration 20261210220000 is applied.
+// 467 (2026-12-10): +1 for the pay type update (lib/salary/pay-types.ts),
+// whose payload holds only the fields the patch names, so an untouched
+// column keeps its value. The pay type insert is an object literal and is
+// checked.
+// 468 (2026-12-11): +1 for the pay-input register's upsert
+// (lib/salary/pay-inputs.ts): one statement for every row of a request,
+// mapped from the resolved rows like the worked-days upsert, so a retry
+// converges in one write. Its columns are literals in that one mapping.
+// 470 (2026-12-13): +2 for the attest per supplier's policy reads
+// (lib/supplier-invoices/attest-policy-read.ts loadPolicyRow, and
+// attest-queues.ts through withPolicySupplierColumns): each tries the
+// columns with supplier_rules, then the same constant without it when
+// PostgREST answers 42703, because Vercel ships before migration
+// 20261213174500 runs. Both column lists are constants in
+// attest-policy-read.ts.
+// 471 (2026-12-15): +1 for the v1 journal entry list's select
+// (app/api/v1/companies/[companyId]/journal-entries/route.ts): it adds the
+// lines embed only with ?include=lines, so a request without it runs the
+// query it ran before. Both arms are the file's JE_COLUMNS and
+// JE_LINE_COLUMNS constants.
+// 473 (2026-12-16): +2 for the invoice copy to more customers
+// (lib/invoices/copy-to-customers.ts): its invoice insert spreads
+// buildInvoiceWriteData's invoiceFields and its row insert spreads the
+// builder's items, exactly as POST /api/invoices does, so each copy writes
+// the columns the shared builder writes for a new invoice.
+// 474 (2026-12-16): +1 for the agent's list of counterparty templates
+// (extensions/general/mcp-server/server.ts gnubok_get_counterparty_templates):
+// it selects reverse_charge_kind, and reads the list without it on a database
+// migration 20261216161000 has not reached. Both arms are literal strings.
+const UNRESOLVED_CEILING = 474
 
 /**
  * Floor on statically resolved column references. Guards the guard: if a change

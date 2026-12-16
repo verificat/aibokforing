@@ -33,6 +33,8 @@ export const SIM_COMPANY = {
   lastDay: '2026-09-30',
   closedYears: [2024, 2025],
   openYear: 2026,
+  /** The owner is the board: its one ordinarie ledamot, who also signs the fastställelseintyg. */
+  boardRole: 'Styrelseledamot',
 } as const
 
 export type VatRate = 25 | 12 | 6 | 0
@@ -134,6 +136,8 @@ export type SimEvent = Dated &
     | { type: 'corporate_tax'; year: number }
     | { type: 'year_end'; year: number }
     | { type: 'annual_report'; year: number }
+    | { type: 'annual_report_signed'; year: number }
+    | { type: 'annual_meeting'; year: number }
     | { type: 'corporate_tax_paid'; year: number }
   )
 
@@ -167,27 +171,27 @@ function createRandom(seed: number) {
 
 type Random = ReturnType<typeof createRandom>
 
-const iso = (year: number, month: number, day: number) =>
+export const iso = (year: number, month: number, day: number) =>
   `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
 
-function addDays(date: string, days: number): string {
+export function addDays(date: string, days: number): string {
   const value = new Date(`${date}T12:00:00Z`)
   value.setUTCDate(value.getUTCDate() + days)
   return value.toISOString().slice(0, 10)
 }
 
-function lastDayOfMonth(year: number, month: number): number {
+export function lastDayOfMonth(year: number, month: number): number {
   return new Date(Date.UTC(year, month, 0)).getUTCDate()
 }
 
 /** The day itself, or the Monday after a weekend: nothing here is paid on a Sunday. */
-function weekday(date: string): string {
+export function weekday(date: string): string {
   const day = new Date(`${date}T12:00:00Z`).getUTCDay()
   return day === 6 ? addDays(date, 2) : day === 0 ? addDays(date, 1) : date
 }
 
 /** Fabricated: the +60 day marks a samordningsnummer, and none here belongs to anyone. */
-function samordningsnummer(year: number, month: number, day: number, serial: number): string {
+export function samordningsnummer(year: number, month: number, day: number, serial: number): string {
   const body = `${String(year).slice(2)}${String(month).padStart(2, '0')}${String(day + 60)}${String(serial).padStart(3, '0')}`
   const sum = [...body].reduce((total, digit, index) => {
     const doubled = Number(digit) * (index % 2 === 0 ? 2 : 1)
@@ -523,6 +527,12 @@ export function generateCompany(seed: number, scaleName: SimScaleName): SimPlan 
       events.push({ type: 'corporate_tax', date: iso(year, 12, 31), year })
       events.push({ type: 'year_end', date: iso(year + 1, 3, 20), year })
       events.push({ type: 'annual_report', date: iso(year + 1, 5, 20), year })
+      // The last closed year goes all the way to ready to file: the board signs
+      // a week after the texts, and the årsstämma is held inside six months.
+      if (year === Math.max(...SIM_COMPANY.closedYears)) {
+        events.push({ type: 'annual_report_signed', date: iso(year + 1, 5, 27), year })
+        events.push({ type: 'annual_meeting', date: iso(year + 1, 6, 15), year })
+      }
       // Slutlig skatt falls due in the November after the tax return.
       const taxPaid = iso(year + 1, 11, 12)
       if (taxPaid <= SIM_COMPANY.lastDay) events.push({ type: 'corporate_tax_paid', date: weekday(taxPaid), year })

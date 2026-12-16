@@ -32,9 +32,18 @@
  * a payment order never does, so it waits for a person (accounted#58).
  *
  * Callers: a person confirming a suggestion (the dashboard match route and
- * its v1 twin, action 'matched'), the Inkorg's register-and-settle, and the
+ * its v1 twin, action 'matched'), the Inkorg's register-and-settle, the
  * debit of a bank payment order the owner already BankID-signed
- * (lib/payments/orders/auto-settle.ts, action 'auto_matched').
+ * (lib/payments/orders/auto-settle.ts, action 'auto_matched'), and a row
+ * whose OCR number names its invoice exactly
+ * (lib/invoices/supplier-payment-auto-book.ts, action 'auto_matched').
+ *
+ * A match nobody confirmed (`unattended`) has one refusal more, as on the
+ * customer side: a verifikat it posts that would move a ruta of a
+ * momsdeklaration already filed is left for a person
+ * (MATCH_SI_UNATTENDED_FILED_VAT_PERIOD). Under kontantmetoden the payment
+ * books the cost and the ingående moms, and a deferring company's Bokför
+ * books the registration first, so both are read.
  *
  * A deferring company's unbooked invoice (defer_invoice_booking) is booked
  * first by the Bokför step, once every check has run, and the payment then
@@ -67,7 +76,7 @@ import { bankRowRefusalCode, decideBankRowRebooking } from '@/lib/transactions/i
 import { detectDuplicatePaymentVoucher } from '@/lib/invoices/duplicate-payment-detection'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { planSupplierBankMatch, type SupplierBankMatchPlan } from '@/lib/invoices/apply-supplier-payment'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
 import { buildSupplierDescription, supplierInvoiceReference } from '@/lib/bookkeeping/supplier-invoice-description'
 import {
   supplierInvoicePaymentBusinessEvent,
@@ -90,8 +99,12 @@ import {
   bookRegistrationBeforeSettlement,
   planRegistrationBeforeSettlement,
 } from '@/lib/supplier-invoices/registration-first'
+import { supplierMovedFrom } from '@/lib/bookkeeping/supplier-invoice-moved'
 import { checkAccountingMethod } from '@/lib/company/accounting-method'
 import { fetchExchangeRate } from '@/lib/currency/riksbanken'
+import { fetchChartVatTreatments } from '@/lib/bookkeeping/chart-vat-treatments'
+import type { ChartVatTreatments } from '@/lib/bookkeeping/vat-entries'
+import { filedPeriodVoucherWarning } from '@/lib/vat/voucher-filed-period-warning'
 
 /**
  * The transactions row as the doors read it (`select('*')`): the fields the
@@ -153,6 +166,14 @@ export interface BookSupplierBankMatchArgs {
    */
   force?: boolean
   expectedJournalEntryId?: string | null
+  /**
+   * Nobody confirmed this match (supplier-payment-auto-book.ts): refused
+   * before anything posts when a verifikat it posts, the payment's or a
+   * registration booked first, would move a ruta of a momsdeklaration
+   * already filed (MATCH_SI_UNATTENDED_FILED_VAT_PERIOD). A check that
+   * cannot be made refuses too.
+   */
+  unattended?: boolean
 }
 
 export type BookSupplierBankMatchResult =
@@ -306,16 +327,6 @@ export async function bookSupplierBankMatch(
     log,
   )
 
-  // A storno cannot be taken back, so every refusal the payment can still
-  // meet runs before it: the account the generated rows credit must be in the
-  // chart (custom lines name their own accounts, checked with their balance).
-  if (replaced && !customLines) {
-    const missingAccounts = await findUnresolvableAccounts(supabase, companyId, [paymentAccount])
-    if (missingAccounts.length > 0) {
-      return { ok: false, code: 'ACCOUNTS_NOT_IN_CHART', error: new AccountsNotInChartError(missingAccounts) }
-    }
-  }
-
   // Faktureringsmetoden with defer_invoice_booking: an invoice registered
   // without its verifikat is booked first by the Bokför step, then paid. Its
   // dry run runs every check first, so a refusal books nothing, and it says
@@ -332,7 +343,9 @@ export async function bookSupplierBankMatch(
   // guard, öresavrundning (3740), the SEK and kursdifferens resolution and
   // the kontantmetoden refusals. User-edited lines are not exempt: the ledger
   // update below comes from this plan. Refusing here, BEFORE any JE is
-  // created, keeps a doomed match from burning a voucher number.
+  // created, keeps a doomed match from burning a voucher number. A
+  // kontantmetoden invoice without rows is refused here too
+  // (SI_CASH_NO_ROWS): its generated verifikat would have no amounts.
   let fx: Awaited<ReturnType<typeof supplierBankMatchFx>>
   try {
     fx = await supplierBankMatchFx(supabase, companyId, invoice, transaction, {
@@ -345,6 +358,9 @@ export async function bookSupplierBankMatch(
     invoice,
     transaction,
     accountingMethod,
+    // The person's own rows read none of the invoice's: a kontantmetoden
+    // invoice without rows is refused only when the generator would book it.
+    ownLines: !!customLines,
     ...fx,
     ...(args.quote && args.quote.rate > 0 ? { paymentRate: args.quote.rate, quotedFeeSek: args.quote.feeSek } : {}),
   })
@@ -364,7 +380,7 @@ export async function bookSupplierBankMatch(
   // One open-period gate for every booking shape below: the entry generators
   // only return null for a date outside an open period, which the caller
   // could report as nothing better than a generic failure.
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, transaction.date)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, transaction.date)
   if (!fiscalPeriodId) {
     return {
       ok: false,
@@ -395,14 +411,70 @@ export async function bookSupplierBankMatch(
     }
   }
 
+  // The company's momskoder, read once where the generated payment books from
+  // them (a reverse-charge invoice under kontantmetoden, whose builder refuses
+  // to guess its fiktiv moms without them): the checks below price, and the
+  // booking posts, lines built from this one read, before the storno.
+  let chartVatTreatments: ChartVatTreatments | undefined
+  if (!customLines && plan.booking.kind === 'cash' && invoice.reverse_charge) {
+    try {
+      chartVatTreatments = await fetchChartVatTreatments(supabase, companyId)
+    } catch (err) {
+      log.error('supplier bank match: momskoder unreadable', err as Error)
+      return {
+        ok: false,
+        code: 'MATCH_SI_JE_FAILED',
+        details: { reason: err instanceof Error ? getUserErrorMessage(err) : 'unknown' },
+      }
+    }
+  }
+
+  // A storno cannot be taken back, so every refusal the payment can still
+  // meet runs before it: every account the generated payment books (the
+  // settlement account, and under kontantmetoden the cost, moms and basis
+  // accounts) must resolve. Custom lines name their own accounts, checked
+  // with their balance above.
+  if (replaced && !customLines) {
+    const generated = buildSupplierBankMatchLines(invoice, plan.booking, paymentAccount, chartVatTreatments).lines
+    const missingAccounts = await findUnresolvableAccounts(supabase, companyId, generated.map((l) => l.account_number))
+    if (missingAccounts.length > 0) {
+      return { ok: false, code: 'ACCOUNTS_NOT_IN_CHART', error: new AccountsNotInChartError(missingAccounts) }
+    }
+  }
+
   // An API key's unattended ceiling, on the payment verifikat, before the
   // registration or the storno below posts anything: the engine refuses it
   // at commit too, but by then those would stand without the payment (an FX
   // difference can put the payment above a bank amount within the ceiling).
   if (actorUnattendedCeiling() !== null) {
-    const paymentLines = customLines ?? buildSupplierBankMatchLines(invoice, plan.booking, paymentAccount).lines
+    const paymentLines = customLines ?? buildSupplierBankMatchLines(invoice, plan.booking, paymentAccount, chartVatTreatments).lines
     const overCeiling = unattendedCeilingRefusal(debitTotal(paymentLines))
     if (overCeiling) return { ok: false, code: overCeiling.code, error: overCeiling }
+  }
+
+  // A match nobody confirmed never changes a filed momsdeklaration: under
+  // kontantmetoden the payment books the cost and its moms, and a deferring
+  // company's registration booked first books them on its own date.
+  if (args.unattended) {
+    const postings: Array<{ entry_date: string; lines: ReadonlyArray<Pick<CreateJournalEntryLineInput, 'account_number' | 'debit_amount' | 'credit_amount'>> }> = []
+    try {
+      postings.push({
+        entry_date: transaction.date,
+        lines: customLines ?? buildSupplierBankMatchLines(invoice, plan.booking, paymentAccount, chartVatTreatments).lines,
+      })
+      if (registrationPlan.required) {
+        postings.push({ entry_date: registrationPlan.entry.entry_date, lines: registrationPlan.entry.lines })
+      }
+      for (const posting of postings) {
+        const filed = await filedPeriodVoucherWarning(supabase, companyId, posting, 'bank_row')
+        if (filed) {
+          return { ok: false, code: 'MATCH_SI_UNATTENDED_FILED_VAT_PERIOD', details: { entry_date: posting.entry_date, ...filed.details } }
+        }
+      }
+    } catch (err) {
+      log.warn('supplier bank match: filed VAT period check failed; left for a person', err as Error)
+      return { ok: false, code: 'MATCH_SI_UNATTENDED_FILED_VAT_PERIOD', details: { check_failed: true } }
+    }
   }
 
   const registration = await bookRegistrationBeforeSettlement(opCtx, registrationPlan)
@@ -475,6 +547,8 @@ export async function bookSupplierBankMatch(
         paymentAccount,
         transaction,
         posting,
+        // The momskoder the checks above priced the lines with.
+        ...(chartVatTreatments ? { chartVatTreatments } : {}),
       })
       if (journalEntry) journalEntryId = journalEntry.id
     }
@@ -619,6 +693,9 @@ export async function bookSupplierBankMatch(
     })
     .eq('id', supplierInvoiceId)
     .eq('company_id', companyId)
+    // The supplier the payment verifikat names: an invoice moved to another
+    // supplier since it was read (Byt leverantör) is not settled by it.
+    .eq('supplier_id', invoice.supplier_id)
     .in('status', [...MATCHABLE_SUPPLIER_INVOICE_STATUSES])
     .select('id')
 
@@ -630,9 +707,25 @@ export async function bookSupplierBankMatch(
 
   if (!updatedRows || updatedRows.length === 0) {
     // CAS guard: the invoice was settled by a concurrent request between
-    // our read and write. The payment voucher we just posted belongs to no
-    // payment: release the row, cancel the voucher and document the gap
-    // (mirrors mark-paid).
+    // our read and write, or moved to another supplier. The payment voucher
+    // we just posted belongs to no payment: release the row, cancel the
+    // voucher and document the gap (mirrors mark-paid).
+    const movedTo = await supplierMovedFrom(supabase, companyId, supplierInvoiceId, invoice.supplier_id)
+    if (movedTo) {
+      await unwind('Automatiskt makulerad: fakturan bytte leverantör medan betalningen bokades', { invoice: false })
+      return {
+        ok: false,
+        code: 'SI_SUPPLIER_CHANGED',
+        details: {
+          supplier_id: movedTo,
+          planned_supplier_id: invoice.supplier_id,
+          // A registration this match booked first stands and names the
+          // supplier the invoice stands on: booked after the move, or booked
+          // before it and its text corrected by the move.
+          ...(registration.bookedHere ? { registration_journal_entry_id: registration.journalEntryId } : {}),
+        },
+      }
+    }
     await unwind('Automatiskt makulerad: dubblettbokning förhindrad av samtidighetsskydd', { invoice: false })
     return { ok: false, code: 'MATCH_SI_NOT_OPEN' }
   }

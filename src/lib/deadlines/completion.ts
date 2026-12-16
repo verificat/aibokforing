@@ -13,6 +13,9 @@
  *   - the caller names the state it wants. Asking for the state the deadline
  *     already has changes nothing: completed_at keeps the moment it was first
  *     ticked off (or the filing date a recorded moms or AGI filing gave it);
+ *   - a tick may say the day the work was done (`doneOn`): a declaration
+ *     Skatteverket has booked on the skattekonto is recorded on that day
+ *     (lib/tax/skattekonto-declared-periods.ts), not on the day of the press;
  *   - only is_completed and completed_at move. The stored status column
  *     follows the filing flow and the nightly status job, not this tick, so
  *     no reader here hands it out next to is_completed: a deadline ticked off
@@ -20,9 +23,15 @@
  *   - a machine door (`protectConfirmed`) never puts back a deadline whose
  *     filing Skatteverket confirmed through the connection (status
  *     'confirmed'), the rule vat-filings.unmark already holds. A person in
- *     the dashboard still may, as before.
+ *     the dashboard still may, as before;
+ *   - a tick off answers to the rule the door hands in (`tickRule`). A
+ *     ticked moms deadline is the period's filing record, and that rule is
+ *     the VAT block's, which this block cannot read (vat depends on
+ *     deadlines): every door ticks through completeDeadline in
+ *     lib/operations/deadlines.ts, which hands it in. Putting a deadline
+ *     back is never refused by it.
  *
- * No verifikat, period or filing is touched: a deadline is a reminder.
+ * No verifikat or period is touched, and nothing is sent to Skatteverket.
  */
 import { isUuid } from '@/lib/invariants/uuid'
 import { daysBetweenIso, isPastDue, todayIsoStockholm } from '@/lib/dates/iso'
@@ -119,6 +128,13 @@ export function deadlinePreviewHead(
   }
 }
 
+/**
+ * A rule from outside this block over ticking a deadline off: the refusal
+ * code when the tick cannot stand, or null. Asked only when a deadline is
+ * about to be ticked off, on the dry run too.
+ */
+export type DeadlineTickRule = (deadline: Deadline) => Promise<string | null>
+
 export interface DeadlineCompletion {
   deadline: Deadline
   /** False when the deadline already had the requested state and nothing was written. */
@@ -128,12 +144,18 @@ export interface DeadlineCompletion {
 /**
  * Sets a deadline's completion. `isCompleted` undefined flips the current
  * state: the dashboard's body-less call, which no machine door offers (an
- * agent that retries a toggle would undo its own tick).
+ * agent that retries a toggle would undo its own tick). `doneOn` (YYYY-MM-DD,
+ * the Swedish day the work was done) dates a tick; without it a tick is dated
+ * now. It is stored at midday UTC, the same Swedish calendar day.
  */
 export async function setDeadlineCompletion(
   ctx: Ctx,
-  input: { deadlineId: string; isCompleted?: boolean },
-  { dryRun, protectConfirmed = false }: { dryRun: boolean; protectConfirmed?: boolean },
+  input: { deadlineId: string; isCompleted?: boolean; doneOn?: string },
+  {
+    dryRun,
+    protectConfirmed = false,
+    tickRule,
+  }: { dryRun: boolean; protectConfirmed?: boolean; tickRule: DeadlineTickRule | null },
 ): Promise<OperationOutcome<DeadlineCompletion>> {
   const { supabase, companyId } = ctx
   const found = await findListedDeadline<Deadline>(ctx, input.deadlineId, DEADLINE_SELECT)
@@ -145,6 +167,17 @@ export async function setDeadlineCompletion(
   const changed = target !== wasCompleted
   if (protectConfirmed && changed && !target && existing.status === 'confirmed') {
     return { ok: false, code: 'DEADLINE_CONFIRMED_BY_SKATTEVERKET', details: { deadline_id: existing.id } }
+  }
+  if (changed && target && tickRule) {
+    let problem: string | null
+    try {
+      problem = await tickRule(existing)
+    } catch (error) {
+      return failed(error)
+    }
+    if (problem) {
+      return { ok: false, code: problem, details: { deadline_id: existing.id, tax_period: existing.tax_period ?? null } }
+    }
   }
 
   if (dryRun) {
@@ -161,9 +194,10 @@ export async function setDeadlineCompletion(
   }
   if (!changed) return { ok: true, data: { deadline: existing, changed: false } }
 
+  const completedAt = input.doneOn ? `${input.doneOn}T12:00:00.000Z` : new Date().toISOString()
   const { data: updated, error: updateError } = await supabase
     .from('deadlines')
-    .update({ is_completed: target, completed_at: target ? new Date().toISOString() : null })
+    .update({ is_completed: target, completed_at: target ? completedAt : null })
     .eq('id', existing.id)
     .eq('company_id', companyId)
     .select(DEADLINE_SELECT)

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
+  loadAccumulatedTaxDeductions,
   loadBuildingTaxAdjustment,
   loadTaxAdjustmentSnapshot,
   MEMBERSHIP_FEE_ACCOUNT,
@@ -40,8 +41,22 @@ import { computeSarskildLoneskattUnderlag } from './sarskild-loneskatt-underlag'
 import { priorYearDeficit, priorYearDeficitWarning } from './prior-year-deficit'
 import { bolagsskattOn } from './corporate-tax'
 
-import { isEntityType, usesInk2 } from '@/lib/company/entity-type'
+import { isEntityType, keepsShareRegister, usesInk2 } from '@/lib/company/entity-type'
+import { arsredovisningUpplysningarFrom } from './arsredovisning-upplysningar'
+import { confirmedFigureWarnings, gavaOvrigUpplysningWarning, ink2ConfirmedFigures } from './confirmed-figures'
+import { loadInk2Inputs } from './inputs'
 import { companyIdentityFrom } from '@/lib/company/org-number'
+import { sruSubmitterAddressProblem } from '@/lib/reports/sru/submitter-address'
+import { ink2FieldTableWarning, resolveInk2FieldTable } from './field-table'
+import { outsideFileWarnings } from './outside-file'
+import {
+  hasTaxedShareSale,
+  ink2ShareSales,
+  loadBookedShareSales,
+  loadShareLossBroughtForward,
+  shareSaleContextFrom,
+  shareSaleTaxEffect,
+} from './share-sales'
 // Re-exported so existing importers (ne-engine, tests) keep their paths.
 export { INK2R_ACCOUNT_MAPPINGS, isAccountInMapping }
 
@@ -64,6 +79,8 @@ export { INK2R_ACCOUNT_MAPPINGS, isAccountInMapping }
  * periodiseringsfond and överavskrivningar when those have been posted via the
  * bokslut-dispositions calculators in lib/bokslut/, and the schablonintäkt on
  * the opening periodiseringsfonder (4.6a) for räkenskapsår of whole months.
+ * Sales of aktier, andra delägarrätter and handelsbolagsandelar (4.7 a, b, e,
+ * f and 4.8 a, c) follow the company's answer per sale (./share-sales).
  *
  * Balances come from generateTrialBalance, never from a raw journal scan, and
  * the two sides of INK2R read DIFFERENT views of the same period:
@@ -107,8 +124,10 @@ const SIGN_RECLASSIFICATION_ROUTES: Record<
 
 /**
  * Slack allowed before a difference counts as a real disagreement. Every INK2
- * field is truncated to whole kronor per SFL 22 kap. 1 §, so a few öre of
- * truncation residual can accumulate across the form legitimately.
+ * field is in whole kronor with the öre truncated ("Ange belopp i hela
+ * kronor"), so a few öre of truncation residual can accumulate across the
+ * form legitimately (SKV 294: "Bortse från eventuella avrundningsfel som
+ * därvid kan uppstå").
  */
 const ROUNDING_TOLERANCE_KR = 2
 
@@ -294,7 +313,7 @@ export async function generateINK2Declaration(
 
   // The balance sheet reads the closed books, the income statement the
   // pre-closing books. See the module docblock for why the two differ.
-  const [taxAdjustments, closedTrialBalance, preClosingTrialBalance, buildingTax, chartAccounts] =
+  const [taxAdjustments, closedTrialBalance, preClosingTrialBalance, buildingTax, chartAccounts, inputs, realProperty] =
     await Promise.all([
       loadTaxAdjustmentSnapshot(supabase, companyId, fiscalPeriodId, entityType),
       generateTrialBalance(supabase, companyId, fiscalPeriodId, { closingEntry: 'include' }),
@@ -311,7 +330,16 @@ export async function generateINK2Declaration(
           .order('account_number', { ascending: true })
           .range(from, to),
       ),
+      // What the company states that the books cannot show: the
+      // upplysningar (8040-8045) and the confirmed INK2S figures.
+      loadInk2Inputs(supabase, companyId, fiscalPeriodId),
+      // INK2S 4.17 and 4.18: the deductions on the register's tax plans.
+      loadAccumulatedTaxDeductions(supabase, companyId, period as FiscalPeriod),
     ])
+
+  // INK2S 4.7 and 4.8 a/c: each verifikat that books a result on a
+  // share-sale account, read only when one moved in the year.
+  const bookedShareSales = await loadBookedShareSales(supabase, companyId, period, preClosingTrialBalance.rows)
 
   const balanceSheetBalances = toSignedBalances(closedTrialBalance.rows)
   const incomeBalances = toSignedBalances(preClosingTrialBalance.rows)
@@ -343,6 +371,21 @@ export async function generateINK2Declaration(
   )
 
   const warnings: string[] = []
+  const upplysningar = arsredovisningUpplysningarFrom(inputs)
+  warnings.push(...upplysningar.warnings)
+  // Figures the user confirms (4.17, 4.18, 4.20, 4.21: proposed from the
+  // books) or enters (1.16 gåva, in the editions that have the field).
+  const confirmedFigures = ink2ConfirmedFigures({
+    incomeStatementRows: preClosingTrialBalance.rows,
+    balanceRows: closedTrialBalance.rows,
+    fieldValues: inputs.fieldValues,
+    hasShareholders: keepsShareRegister(entityType),
+    realProperty,
+    hasGavaField: resolveInk2FieldTable(period.period_end).table.byBlankett.INK2.has('1581'),
+  })
+  warnings.push(...confirmedFigureWarnings(confirmedFigures))
+  const gavaWarning = gavaOvrigUpplysningWarning(period.period_end)
+  if (gavaWarning) warnings.push(gavaWarning)
   // The warnings that also refuse the SRU file (see INK2Declaration.sruBlockers).
   const sruBlockers: string[] = []
 
@@ -441,6 +484,18 @@ export async function generateINK2Declaration(
     )
     breakdown[negative].total = ink2r[negative]
     breakdown[positive] = { accounts: [], total: 0 }
+  }
+
+  // 3.22 (7525) is Numeriskt_B, 0 and up (INK2R field table, Vardeforrad):
+  // a net credit on 8811 has no box of its own, and a negative value makes
+  // Skatteverket refuse the whole INK2R block. Our year-end books an
+  // återföring on 8819 (3.21), so this is a manual or imported booking.
+  if (ink2r['7525'] < 0) {
+    const credited = breakdown['7525'].accounts.filter((a) => a.amount < 0).map((a) => a.accountNumber)
+    const accounts = credited.length > 0 ? credited.join(', ') : '8811'
+    const negativeProvision = `Punkt 3.22 Avsättning till periodiseringsfond blir ${ink2r['7525']} kr: konto ${accounts} har ett kreditsaldo netto, och punkten kan inte vara negativ i SRU-filen. En återföring av periodiseringsfond hör hemma på konto 8819 (punkt 3.21 Återföring av periodiseringsfond). Rätta bokföringen så att konto ${accounts} bara har årets avsättning, så kan filen skapas.`
+    warnings.push(negativeProvision)
+    sruBlockers.push(negativeProvision)
   }
 
   // Calculate totals
@@ -544,11 +599,32 @@ export async function generateINK2Declaration(
         fiscalYears: await loadTaxYearSpans(supabase, companyId),
       })
     : NO_UPPRAEKNING
+  // 4.7 a, b, e, f and 4.8 a, c: the booked result of each share sale
+  // adjusted by what the company says it sold (./share-sales). The manual
+  // 4.3c/4.5c and the 4.5b dividends are read for the warnings only.
+  // A taxed sale can use what earlier years did not deduct (IL 48 kap. 26 §).
+  const lossBroughtForward = hasTaxedShareSale(bookedShareSales, inputs.shareSales)
+    ? await loadShareLossBroughtForward(supabase, companyId, period)
+    : 0
+  const shares = ink2ShareSales(
+    bookedShareSales,
+    inputs.shareSales,
+    inputs.fieldValues,
+    shareSaleContextFrom(taxAdjustments),
+    lossBroughtForward,
+  )
+  const shareRutor = shares.rutor
+  for (const blocker of shares.blockers) {
+    warnings.push(blocker)
+    sruBlockers.push(blocker)
+  }
+  warnings.push(...shares.warnings)
   const taxableResult =
     aretsResultat + taxAmount
     + nonDeductibleExpenses - nonTaxableIncome
     + schablonintakt.amount
     + uppraekning.amount
+    + shareSaleTaxEffect(shareRutor)
     + buildingAdjustment
     - deficitCarryforward
     + deficitAmountBlock
@@ -582,6 +658,7 @@ export async function generateINK2Declaration(
     '7754': nonTaxableIncome - dividends,
     '7654': schablonintakt.amount,
     '7673': uppraekning.amount,
+    ...shareRutor,
     '7666': buildingAdjustment > 0 ? buildingAdjustment : 0,
     '7765': buildingAdjustment < 0 ? -buildingAdjustment : 0,
     '7763': deficitCarryforward,
@@ -681,6 +758,22 @@ export async function generateINK2Declaration(
     }
   }
 
+  // INFO.SRU names the submitter's postnummer and postort (both mandatory).
+  const addressProblem = sruSubmitterAddressProblem({ postalCode: settings?.postal_code, city: settings?.city })
+  if (addressProblem) {
+    warnings.unshift(addressProblem)
+    sruBlockers.push(addressProblem)
+  }
+
+  // The edition of Skatteverket's field table the file follows.
+  const fieldTable = resolveInk2FieldTable(period.period_end)
+  const fieldTableWarning = ink2FieldTableWarning(fieldTable)
+  if (fieldTableWarning) warnings.push(fieldTableWarning)
+
+  // What the books show the declaration needs outside the SRU file (page-1
+  // property and avkastningsskatt underlag, bilagor N3B and N12).
+  warnings.push(...outsideFileWarnings(closedTrialBalance.rows, preClosingTrialBalance.rows))
+
   return {
     fiscalYear: {
       id: period.id,
@@ -699,6 +792,9 @@ export async function generateINK2Declaration(
       operatingResult,
       aretsResultat,
     },
+    arsredovisningUpplysningar: upplysningar.upplysningar,
+    confirmedFigures,
+    shareSales: shares.shareSales,
     companyInfo: {
       companyName: settings?.company_name || 'Okänt företag',
       orgNumber,
@@ -708,6 +804,7 @@ export async function generateINK2Declaration(
       city: settings?.city || null,
       email: settings?.email || null,
     },
+    fieldTableEdition: fieldTable.table.beskattningsperiod,
     // The reasons the file is refused come first, as on the NE-bilaga.
     warnings: [...sruBlockers, ...warnings.filter((warning) => !sruBlockers.includes(warning))],
     sruBlockers,

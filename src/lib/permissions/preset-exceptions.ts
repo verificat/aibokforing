@@ -11,13 +11,15 @@
  *
  * Route keys are '<METHOD> <path>' with path parameters written as :name.
  */
+import { INVOICER_ROUTE_REFUSAL, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import type { CompanyRole } from '@/types'
 
 /**
  * The invoicer role is a route allowlist (INVOICER_ROUTES), narrower than
  * the invoicing permission its preset holds: these invoicing routes are
  * refused to it today and stay refused by the allowlist, which
- * withRouteContext keeps applying beside the permission.
+ * withRouteContext keeps applying beside the permission. The API doors
+ * refuse what does the same the same way (agentPresetExceptionFor).
  */
 export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'DELETE /api/invoices/:id/attachments/:documentId',
@@ -39,6 +41,7 @@ export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'POST /api/invoices/:id/collection/actions',
   'POST /api/invoices/:id/collection/forwards',
   'POST /api/invoices/:id/collection/possible-payments',
+  'POST /api/invoices/:id/copy-to-customers',
   'POST /api/invoices/:id/customer-loss',
   'POST /api/invoices/:id/digital-mailbox/send',
   'POST /api/invoices/:id/due-date',
@@ -68,6 +71,7 @@ export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'POST /api/rot-rut/payout-file',
   'POST /api/rot-rut/payout-requests/:id/link-voucher',
   'POST /api/rot-rut/payout-requests/:id/reclaim',
+  'POST /api/sales-orders/:id/confirmation/send',
   'POST /api/sales-orders/:id/deliver',
   'POST /api/webshop-orders/:id/create-invoice',
   'PUT /api/invoices/autogiro/settings',
@@ -99,6 +103,7 @@ export const OWNER_ONLY: readonly string[] = [
   'POST /api/company/:id/delete',
   'POST /api/company/:id/migration-reset',
   'PATCH /api/company/members/:id',
+  'POST /api/company/members/:id/owner',
   'POST /api/company/team-transfer/:id',
 ]
 
@@ -124,12 +129,15 @@ export const OWN_AGENT_KEYS: readonly string[] = [
  * same holds for naming one's own substitute while away (#192): any member,
  * a viewer attester too, for themselves; an owner or admin for anyone (the
  * attest service and the RLS policies of company_attest_substitutes).
+ * The same policy attests utlägg where it says so, with the same
+ * attesters (lib/supplier-invoices/expense-claim-attest.ts).
  */
 export const VIEWER_ATTESTS_BY_POLICY: readonly string[] = [
   'POST /api/supplier-invoices/:id/approve',
   'POST /api/supplier-invoices/:id/reject',
   'POST /api/supplier-invoices/attest-policy/substitutes',
   'DELETE /api/supplier-invoices/attest-policy/substitutes/:id',
+  'POST /api/expense-claims/:id/attest',
 ]
 
 export type PresetException =
@@ -175,4 +183,16 @@ export function presetExceptionFor(method: string, pathname: string, role: strin
     if (exception.routes.some((key) => routeKeyMatches(key, upper, segments))) return exception.id
   }
   return null
+}
+
+/**
+ * The documented exception an agent's refused call falls under for the role,
+ * or null: the invoicing role's allowlist refusing a door its scopes reach
+ * (INVOICER_ROUTE_REFUSAL: a v1 operation, or an MCP tool that runs on the
+ * call, that does what a dashboard route the role does not reach does).
+ * withApiV1 and the MCP gate keep applying the allowlist beside the
+ * permission, as withRouteContext does.
+ */
+export function agentPresetExceptionFor(refusalCode: string | null | undefined, role: string): PresetException | null {
+  return isInvoicerRole(role) && refusalCode === INVOICER_ROUTE_REFUSAL.code ? 'INVOICER_OUTSIDE_ALLOWLIST' : null
 }

@@ -15,9 +15,20 @@
  * order can leave a changed input under a run that still reads current, and a
  * retried insert would add its line twice.
  *
+ * And it clears again after it writes (invalidateRunCalculationAgain). A
+ * calculation saves a roster row only while its updated_at is still the one
+ * it read before any input (run-calculation.ts, step 9e), and a clear's update
+ * moves it (the sre_updated_at trigger). A calculation that read before the
+ * first clear is refused by it; one that read between the clear and the write
+ * saw the old input, and is refused by the clear after the write. A clear
+ * that lands after the calculation saved leaves the run stale.
+ *
  * Only a run before approval is touched (PRE_APPROVAL_STATUSES). A review row
  * cleared here reads stale and "Beräkna om" takes it back through draft; an
- * approved or booked run keeps what it was calculated with.
+ * approved or booked run keeps what it was calculated with. The runs are
+ * chosen in one request and cleared in the next, so the clear also holds to
+ * that in the database when it lands (onlyOpenRuns, open-run.ts): the rows
+ * of a run approved in between are left as they are.
  *
  * Left out on purpose:
  *   - the review step's overrides (tax_withheld_override and the avgifter
@@ -29,8 +40,10 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { addDaysIso } from '@/lib/dates/iso'
+import { createLogger } from '@/lib/logger'
 import { SalaryCalculationPolicySchema } from './calculation-policy'
 import { PRE_APPROVAL_STATUSES } from './calculation-state'
+import { onlyOpenRuns } from './open-run'
 import { runDeviationWindow, type RunDeviationSource } from './deviation-period'
 
 interface DateRange {
@@ -49,12 +62,26 @@ export type CalculationInputWrite =
   /** One employee's days in the absence or worked-hours register. */
   | { employeeId: string; absenceDays: DateRange }
   | { employeeId: string; workedDays: DateRange }
+  /** One employee's rows in the pay-input register (lib/salary/pay-inputs.ts). */
+  | { employeeId: string; payInputs: DateRange }
   /** One employee on the runs their late days are carried to (lib/salary/late-days.ts). */
   | { employeeId: string; salaryRunIds: string[] }
   /** Every run of the company: a shift premium rule. */
   | { everyRun: true }
 
 export type InvalidationFailure = { ok: false; code: 'INTERNAL_ERROR'; details: { message: string } }
+
+const log = createLogger('salary/invalidate-calculation')
+
+/**
+ * The cleared calculation of a roster row, for a payload to spread: a write
+ * of the row's own input clears it in the same statement, so that no
+ * approval can read the row between the write and a separate clear. The
+ * schema guard (tests/schema) reads the spread as this one column.
+ */
+export function calculationClearedColumn(): { calculation_breakdown: null } {
+  return { calculation_breakdown: null }
+}
 
 const failure = (error: { message: string }): InvalidationFailure => ({
   ok: false,
@@ -69,7 +96,7 @@ type OpenRun = RunDeviationSource & { id: string; calculation_params: Record<str
 
 /**
  * Whether the run reads the days, the way run-calculation.ts does. Worked days
- * come from the deviation window alone, and so do later absence days: a
+ * and pay inputs come from the deviation window alone, and so do later absence days: a
  * company on the previous month's deviations registers this month's days while
  * the run that pays them out waits for approval, and those must leave it
  * current. Earlier absence reaches a run: sick days decide the sjuklöneperiod
@@ -81,6 +108,7 @@ type OpenRun = RunDeviationSource & { id: string; calculation_params: Record<str
 function runReadsDays(run: OpenRun, write: CalculationInputWrite): boolean {
   const window = runDeviationWindow(run)
   if ('workedDays' in write) return write.workedDays.from <= window.end && write.workedDays.to >= window.start
+  if ('payInputs' in write) return write.payInputs.from <= window.end && write.payInputs.to >= window.start
   if ('absenceDays' in write) {
     const policy = SalaryCalculationPolicySchema.safeParse(run.calculation_params?.salary_calculation_policy ?? {}).data
     const readsAhead = policy?.long_leave === 'calendar_after_five_workdays' && policy.leave_context === 'all_registered'
@@ -115,15 +143,34 @@ export async function invalidateRunCalculation(
     .map((run) => run.id)
   if (runIds.length === 0) return null
 
-  let clear = supabase
-    .from('salary_run_employees')
-    .update({ calculation_breakdown: null })
+  let clear = onlyOpenRuns(supabase.from('salary_run_employees').update({ calculation_breakdown: null }))
     .eq('company_id', companyId)
     .in('salary_run_id', runIds)
   if ('salaryRunEmployeeId' in write) clear = clear.eq('id', write.salaryRunEmployeeId)
   if ('employeeId' in write) clear = clear.in('employee_id', [write.employeeId].flat())
   const { error } = await clear
   return error ? failure(error) : null
+}
+
+/**
+ * The same clears again, after the write: a calculation that read the inputs
+ * between the first clear and the write saw the input as it was, and this
+ * clear refuses its save (or, after the save, leaves the run stale). Call it
+ * once the write has succeeded, with the writes the first clears named.
+ *
+ * Its failure is not the caller's: the write has happened, and a refusal now
+ * would be retried, adding an inserted line twice. Failed, it leaves open only
+ * a calculation that read inside this one write's gap, as before.
+ */
+export async function invalidateRunCalculationAgain(
+  supabase: SupabaseClient,
+  companyId: string,
+  ...writes: CalculationInputWrite[]
+): Promise<void> {
+  for (const write of writes) {
+    const failed = await invalidateRunCalculation(supabase, companyId, write)
+    if (failed) log.warn('the clear after an input write failed', { companyId, message: failed.details.message })
+  }
 }
 
 /**
@@ -158,6 +205,7 @@ const CALCULATION_EMPLOYEE_COLUMNS = [
   'vaxa_stod_eligible',
   'vaxa_stod_start',
   'vaxa_stod_end',
+  'regional_support',
 ] as const
 
 /** True when the write changes a column the calculation reads: a form saves every field, changed or not. */

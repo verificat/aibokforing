@@ -108,6 +108,7 @@
     "event-log"
   ],
   "invoice.created": [
+    "customer-invoice-retro-match",
     "event-log",
     "webhooks"
   ],
@@ -123,6 +124,7 @@
     "ext:stripe"
   ],
   "invoice.sent": [
+    "customer-invoice-retro-match",
     "event-log",
     "webhooks"
   ],
@@ -168,6 +170,22 @@
   ],
   "mcp.workflow_started": [
     "event-log"
+  ],
+  "pending_operation.approved": [
+    "event-log",
+    "webhooks"
+  ],
+  "pending_operation.created": [
+    "event-log",
+    "webhooks"
+  ],
+  "pending_operation.failed": [
+    "event-log",
+    "webhooks"
+  ],
+  "pending_operation.rejected": [
+    "event-log",
+    "webhooks"
   ],
   "period.lock_date_changed": [
     "event-log",
@@ -236,6 +254,9 @@
   "signing.signer_signed": [
     "event-log",
     "webhooks"
+  ],
+  "stripe.connected": [
+    "ext:stripe"
   ],
   "supplier.created": [
     "event-log",

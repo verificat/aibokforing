@@ -6,6 +6,7 @@ import DashboardNav from '@/components/dashboard/DashboardNav'
 import DashboardLoading from './loading'
 import { navRollouts } from '@/lib/navigation/nav-rollouts'
 import { DashboardRouteShell } from '@/components/dashboard/DashboardRouteShell'
+import { OnboardingSignOut } from '@/components/onboarding/OnboardingSignOut'
 import { MainContainer } from '@/components/dashboard/MainContainer'
 import CompanyTabSync from '@/components/dashboard/CompanyTabSync'
 import AnalyticsIdentify from '@/components/AnalyticsIdentify'
@@ -32,6 +33,9 @@ import { FiscalScopeProvider } from '@/components/providers/FiscalScopeProvider'
 import { AllMessagesProvider } from '@/components/providers/AllMessagesProvider'
 import OnboardingBackdrop from '@/components/onboarding/OnboardingBackdrop'
 import { getCompanyEntitlements } from '@/lib/entitlements/has-capability'
+import { CAPABILITY } from '@/lib/entitlements/keys'
+import { readFreeEmailAllowance } from '@/lib/usage/free-email'
+import { createServiceClient } from '@/lib/supabase/server'
 import {
   capabilityInputsFromEntitlements,
   capabilitySurface,
@@ -52,7 +56,9 @@ import { INVITE_COOKIE_NAME } from '@/lib/auth/consume-invite-cookie'
 import { resolveBrandsForTeams } from '@/lib/branding/team-brands'
 import { isNoCompanyDashboardPath } from '@/lib/company/no-company-routes'
 import { fetchCompanySettingsNames } from '@/lib/company/settings-names'
-import { mayHaveBankIdEngagements } from '@/lib/company-lookup/engagements'
+import { addableEngagements, mayHaveBankIdEngagements, toOfferedCompanies } from '@/lib/company-lookup/engagements'
+import { ownEngagementRoles, storedEngagements } from '@/lib/company-lookup/own-engagements'
+import { ownPersonalNumberHash } from '@/lib/company-lookup/own-firm'
 import { addCompanyHref } from '@/components/settings/company-deletion'
 import {
   partitionCompaniesByHomeDomain,
@@ -67,7 +73,6 @@ import { parseEntityType } from '@/lib/company/entity-type'
 import { invoicerPageRedirect, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { isSupportAssistantEnabled } from '@/lib/agent/support/rollout'
 import { isBookingScreenEnabled } from '@/lib/env/booking-screen-switch'
-import { isSendOrderSetupEnabled } from '@/lib/invoices/send-order-rollout'
 import { createCompanyScopedClient } from '@/lib/auth/company-scoped-client'
 import {
   getDashboardAuthContext,
@@ -185,10 +190,15 @@ export default async function DashboardLayout({
     // Its own reads, so a failure never touches the ones above.
     readAcceptanceState(supabase, user.id),
     // The BankID engagements behind "Lägg till företag" (addCompanyHref
-    // below). Read only for an account that has been through BankID, the
-    // only way the row gets written: nobody else pays for the request.
+    // below) and the person's other companies the switcher names, with the
+    // BankID link the own-firm rule needs. Read only for an account that has
+    // been through BankID, the only way the row gets written: nobody else
+    // pays for the request.
     mayHaveBankIdEngagements(user.app_metadata)
-      ? supabase.from('bankid_enrichment').select('company_roles').eq('user_id', user.id).maybeSingle()
+      ? (() => {
+          const service = createServiceClient()
+          return Promise.all([storedEngagements(service, user.id), ownPersonalNumberHash(service, user.id)])
+        })()
       : null,
   ])
 
@@ -196,12 +206,19 @@ export default async function DashboardLayout({
   // into the journey when the BankID picker would be empty, instead of via
   // /select-company's redirect. A failed read keeps the picker door, which
   // decides for itself.
+  const memberOrgNumbers = (allMemberships ?? []).map((m) => {
+    const c = m.companies as { org_number?: string | null; archived_at?: string | null } | null
+    return c && !c.archived_at ? c.org_number : null
+  })
+  const [storedRoles, ownHash] = bankIdEnrichment ?? [null, null]
   const companyAddHref = addCompanyHref(
-    bankIdEnrichment === null ? null : bankIdEnrichment.error ? undefined : (bankIdEnrichment.data?.company_roles ?? null),
-    (allMemberships ?? []).map((m) => {
-      const c = m.companies as { org_number?: string | null; archived_at?: string | null } | null
-      return c && !c.archived_at ? c.org_number : null
-    }),
+    storedRoles === null ? null : storedRoles.error ? undefined : (storedRoles.data?.company_roles ?? null),
+    memberOrgNumbers,
+  )
+  // The person's other companies, as the picker would list them: named in
+  // the switcher and under the getting-started steps on Hem.
+  const offeredCompanies = toOfferedCompanies(
+    addableEngagements(ownEngagementRoles(storedRoles?.data?.company_roles, ownHash), memberOrgNumbers),
   )
 
   // The person's favourite menu rows (ui_state.nav_favorites), handed to the
@@ -313,6 +330,7 @@ export default async function DashboardLayout({
           entitlementState: 'none' as const,
           trialExpiredAt: null,
           addCompanyHref: companyAddHref,
+          offeredCompanies,
         }}
       >
         <SessionTimeoutController />
@@ -499,6 +517,7 @@ export default async function DashboardLayout({
       entitlementState: 'none' as const,
       trialExpiredAt: null,
       addCompanyHref: companyAddHref,
+      offeredCompanies,
     }
 
     return (
@@ -602,6 +621,7 @@ export default async function DashboardLayout({
     hasMileage,
     hasExpenseClaims: navFlags.hasExpenseClaims,
     hasPosSales: navFlags.hasPosSales,
+    hasSpend: navFlags.hasSpend,
     ...navRollouts(companyId, { bolagetRegisters: (companyRow as { bolaget_registers_enabled?: boolean }).bolaget_registers_enabled === true }),
   }
 
@@ -675,6 +695,19 @@ export default async function DashboardLayout({
     domain: f.domain,
   }))
 
+  // Email on every plan: a company that neither has email_send nor pays
+  // sends the month's free emails (lib/usage/free-email.ts), and the send
+  // doors say when they are sent. Read with the service role, as the send
+  // paths read; a failed read leaves the doors open, since every send path
+  // asks again.
+  const freeEmails =
+    isSandbox || entitlements.capabilities.includes(CAPABILITY.email_send)
+      ? null
+      : await readFreeEmailAllowance(createServiceClient(), companyId).then(
+          (allowance) => (allowance.included === null ? null : { included: allowance.included, left: allowance.left ?? 0 }),
+          () => null,
+        )
+
   const companyContextValue = {
     company: companyWithName,
     role: memberRow.role as CompanyRole,
@@ -685,6 +718,7 @@ export default async function DashboardLayout({
     foreignCompanies,
     isSandbox,
     capabilities: entitlements.capabilities,
+    freeEmails,
     // The assistant reads the whole company: never offered to the invoicer.
     assistantAvailable: assistantAvailable && !isInvoicer,
     assistantChatEnabled: companyChatOn,
@@ -694,6 +728,7 @@ export default async function DashboardLayout({
     trialExpiredAt: entitlements.trialExpiredAt,
     lockedCompanyIds: [...dormantCompanyIds],
     addCompanyHref: companyAddHref,
+    offeredCompanies,
     // The AI assistant in the support dialog: for the companies it is
     // switched on for, where an AI backend is configured. It reads the whole
     // company, so never for the invoicing-only role, and never in the sandbox.
@@ -701,8 +736,8 @@ export default async function DashboardLayout({
       isSupportAssistantEnabled(companyId) && getAiStatus().configured && !isInvoicer && !isSandbox,
     // Manual booking on the booking screen (/bokfor) instead of the dialogs.
     bookingScreen: isBookingScreenEnabled(companyId),
-    // The send order on Utskick, for the listed users (a saved order shows it to everyone).
-    sendOrderSetup: isSendOrderSetupEnabled(user.id),
+    // Which page the inbox is, as the menu reads it: links to the inbox lead there (useInboxHref).
+    inkorgV2: navGate.inkorgV2Enabled,
   }
 
   // Signpost gate (WL-01): a company is opened ONLY on its home domain. When
@@ -733,6 +768,7 @@ export default async function DashboardLayout({
         fiscalPeriods={seedFiscalPeriodsError ? undefined : (seedFiscalPeriods ?? [])}
         cashAccounts={seedCashAccountsError ? undefined : (seedCashAccounts ?? [])}
         settings={settingsError ? undefined : settings}
+        uiState={userPrefs ? uiState : undefined}
       >
       <SessionTimeoutController />
       <BrowserSessionGuard />
@@ -746,6 +782,11 @@ export default async function DashboardLayout({
                 own first request. */}
             <CompanyTabSync />
             <OnboardingBackdrop />
+            {/* The act hides the app's menu, so its way out of the account
+                is here, as on the journey before it. */}
+            {!user.is_anonymous && (
+              <OnboardingSignOut className="fixed top-2 right-2 z-50 flex flex-col items-end gap-1" />
+            )}
             <main id="main-content" className="relative z-10">
               {showSignpost ? (
                 <HomeDomainSignpost

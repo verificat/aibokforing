@@ -10,6 +10,7 @@
  */
 
 import type { VatPeriodType } from '@/types'
+import type { VatLock } from './inlamnat'
 
 /** Which Skatteverket view(s) to fetch. */
 export type SkvVatDeclarationState = 'submitted' | 'decided' | 'both'
@@ -23,6 +24,12 @@ export interface SkvVatDeclarationStatusInput {
   state?: SkvVatDeclarationState
 }
 
+/** Why a view could not be read, in the failure answer's own code and words. */
+export interface SkvUnreadView {
+  code: string
+  error: string
+}
+
 /** Result returned by the extension's fetchVatDeclarationStatus. */
 export type SkvVatDeclarationStatusResult =
   | {
@@ -32,15 +39,30 @@ export type SkvVatDeclarationStatusResult =
       /** Skatteverket period identifier (YYYYMM: the period's last month). */
       redovisningsperiod: string
       /**
-       * Skatteverket's /inlamnat body (the declaration as filed), or null when
-       * nothing has been submitted for the period or state='decided'.
+       * Skatteverket's /inlamnat body: the list of every filing of the period
+       * (lib/skatteverket/inlamnat.ts), or null when nothing has been submitted
+       * for the period or state='decided'.
        */
       submitted: unknown
       /**
        * Skatteverket's /beslutat body (the beslut), or null when Skatteverket
-       * has not decided the period yet or state='submitted'.
+       * has not decided the period yet or state='submitted'. Null with
+       * `decidedUnread` set is neither: the beslut could not be read.
        */
       decided: unknown
+      /**
+       * Set when the filing is on file and the beslut read after it failed
+       * (state='both'): `decided` is then unknown, never "not yet decided",
+       * and a reader must say so.
+       */
+      decidedUnread?: SkvUnreadView
+      /**
+       * The declaration this app locked for signing for the period, read when
+       * Skatteverket has something on file: only a filing in `submitted` made
+       * after it is its signature (vatFilingAfterLock). Absent when the app
+       * holds no declaration locked for signing for the period.
+       */
+      lock?: VatLock
     }
   | {
       ok: false

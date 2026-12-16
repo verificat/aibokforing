@@ -20,20 +20,25 @@ import { CAPABILITY } from '@/lib/entitlements/keys'
 import type { PendingOperationRejectionCategory } from '@/types'
 import { cn } from '@/lib/utils'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
+import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { OperationPreview, AccountNamesContext } from '@/components/pending-operations/OperationPreview'
 import { useAccountNamesSource } from '@/components/pending-operations/use-account-names'
 import { REJECTION_CATEGORY_LABELS } from '@/components/pending-operations/vocabulary'
 import { proposalNumberLabel } from '@/components/pending-operations/ProposalNumber'
+import { useProposalTitle } from '@/components/pending-operations/proposal-title'
 import { operationTypeFromToolName } from '@/lib/pending-operations/tool-name'
+import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
+import { approvesInCard, PersonApprovalElsewhere } from './person-approval-elsewhere'
 
 // Inline approval card for an agent-staged pending_operation.
 //
-// Risk tiers (plan §9, §12):
-//   low:    single-click "Godkänn". Trust UI for auto-approve lives
-//            post-V0 (data model supports it via agent_profiles.trust_per_tool).
-//   medium: single-click "Godkänn".
-//   high:   requires the user to type "godkänn" verbatim. Never auto-
-//            approvable, by design (legal compliance).
+// Approval follows what approving does (approvalConsequence in
+// lib/pending-operations/risk-tiers.ts), not the tier:
+//   cannot be taken back (sent, filed, closed or deleted): the user types
+//            "godkänn" verbatim, and the card says it cannot be undone.
+//   everything else, a booking included: single-click "Godkänn". A
+//            verifikat is corrected afterwards with rättelse or storno.
+// No tier is auto-approvable from the card.
 //
 // Reject is always one-click.
 //
@@ -61,6 +66,11 @@ interface Props {
   operationNumber?: number | null
   riskLevel: 'low' | 'medium' | 'high'
   message: string
+  // The proposal's stored title and its message (pending_operations.title,
+  // title_i18n): the card's description, in the viewer's language. Without
+  // a title the description is `message`.
+  title?: string | null
+  titleI18n?: unknown
   toolName?: string
   // The stored pending_operations.operation_type. Preferred over deriving it
   // from toolName: hydrated cards pass it straight from the DB row, so every
@@ -100,6 +110,8 @@ export default function ApprovalCard({
   operationNumber,
   riskLevel,
   message,
+  title,
+  titleI18n,
   toolName,
   operationType,
   params,
@@ -115,6 +127,10 @@ export default function ApprovalCard({
   // Approving and rejecting are ledger writes: locked for a read-only member.
   const { canWrite, lockedTitle } = useViewerLock()
   const t = useTranslations('pending')
+  const proposalTitle = useProposalTitle()
+  // What the card is, for screen readers: the proposal's title in the
+  // viewer's language, as the approval queue shows it.
+  const description = title ? proposalTitle({ title, title_i18n: titleI18n }) : message
   // Chart names for the preview lines (same source as /pending).
   const accountNames = useAccountNamesSource()
   const [state, setState] = useState<State>('pending')
@@ -135,10 +151,6 @@ export default function ApprovalCard({
   // (the op stays pending server-side, so retrying after activation works).
   const [accountsToActivate, setAccountsToActivate] = useState<string[] | null>(null)
 
-  const requiresTextConfirm = riskLevel === 'high'
-  const canCommit =
-    !requiresTextConfirm || confirmText.trim().toLowerCase() === 'godkänn'
-
   // Render key for the shared preview. Hydrated cards pass operation_type
   // straight from the pending_operations row; live streamed cards carry the
   // MCP tool name, which maps to the bare operation_type by stripping the
@@ -146,6 +158,16 @@ export default function ApprovalCard({
   // other hydrated type silently lost its specialized preview.
   const previewOperationType =
     operationType ?? (toolName ? operationTypeFromToolName(toolName) : '')
+  // A person's approval of payments to an unconfirmed account is approved in
+  // Att göra, where the account shows in full to whoever may decide it, or
+  // with BankID through its link: not here. A live card's type comes from
+  // the staging tool's name, which approvesInCard recognises too.
+  const approvableHere = approvesInCard(previewOperationType)
+
+  const final = cannotBeUndone(previewOperationType, riskLevel)
+  const requiresTextConfirm = final
+  const canCommit =
+    !requiresTextConfirm || confirmText.trim().toLowerCase() === 'godkänn'
 
   async function handleCommit() {
     setState('committing')
@@ -158,6 +180,10 @@ export default function ApprovalCard({
       const body = (await res.json().catch(() => ({}))) as {
         data?: CommitResultData
         error?: string | { code?: string; message?: string; account_numbers?: string[] }
+      }
+      // Accounts this approval added: the other cards stop saying they add them.
+      if (Array.isArray((preview as { will_activate_accounts?: unknown } | null | undefined)?.will_activate_accounts)) {
+        void invalidateReferenceData('ref:accounts')
       }
       if (!res.ok) {
         // Recoverable: the booking posts to BAS accounts not active in the
@@ -297,13 +323,14 @@ export default function ApprovalCard({
     // The server's `message` field (e.g. "Operation staged for review …
     // Open the Accounted web app to approve or reject it.") was written for
     // MCP clients without an inline approval surface. Inside the in-app
-    // chat it's redundant noise: the agent already narrated the why
-    // above the card. We keep it accessible via aria-description for
-    // screen readers but don't render it.
+    // chat it's redundant noise: the agent already narrated the why above
+    // the card. The card's description for screen readers is the
+    // proposal's title instead, and that message only when the title could
+    // not be read; neither is rendered.
     return (
       <div
         className="bg-success/9 rounded-lg px-4 py-3 text-sm"
-        aria-description={message}
+        aria-description={description}
       >
         <div className="flex items-center gap-2 font-medium">
           <CheckIcon className="h-4 w-4" /> Godkänt
@@ -331,7 +358,7 @@ export default function ApprovalCard({
     return (
       <div
         className="rounded-lg px-4 py-3 text-sm text-muted-foreground bg-control shadow-raised"
-        aria-description={message}
+        aria-description={description}
       >
         <div className="flex items-center gap-2">
           <XMarkIcon className="h-4 w-4" /> Avslaget
@@ -348,21 +375,18 @@ export default function ApprovalCard({
   return (
     <div
       className={cn(
-        // Subtle accent border-top tells the eye what to do BEFORE reading
-        // the risk label. high = destructive red, medium = warning yellow,
-        // low = neutral foreground. animate-fade-in gives the card a soft
-        // entrance when it first lands inline in the conversation.
+        // The accent border-top marks the one exception before any reading:
+        // red when approving cannot be taken back, the neutral foreground for
+        // everything else. animate-fade-in gives the card a soft entrance
+        // when it first lands inline in the conversation.
         'rounded-lg border bg-card px-4 py-3 space-y-3 border-t-2 animate-fade-in',
-        riskLevel === 'high'
-          ? 'border-destructive/50 border-t-destructive'
-          : riskLevel === 'medium'
-            ? 'border-border border-t-warning'
-            : 'border-border border-t-foreground/30',
+        final ? 'border-destructive/50 border-t-destructive' : 'border-border border-t-foreground/30',
       )}
     >
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <p className="text-xs text-muted-foreground">
-          {proposalNumberLabel({ operation_number: operationNumber }, t) ?? 'Förslag'} · risk {translateRisk(riskLevel)}
+          {proposalNumberLabel({ operation_number: operationNumber }, t) ?? 'Förslag'}
+          {final && ` · ${t('badge_cannot_be_undone')}`}
         </p>
         {periodStatus && <PeriodBadge status={periodStatus} />}
       </div>
@@ -381,11 +405,11 @@ export default function ApprovalCard({
         </div>
       )}
 
-      {requiresTextConfirm && (
+      {requiresTextConfirm && approvableHere && (
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs text-destructive">
             <ExclamationTriangleIcon className="h-3.5 w-3.5" />
-            Hög risk: skriv <strong className="font-semibold">godkänn</strong> för att bekräfta.
+            Kan inte ångras: skriv <strong className="font-semibold">godkänn</strong> för att bekräfta.
           </div>
           <input
             type="text"
@@ -493,16 +517,19 @@ export default function ApprovalCard({
         </div>
       ) : (
         <>
+          {!approvableHere && <PersonApprovalElsewhere operationId={operationId} />}
           <div className="flex gap-2">
-            <Button
-              onClick={handleCommit}
-              disabled={!canWrite || isBusy || !canCommit}
-              title={lockedTitle}
-              loading={state === 'committing'}
-              className="flex-1"
-            >
-              Godkänn
-            </Button>
+            {approvableHere && (
+              <Button
+                onClick={handleCommit}
+                disabled={!canWrite || isBusy || !canCommit}
+                title={lockedTitle}
+                loading={state === 'committing'}
+                className="flex-1"
+              >
+                Godkänn
+              </Button>
+            )}
             <Button
               variant="outline"
               onClick={() => setShowRejectForm(true)}
@@ -545,10 +572,4 @@ function PeriodBadge({ status }: { status: PeriodStatus }) {
       <LockClosedIcon className="h-3 w-3" /> Period stängd
     </span>
   )
-}
-
-function translateRisk(risk: 'low' | 'medium' | 'high'): string {
-  if (risk === 'low') return 'låg'
-  if (risk === 'medium') return 'medel'
-  return 'hög'
 }

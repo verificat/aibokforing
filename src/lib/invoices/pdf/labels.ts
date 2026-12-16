@@ -4,6 +4,8 @@ import {
   EXPORT_SERVICES_NOTICE_SV,
   LEGACY_EXPORT_NOTICE_SV,
   OUTSIDE_SCOPE_NOTICE_SV,
+  PRIVATE_SERVICES_ABROAD_NOTICE_SV,
+  SMALL_BUSINESS_EXEMPTION_NOTICE_SV,
 } from '@/lib/invoices/vat-rules'
 import type { PdfLang } from '@/lib/invoices/pdf/format'
 
@@ -19,6 +21,7 @@ export const PDF_LABELS = {
     titleProforma: 'PROFORMAFAKTURA',
     titleQuote: 'OFFERT',
     titleDeliveryNote: 'FÖLJESEDEL',
+    titleOrderConfirmation: 'ORDERBEKRÄFTELSE',
     titlePreview: 'FÖRHANDSGRANSKNING',
     // The same documents in running text (running header on pages 2+)
     nameInvoice: 'Faktura',
@@ -26,6 +29,7 @@ export const PDF_LABELS = {
     nameProforma: 'Proformafaktura',
     nameQuote: 'Offert',
     nameDeliveryNote: 'Följesedel',
+    nameOrderConfirmation: 'Orderbekräftelse',
     numberPrefix: 'Nr',
     pageOf: (page: number, total: number) => `Sida ${page} av ${total}`,
     // Status stamps
@@ -46,9 +50,14 @@ export const PDF_LABELS = {
     // never a due date.
     quoteDate: 'Offertdatum:',
     validUntil: 'Giltig till:',
+    // An order confirmation has the order's date and the delivery the
+    // customer asked for, never a due date.
+    orderDate: 'Orderdatum:',
+    requestedDelivery: 'Önskad leverans:',
     deliveryDate: 'Leveransdatum:',
     yourReference: 'Er referens:',
     ourReference: 'Vår referens:',
+    project: 'Projekt:',
     invoiceMarking: 'Märkning:',
     deliveryAddress: 'Leveransadress:',
     custNo: 'Kundnr:',
@@ -94,20 +103,25 @@ export const PDF_LABELS = {
     inclVatSuffix: 'inkl. moms',
     toCredit: 'Att kreditera:',
     toPay: 'Att betala:',
-    // A quote is not a payment request, so its grand total is a neutral sum.
+    // A quote or an order confirmation is not a payment request, so its grand
+    // total is a neutral sum.
     totalQuote: 'Summa:',
     vatInSek: (rate: number | string) => `Moms i SEK (kurs ${rate}):`,
     totalInSek: 'Totalt i SEK:',
     // Proforma / quote / exempt
     proformaNotice: 'Detta är en proformafaktura och utgör ingen betalningsanmodan.',
     quoteNotice: 'Detta är en offert och utgör ingen faktura eller betalningsanmodan.',
+    orderConfirmationNotice: 'Detta är en orderbekräftelse och utgör ingen faktura eller betalningsanmodan.',
     exemptNotice: 'Undantag från skatteplikt, ML 10 kap.',
     exportServicesNotice: EXPORT_SERVICES_NOTICE_SV,
+    privateServicesAbroadNotice: PRIVATE_SERVICES_ABROAD_NOTICE_SV,
     exportGoodsNotice: EXPORT_GOODS_NOTICE_SV,
     legacyExportNotice: LEGACY_EXPORT_NOTICE_SV,
     domesticReverseChargeNotice: DOMESTIC_REVERSE_CHARGE_NOTICE,
     outsideScopeNotice: OUTSIDE_SCOPE_NOTICE_SV,
+    smallBusinessExemptionNotice: SMALL_BUSINESS_EXEMPTION_NOTICE_SV,
     notVatRegisteredNotice: 'Företaget är inte momsregistrerat. Mervärdesskatt redovisas ej.',
+    notVatRegisteredOrderNotice: 'Företaget är inte momsregistrerat. Mervärdesskatt redovisas ej.',
     // Footer
     orgNoLong: 'Org.nr:',
     // Säte of a legal person (seller-registered-office.ts, crm#1604).
@@ -121,12 +135,14 @@ export const PDF_LABELS = {
     titleProforma: 'PROFORMA INVOICE',
     titleQuote: 'QUOTE',
     titleDeliveryNote: 'DELIVERY NOTE',
+    titleOrderConfirmation: 'ORDER CONFIRMATION',
     titlePreview: 'PREVIEW',
     nameInvoice: 'Invoice',
     nameCreditNote: 'Credit note',
     nameProforma: 'Proforma invoice',
     nameQuote: 'Quote',
     nameDeliveryNote: 'Delivery note',
+    nameOrderConfirmation: 'Order confirmation',
     numberPrefix: 'No.',
     pageOf: (page: number, total: number) => `Page ${page} of ${total}`,
     stampPaid: 'PAID',
@@ -141,9 +157,12 @@ export const PDF_LABELS = {
     dueDate: 'Due date:',
     quoteDate: 'Quote date:',
     validUntil: 'Valid until:',
+    orderDate: 'Order date:',
+    requestedDelivery: 'Requested delivery:',
     deliveryDate: 'Delivery date:',
     yourReference: 'Your reference:',
     ourReference: 'Our reference:',
+    project: 'Project:',
     invoiceMarking: 'Buyer reference:',
     deliveryAddress: 'Delivery address:',
     custNo: 'Customer no.:',
@@ -184,14 +203,19 @@ export const PDF_LABELS = {
     totalInSek: 'Total in SEK:',
     proformaNotice: 'This is a proforma invoice and is not a request for payment.',
     quoteNotice: 'This is a quote and is not an invoice or a request for payment.',
+    orderConfirmationNotice: 'This is an order confirmation and is not an invoice or a request for payment.',
     exemptNotice: 'Exempt from VAT (ML 10 kap., Swedish VAT Act).',
     exportServicesNotice: 'Service supplied outside Sweden, not subject to Swedish VAT (ML 6 kap. 33 §, Swedish VAT Act).',
+    privateServicesAbroadNotice: 'Service supplied outside Sweden, not subject to Swedish VAT (ML 6 kap. 58-59 §§, Swedish VAT Act).',
     exportGoodsNotice: 'Export outside the EU, exempt from Swedish VAT (ML 10 kap. 64 §, Swedish VAT Act).',
     legacyExportNotice: 'Sale outside the EU, exempt from Swedish VAT (ML 10 kap., Swedish VAT Act).',
     // Skatteverket accepts "Reverse charge" as the English notation (dnr 8-724682).
     domesticReverseChargeNotice: 'Reverse charge, construction services: the buyer accounts for the VAT (ML 16 kap. 13 §, Swedish VAT Act).',
     outsideScopeNotice: 'Outside the scope of Swedish VAT: no supply in Sweden.',
+    smallBusinessExemptionNotice: 'Exempt from VAT under the small business exemption (ML 18 kap. 4 §, Swedish VAT Act).',
     notVatRegisteredNotice: 'The seller is not VAT-registered. No VAT is charged on this invoice.',
+    // On an order confirmation, which says itself that it is no invoice.
+    notVatRegisteredOrderNotice: 'The seller is not VAT-registered. No VAT is charged on this order.',
     orgNoLong: 'Reg. no.:',
     registeredOffice: 'Registered office:',
     vatRegNo: 'VAT reg. no.:',
@@ -218,10 +242,12 @@ export const PDF_LABELS = {
  */
 export function localizeVatNotice(text: string, lang: PdfLang): string {
   if (text === EXPORT_SERVICES_NOTICE_SV) return PDF_LABELS[lang].exportServicesNotice
+  if (text === PRIVATE_SERVICES_ABROAD_NOTICE_SV) return PDF_LABELS[lang].privateServicesAbroadNotice
   if (text === EXPORT_GOODS_NOTICE_SV) return PDF_LABELS[lang].exportGoodsNotice
   if (text === LEGACY_EXPORT_NOTICE_SV) return PDF_LABELS[lang].legacyExportNotice
   if (text === DOMESTIC_REVERSE_CHARGE_NOTICE) return PDF_LABELS[lang].domesticReverseChargeNotice
   if (text === OUTSIDE_SCOPE_NOTICE_SV) return PDF_LABELS[lang].outsideScopeNotice
+  if (text === SMALL_BUSINESS_EXEMPTION_NOTICE_SV) return PDF_LABELS[lang].smallBusinessExemptionNotice
   return text
 }
 

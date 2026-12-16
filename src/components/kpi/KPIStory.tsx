@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useTranslations } from 'next-intl'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { cn, formatCurrency } from '@/lib/utils'
@@ -191,7 +192,28 @@ type MetricPane = {
   tooltip?: React.ReactNode
   destructive?: boolean
   warn?: boolean
-  aging?: { ok: number; overdue: number }
+  /** The not-yet-due and overdue split of a ledger figure; `ariaKey` reads it aloud. */
+  aging?: { ok: number; overdue: number; ariaKey: string }
+}
+
+/** A reskontra figure (receivables or payables): the open total, the part past due as the note and the aging bar. */
+function ledgerPane(
+  id: string,
+  outstanding: number,
+  overdue: number,
+  ariaKey: string,
+  tooltip: React.ReactNode,
+  t: TFn,
+): MetricPane {
+  return {
+    id,
+    title: t(`def_${id}_label`),
+    value: formatCurrency(outstanding),
+    note: overdue > 0 ? t('sub_overdue', { amount: formatCurrency(overdue) }) : t('sub_utestaende'),
+    tooltip,
+    warn: overdue > 0,
+    aging: outstanding > 0 ? { ok: Math.max(0, outstanding - overdue), overdue, ariaKey } : undefined,
+  }
 }
 
 /** Days of expenses the cash covers, from the period's daily burn so far. */
@@ -250,23 +272,10 @@ function metricPane(id: string, report: KPIReport, t: TFn): MetricPane | null {
               : t('sub_jamnt'),
         tooltip,
       }
-    case 'outstandingReceivables': {
-      const overdue = report.overdueReceivables
-      const ok = Math.max(0, report.outstandingReceivables - overdue)
-      return {
-        id,
-        title: t('def_outstandingReceivables_label'),
-        value: formatCurrency(report.outstandingReceivables),
-        note:
-          overdue > 0
-            ? t('sub_overdue', { amount: formatCurrency(overdue) })
-            : t('sub_utestaende'),
-        tooltip,
-        warn: overdue > 0,
-        aging:
-          report.outstandingReceivables > 0 ? { ok, overdue } : undefined,
-      }
-    }
+    case 'outstandingReceivables':
+      return ledgerPane(id, report.outstandingReceivables, report.overdueReceivables, 'aging_aria', tooltip, t)
+    case 'outstandingPayables':
+      return ledgerPane(id, report.outstandingPayables, report.overduePayables, 'payables_aging_aria', tooltip, t)
     case 'grossMargin':
       return report.grossMargin === null
         ? null
@@ -302,20 +311,51 @@ function metricPane(id: string, report: KPIReport, t: TFn): MetricPane | null {
   }
 }
 
+/**
+ * The report each figure is read from, with its name in the `reports`
+ * namespace. All are Rapporter's own pages, in the ledger module as
+ * Nyckeltal is, so whoever sees a figure can open its report. Moms points at
+ * the balansrapport, where the 26xx accounts it sums stand: the
+ * momsdeklaration shows one period's rutor, which is another number.
+ */
+const FIGURE_SOURCES: Record<string, { href: string; nameKey: string }> = {
+  netResult: { href: '/reports/resultatrapport', nameKey: 'name_resultatrapport' },
+  grossMargin: { href: '/reports/resultatrapport', nameKey: 'name_resultatrapport' },
+  expenseRatio: { href: '/reports/resultatrapport', nameKey: 'name_resultatrapport' },
+  cashPosition: { href: '/reports/balansrapport', nameKey: 'name_balansrapport' },
+  vatLiability: { href: '/reports/balansrapport', nameKey: 'name_balansrapport' },
+  outstandingReceivables: { href: '/reports/kundreskontra', nameKey: 'name_kundreskontra' },
+  avgPaymentDays: { href: '/reports/kundreskontra', nameKey: 'name_kundreskontra' },
+  outstandingPayables: { href: '/reports/supplier-ledger', nameKey: 'name_supplier_ledger' },
+}
+
+/** The report a figure links to, or null for an id without one. */
+export function figureSource(id: string): { href: string; nameKey: string } | null {
+  return FIGURE_SOURCES[id] ?? null
+}
+
 /** Visible KPI ids in user order (includes netResult when toggled on). */
 export function orderedVisibleKpiIds(preferences: KPIPreferences): string[] {
   return preferences.kpiOrder.filter((id) => preferences.visibleKpis.includes(id))
 }
 
-/** The instrument grid: result bars + one pane per visible preference KPI. */
+/**
+ * The instrument grid: result bars + one pane per visible preference KPI.
+ * With `linked`, each figure opens the report it is read from. The page
+ * turns it off under a dimension filter, where a figure is one part of the
+ * company and its report would show the whole.
+ */
 export function KPIPanes({
   report,
   preferences,
+  linked = true,
 }: {
   report: KPIReport
   preferences: KPIPreferences
+  linked?: boolean
 }) {
   const t = useTranslations('kpi')
+  const tReports = useTranslations('reports')
 
   const orderedIds = orderedVisibleKpiIds(preferences)
   const panes = orderedIds
@@ -327,21 +367,40 @@ export function KPIPanes({
   // their own width underneath, so nothing has to share a row height with
   // something of another size.
 
+  const figure = (pane: MetricPane) => {
+    const value = (
+      <p
+        className={cn(
+          'mt-2 font-display text-2xl tabular-nums tracking-tight',
+          pane.destructive && 'text-destructive',
+        )}
+      >
+        {pane.value}
+      </p>
+    )
+    const source = linked ? figureSource(pane.id) : null
+    if (!source) return value
+    const reportName = tReports(source.nameKey as never)
+    return (
+      <Link
+        href={source.href}
+        title={t('figure_link_title', { report: reportName })}
+        aria-label={t('figure_link_aria', { figure: pane.title, amount: pane.value, report: reportName })}
+        className="block w-fit rounded-sm decoration-foreground/30 underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        {value}
+      </Link>
+    )
+  }
+
   const body = (pane: MetricPane) => (
     <>
-          <p
-            className={cn(
-              'mt-2 font-display text-2xl tabular-nums tracking-tight',
-              pane.destructive && 'text-destructive',
-            )}
-          >
-            {pane.value}
-          </p>
+          {figure(pane)}
           {pane.aging && total(pane) > 0 && (
             <div
               className="mt-3 flex h-1.5 gap-[2px] overflow-hidden rounded-full"
               role="img"
-              aria-label={t('aging_aria', {
+              aria-label={t(pane.aging.ariaKey, {
                 ok: formatCurrency(pane.aging.ok),
                 overdue: formatCurrency(pane.aging.overdue),
               })}

@@ -21,7 +21,9 @@ import { FiscalYearGapNotice } from '@/components/import/FiscalYearGapNotice'
 import { OpeningBalanceDifferencesTable } from '@/components/import/OpeningBalanceDifferencesTable'
 import type { ImportPreview, ImportResult } from '@/lib/import/types'
 import { resolveNotices } from '@/lib/import/notices'
+import { skippedVouchersAdjusted } from '@/lib/import/skipped-vouchers'
 import { ImportNotices } from '@/components/import/ImportNotices'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import type { TheaterModel } from '@/lib/import/theater-model'
 
 /** The lead of a skipped-voucher line: its count and kind, set apart. */
@@ -36,6 +38,9 @@ interface ImportResultStepProps {
    *  bridge. Absent (failure, oversized file, parse miss) = plain header. */
   preview?: ImportPreview | null
   theaterModel?: TheaterModel | null
+  /** False for an earlier year of several imported in one go: the next
+   *  steps and the actions stand once, under the last year's outcome. */
+  actions?: boolean
 }
 
 export default function ImportResultStep({
@@ -44,6 +49,7 @@ export default function ImportResultStep({
   onUndo,
   preview = null,
   theaterModel = null,
+  actions = true,
 }: ImportResultStepProps) {
   const t = useTranslations('import')
   const tStep = useTranslations('import.sie_result')
@@ -62,6 +68,7 @@ export default function ImportResultStep({
       title: t('sie_history_undo_confirm_title'),
       description: t('sie_job.undoConfirm'),
       confirmLabel: t('sie_history_undo_confirm_label'),
+      children: <MigrationRestartOffer />,
     })
     if (!ok) return
     await onUndo(result.importId)
@@ -317,6 +324,8 @@ export default function ImportResultStep({
                       {skipped.unmapped > 0 && (
                         <p>{tStep.rich('skipped_unmapped', { count: skipped.unmapped, b: strong })}</p>
                       )}
+                      {/* Only when the import booked the omföringsverifikation. */}
+                      {skippedVouchersAdjusted(result.details) && <p>{tStep('skipped_adjusted')}</p>}
                     </div>
                   </HelpPopover>
                 </span>
@@ -326,6 +335,25 @@ export default function ImportResultStep({
             </DefRow>
           )}
         </DefList>
+      )}
+
+      {/* What an SIE 4 file never carries: the asset register and running
+          periodiseringar stay in the old system until they are added here. */}
+      {result.success && (
+        <p className="text-[13px] text-muted-foreground">
+          {tStep.rich('not_in_file', {
+            assets: (chunks) => (
+              <Link href="/assets" className="underline underline-offset-4">
+                {chunks}
+              </Link>
+            ),
+            accruals: (chunks) => (
+              <Link href="/bookkeeping/periodiseringar" className="underline underline-offset-4">
+                {chunks}
+              </Link>
+            ),
+          })}
+        </p>
       )}
 
       {/* Deviations: one line each, the explanation behind the "?". */}
@@ -436,7 +464,7 @@ export default function ImportResultStep({
           to take: fetch the bank history so it can be matched against the
           verifikat that were just imported, instead of landing as anonymous
           "Att bokföra" rows. Why and how far back sit behind the "?". */}
-      {result.success && !showReveal && (
+      {actions && result.success && !showReveal && (
         <div className="space-y-3 border-t-hairline pt-4">
           <p className="flex items-center gap-2 text-[13px] font-medium">
             {t('next_steps_title')}
@@ -466,7 +494,7 @@ export default function ImportResultStep({
       )}
 
       {/* Actions */}
-      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:flex-wrap sm:justify-between">
+      {actions && <div className="flex flex-col-reverse gap-3 sm:flex-row sm:flex-wrap sm:justify-between">
         <div className="flex flex-col gap-2 sm:flex-row">
           <Button variant="outline" onClick={onNewImport}>
             <ArrowUturnLeftIcon className="h-4 w-4" />
@@ -497,7 +525,7 @@ export default function ImportResultStep({
             </>
           )}
         </div>
-      </div>
+      </div>}
 
       <DestructiveConfirmDialog {...dialogProps} />
     </div>

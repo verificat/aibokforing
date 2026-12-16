@@ -52,8 +52,8 @@
     "version": 2
   },
   "horizontal/swedish-daily-bookkeeping/cost-types-and-underlag": {
-    "hash": "e5f0eaa9ce49d9855f6e36714fbd166be07d3f07c1a35813006806bab2ad035b",
-    "version": 3
+    "hash": "d573d1c68ccf43eb182282d506f8872d2e51ecd6bb701454d611d74e68c8a5b8",
+    "version": 4
   },
   "horizontal/swedish-daily-bookkeeping/foreign-purchases": {
     "hash": "f0495335bac1b825ee725202057dc4c828a800177509dd0018c34502397fd962",
@@ -64,8 +64,8 @@
     "version": 2
   },
   "horizontal/swedish-daily-bookkeeping/skattekonto-and-owner": {
-    "hash": "135e4ac877ab1641c62515fc4304cb72566211f6c3d7c9f458a509f84e8b2c75",
-    "version": 2
+    "hash": "a75df772acd1ef6215cc75a5667fe7f4e7110c9e0fbb10ed0194e808a0b96426",
+    "version": 3
   },
   "horizontal/swedish-e-invoicing": {
     "hash": "e99913544e7f1fb61db2ddaee0c154b9c44a270e5ba2045f54ad740e410cedd8",
@@ -144,8 +144,8 @@
     "version": 3
   },
   "horizontal/swedish-financial-reporting/bolagsverket-filing": {
-    "hash": "4cbe5f967acb7b40f307383d04286ba4511b80a90f89f9a4305ad17f648cd16d",
-    "version": 3
+    "hash": "36823cdf3f1b0c28b5abda7630233e0d9b825bbfa3c593b904afc8e01d06eafa",
+    "version": 4
   },
   "horizontal/swedish-financial-reporting/ink2-form-logic": {
     "hash": "ae51d53b88a0ee27d1f5862a5730a47d52c3ab62f5a61a2bf7b8bec2189548e0",
@@ -164,8 +164,8 @@
     "version": 1
   },
   "horizontal/swedish-invoice-compliance": {
-    "hash": "6a7dbaaffe55bb99b469d0066ea0c859c5996428cadf27940818e60d925d1ef3",
-    "version": 14
+    "hash": "67a55b20bfb5785f72debefce2e66e392f216a3d0c92c0bb8a9e150435074609",
+    "version": 16
   },
   "horizontal/swedish-invoice-compliance/decision-trees": {
     "hash": "49b476639567eafc5f0ef6bbd734b5f53feaecbb6289255f7fc7ce2408ecaeaa",
@@ -284,12 +284,12 @@
     "version": 3
   },
   "horizontal/swedish-sru-filing": {
-    "hash": "2f67f8efb3c462e9e1cca303ada95bebf0f6870001440d2ff52a6fbe1f76ffeb",
-    "version": 8
+    "hash": "6ca455c91de3ae7e79c2f9ce7911e38a7d71c3f17b43fafa578c182daaf84b20",
+    "version": 9
   },
   "horizontal/swedish-sru-filing/file-format": {
-    "hash": "fb349c933d9f0a053fe8cc631ae6e39142f9456e19f9ad37957e1f176cf08bf8",
-    "version": 1
+    "hash": "d6ae9a08e1a0c641c7602a36d20f4195c69dccb35692bd58ac0b01a0cfaec281",
+    "version": 2
   },
   "horizontal/swedish-sru-filing/sru-codes": {
     "hash": "9801ff73106085015eed53baa608295dffe142762a583a607f2af162d0b34dd2",
@@ -352,20 +352,20 @@
     "version": 5
   },
   "horizontal/swedish-vat/vat-compliance-reference": {
-    "hash": "1116b98b19728cf1c71a6525ea7edc34cee1ae4b466af82ef1b9f151970f6ded",
-    "version": 5
+    "hash": "bc8023dfc494d2f55ef31557b601b7953a72d76fe781047971ba46d7cd595d07",
+    "version": 7
   },
   "horizontal/swedish-year-end-closing": {
-    "hash": "c673255c24fdb5d0d4cca0cce76513fd3a4ea74e28cbde9488c4c0df9d4b049e",
-    "version": 4
-  },
-  "horizontal/swedish-year-end-closing/closing-process": {
-    "hash": "5e424aba1d90b750ccd0e5993a391f5e4458f30af696d863902a2fb744c39f83",
+    "hash": "c506507bc0a4705586074f8648c18bff15b3cf1adffeb0acba2caabfb92fcccc",
     "version": 5
   },
+  "horizontal/swedish-year-end-closing/closing-process": {
+    "hash": "dcda370c4942911a3d07f76b060c2ebe1f6c3e941362716c3e50e0fa3849cb94",
+    "version": 6
+  },
   "horizontal/swedish-year-end-closing/journal-entries": {
-    "hash": "2a5955d5a81ae4e1e1cc985a2be2874a46a41782b31a7652cf25f93a4fab719a",
-    "version": 4
+    "hash": "facc8c7e7a7b99876ccf45e364e8cd9a6121ba306440600f13d661be30d02013",
+    "version": 5
   },
   "horizontal/swedish-year-end-closing/k1-forenklat-arsbokslut": {
     "hash": "3c3d70a112292c16864cdb8b69cbd92c0e7965e960010f79db18ef180a89f853",
@@ -476,8 +476,8 @@
     "version": 4
   },
   "vertical/e-handel": {
-    "hash": "af507f3a1a542491a0124a18370c4ee24aeeee078838c1a9ff10429e01d214d3",
-    "version": 5
+    "hash": "21d5847fa1231c9fa6f561d795ea1768aaf9b786261940ec79169a023bf36c8c",
+    "version": 6
   },
   "vertical/e-handel/dac7-rapportering": {
     "hash": "a9a46caa9c17e2677e5d3361ef337528c78df74505f439e05dbe702ec668f3dc",

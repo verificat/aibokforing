@@ -11,7 +11,9 @@ import type {
   AnnualReportValidationStage,
 } from './compliance-types'
 import { cashFlowOmissionIssues } from './cash-flow-omission'
+import { cashFlowContentIssues } from './cash-flow-content'
 import { disclosureIssues } from './disclosures'
+import { balanceFileEquityIssues } from './equity-specification'
 import { k3ArsredovisningEnabled, k3DocumentCoversForm } from './k3-release'
 import { normalizeOrgNumber } from '@/lib/company-lookup/normalize-org-number'
 import { isEntityType, requiresAuditorRegardlessOfSize, requiresHousingKeyRatios } from '@/lib/company/entity-type'
@@ -20,25 +22,8 @@ import { exceedsFiscalYearCap } from '@/lib/bookkeeping/validate-period-duration
 import type { ShareCapitalReconciliation } from '@/lib/bolaget/reconcile'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { signatureDate } from './signature-pages'
-
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
-
-function parseIsoDate(value: string | null | undefined): Date | null {
-  if (!value) return null
-  const datePart = value.slice(0, 10)
-  if (!ISO_DATE.test(datePart)) return null
-  const parsed = new Date(`${datePart}T00:00:00.000Z`)
-  return Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== datePart
-    ? null
-    : parsed
-}
-
-function addCalendarMonths(date: Date, months: number): Date {
-  const year = date.getUTCFullYear()
-  const month = date.getUTCMonth() + months
-  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate()
-  return new Date(Date.UTC(year, month, Math.min(date.getUTCDate(), lastDay)))
-}
+import { agmDateIssues, parseIsoDate } from './agm-date-checks'
+import { isAuditorRole } from './workflow-schemas'
 
 function push(
   issues: AnnualReportComplianceIssue[],
@@ -49,6 +34,17 @@ function push(
   remediation?: string,
 ): void {
   issues.push({ code, severity, section, message, remediation })
+}
+
+/**
+ * What to do about figures that come out wrong: they are the books', and
+ * every read of the årsredovisning builds it again from the books (model.ts,
+ * buildCanonicalAnnualReport; a locked version keeps what it froze). So the
+ * correction is made in the books and shows on the next page load: there is
+ * no action that builds the report again to point at.
+ */
+function correctInTheBooks(correction: string): string {
+  return `${correction} och ladda sedan om sidan: årsredovisningen byggs om ur bokföringen varje gång den läses in.`
 }
 
 function statementRowsEqual(
@@ -102,7 +98,7 @@ function equitySpecificationIntegrity(report: ArsredovisningData): AnnualReportC
     'error',
     'statements',
     `Specifikationen av förändringar i eget kapital stämmer inte med balansräkningen: ${problems.join(' ')}`,
-    'Kontrollera bokföringen av eget kapital och skapa om årsredovisningen.',
+    correctInTheBooks('Kontrollera bokföringen av eget kapital'),
   )
   return issues
 }
@@ -211,7 +207,10 @@ export function validateStatementIntegrity(
         'error',
         'statements',
         'Beloppen i PDF-underlaget och iXBRL-underlaget stämmer inte överens.',
-        'Skapa om årsredovisningen från ett oförändrat bokslut.',
+        // Both are drawn from one build of the books (model.ts passes the
+        // report to buildIxbrlInput): a difference comes from how Accounted
+        // renders them, so the fix is Accounted's, not the books'.
+        'Båda underlagen byggs ur samma bokföring, så skillnaden är ett fel i Accounted. Kontakta supporten.',
       )
     }
   }
@@ -283,8 +282,69 @@ function openYearIssues(
     `Räkenskapsåret är inte avslutat i bokföringen: årets resultat (${kr(pending.result)}) står kvar på resultatkontona. Balansräkningen visar det som Årets resultat, så att den går ihop. Siffrorna är preliminära: bokslutstransaktioner som inte är bokförda än (till exempel avskrivningar, periodiseringar, bokslutsdispositioner och skatt) och bokslutets omräkning av poster i utländsk valuta på balansdagen ändrar dem.${carriedIn}`,
     stage === 'draft'
       ? 'Inget att rätta i årsredovisningen. Boka bokslutstransaktionerna och genomför bokslutet innan årsredovisningen låses för underskrift.'
-      : 'Boka bokslutstransaktionerna, genomför bokslutet för räkenskapsåret och skapa sedan om årsredovisningen.',
+      : correctInTheBooks('Boka bokslutstransaktionerna, genomför bokslutet för räkenskapsåret'),
   )
+  return issues
+}
+
+/** Where the stated comparison figures are changed, in the nine steps and on the one page. */
+const STATED_COMPARISON_REMEDIATION =
+  'Ändra de angivna beloppen under Jämförelsetal, eller ta bort dem så att bokföringens belopp visas.'
+
+/**
+ * K2: a comparison column the person stated (comparison-figures.ts) is
+ * checked on what it prints, as the books' column is checked by the mapper:
+ * its balance sheet balances and its Årets resultat is the same in both
+ * statements, or the document does not hold together. And it is said, every
+ * time, that the figures are to be those of last year's adopted report
+ * (ÅRL 3 kap. 5 §, BFNAR 2016:10 punkt 2.12): Accounted cannot check that.
+ */
+export function statedComparisonIssues(report: ArsredovisningData): AnnualReportComplianceIssue[] {
+  // A report built before the field existed carries no disclosures block of it.
+  const stated = report.disclosures?.comparison_figures
+  const year = report.previous_period?.name
+  const count = stated ? Object.keys(stated).length : 0
+  if (count === 0 || !year) return []
+  const kr = (amount: number) => `${amount.toLocaleString('sv-SE', { maximumFractionDigits: 0 })} kr`
+  const issues: AnnualReportComplianceIssue[] = []
+  push(
+    issues,
+    'AR-COMPARISON-STATED',
+    'warning',
+    'statements',
+    `Jämförelsetalen för ${year} är angivna för ${count} ${count === 1 ? 'post' : 'poster'} i stället för att hämtas ur bokföringen. De ska vara beloppen i den fastställda årsredovisningen för ${year}: stäm av varje post mot den.`,
+    STATED_COMPARISON_REMEDIATION,
+  )
+  const assets = report.balansrakning.total_assets_previous
+  const equityLiabilities = report.balansrakning.total_equity_liabilities_previous
+  if (assets !== null && equityLiabilities !== null && assets !== equityLiabilities) {
+    push(
+      issues,
+      'AR-COMPARISON-UNBALANCED',
+      'error',
+      'statements',
+      `Jämförelsetalen för ${year} går inte ihop: Summa tillgångar är ${kr(assets)} men Summa eget kapital och skulder ${kr(equityLiabilities)}.`,
+      STATED_COMPARISON_REMEDIATION,
+    )
+  }
+  const incomeResult = report.resultatrakning.find((row) => row.semantic_key === 'income_statement_result')?.previous
+  const balanceResult = report.balansrakning.equity_liabilities.find(
+    (row) => row.semantic_key === 'balance_sheet_current_year_result',
+  )?.previous
+  if (
+    incomeResult !== null && incomeResult !== undefined
+    && balanceResult !== null && balanceResult !== undefined
+    && incomeResult !== balanceResult
+  ) {
+    push(
+      issues,
+      'AR-COMPARISON-RESULT-MISMATCH',
+      'error',
+      'statements',
+      `Årets resultat för ${year} är ${kr(incomeResult)} i resultaträkningen men ${kr(balanceResult)} i balansräkningen.`,
+      STATED_COMPARISON_REMEDIATION,
+    )
+  }
   return issues
 }
 
@@ -327,7 +387,8 @@ export function validateAnnualReportCompleteness(
 ): AnnualReportValidationResult {
   const { report, profile, disclosures, eligibility, stage } = input
   const issues: AnnualReportComplianceIssue[] = [...eligibility.issues]
-  const today = parseIsoDate(input.todayIso ?? todayIsoStockholm())
+  const todayIso = input.todayIso ?? todayIsoStockholm()
+  const today = parseIsoDate(todayIso)
   const periodStart = parseIsoDate(report.fiscal_period.period_start)
   const periodEnd = parseIsoDate(report.fiscal_period.period_end)
 
@@ -384,7 +445,7 @@ export function validateAnnualReportCompleteness(
       'error',
       'company',
       'Företagets registrerade säte saknas.',
-      'Ange säte under Inställningar → Företaget → Företagsuppgifter. Sätet är kommunen där företaget är registrerat och kan skilja sig från orten i postadressen.',
+      'Ange säte under Inställningar → Företaget → Företagsuppgifter. Sätet är kommunen där företaget är registrerat och kan skilja sig från orten i postadressen. Accounted hämtar det från SCB:s register när företaget skapas; här finns inget sparat, så ange det säte som är registrerat hos Bolagsverket (se bolagsordningen).',
     )
   }
   if (!report.forvaltningsberattelse.description.trim()) {
@@ -434,6 +495,7 @@ export function validateAnnualReportCompleteness(
   issues.push(...kontrollbalansIssues(report))
 
   issues.push(...openYearIssues(report, stage))
+  issues.push(...statedComparisonIssues(report))
   issues.push(...validateStatementIntegrity(report))
   if (
     report.previous_period &&
@@ -498,12 +560,22 @@ export function validateAnnualReportCompleteness(
         'error',
         'notes',
         'K3-upplysningarna har inte kontrollerats för den här årsredovisningen.',
-        'Skapa om årsredovisningen.',
+        // Every read of the årsredovisning builds the report again and
+        // evaluates the matrix (model.ts, buildCanonicalAnnualReport): a page
+        // load is the way to have it checked, there is no button to rebuild.
+        'Ladda om sidan så kontrolleras upplysningarna igen. Kontakta supporten om felet kvarstår.',
       )
+    }
+    // A comparison year read from an SIE balance file: what is left to state
+    // of its changes in equity (equity-specification.ts), shown in the nine
+    // steps where the rows are stated (flow/issues.ts).
+    for (const issue of balanceFileEquityIssues(report.equity_specification)) {
+      push(issues, issue.code, 'warning', 'statements', issue.message, issue.remediation)
     }
     // The K3 document is released only for the form it is built for (the
     // aktiebolag, k3-release.ts): for any other form it stays a
-    // granskningsutkast whatever the flag says.
+    // granskningsutkast whatever the flag says. The release reads the flag or
+    // the company's own K3 switch (profile.company_id is the report's company).
     const entityType = report.company.entity_type
     if (!k3DocumentCoversForm(entityType)) {
       push(
@@ -516,7 +588,7 @@ export function validateAnnualReportCompleteness(
           : 'Accounteds K3-dokument är byggt för aktiebolag och ett granskningsutkast för den här företagsformen.',
         'Upprätta den slutliga årsredovisningen med redovisningskonsult eller revisor.',
       )
-    } else if (!k3ArsredovisningEnabled()) {
+    } else if (!k3ArsredovisningEnabled(profile.company_id)) {
       push(
         issues,
         'AR-K3-DRAFT-ONLY',
@@ -528,6 +600,7 @@ export function validateAnnualReportCompleteness(
     }
   }
   issues.push(...cashFlowOmissionIssues(report.kassaflodesanalys_omission))
+  issues.push(...cashFlowContentIssues(report))
 
   if (stage !== 'draft') {
     if (report.signatures.length === 0) {
@@ -549,6 +622,25 @@ export function validateAnnualReportCompleteness(
         'Kontrollera namn och roller mot Bolagsverket och bekräfta undertecknarlistan.',
       )
     }
+  }
+  // The revisorspåteckning needs the revisor's slot in the locked version, and
+  // the filing check finds it missing only after the board signed
+  // (ACC-REVISOR-MISSING): then it takes a new lock and the board's
+  // signatures again. Said while it can still be added, before the lock and at
+  // it. A warning, not a refusal: the profile's answer can be wrong.
+  if (
+    stage !== 'filing' &&
+    profile.auditor_report_required === true &&
+    !report.signatures.some((signature) => isAuditorRole(signature.role))
+  ) {
+    push(
+      issues,
+      'AR-AUDITOR-SIGNER-MISSING',
+      'warning',
+      'signatures',
+      'Revisionsberättelse krävs men ingen revisor finns bland undertecknarna.',
+      'Lägg till revisorn bland undertecknarna innan versionen låses. Annars måste en ny version låsas och hela styrelsen skriva under igen.',
+    )
   }
   if (stage === 'filing') {
     if (report.signatures.some((signature) => !signature.signed_at)) {
@@ -583,34 +675,15 @@ export function validateAnnualReportCompleteness(
     if (today && signedDates.some((date) => date > today)) {
       push(issues, 'AR-SIGNATURE-IN-FUTURE', 'error', 'signatures', 'Ett underskriftsdatum ligger i framtiden.')
     }
-    const agmDate = parseIsoDate(report.forvaltningsberattelse.agm_date)
-    if (report.forvaltningsberattelse.agm_date && !agmDate) {
-      push(issues, 'AR-AGM-DATE-INVALID', 'error', 'agm', 'Datumet för årsstämman är ogiltigt.')
-    }
-    if (agmDate && periodEnd && agmDate <= periodEnd) {
-      push(issues, 'AR-AGM-BEFORE-PERIOD-END', 'error', 'agm', 'Årsstämman ligger före räkenskapsårets slut.')
-    }
-    if (agmDate && today && agmDate > today) {
-      push(issues, 'AR-AGM-IN-FUTURE', 'error', 'agm', 'Datumet för årsstämman ligger i framtiden.')
-    }
-    if (agmDate && signedDates.some((date) => date > agmDate)) {
-      push(
-        issues,
-        'AR-AGM-BEFORE-SIGNATURES',
-        'error',
-        'agm',
-        'Årsstämman har registrerats före den senaste underskriften av årsredovisningen.',
-      )
-    }
-    if (agmDate && periodEnd && agmDate > addCalendarMonths(periodEnd, 6)) {
-      push(
-        issues,
-        'AR-AGM-DEADLINE-PASSED',
-        'warning',
-        'agm',
-        'Årsstämman hölls senare än sex månader efter räkenskapsårets slut.',
-        'Dokumentera förseningen. En sen årsredovisning ska ändå lämnas in så snart som möjligt.',
-      )
+    // The stämma date's own checks (agm-date-checks.ts), which the date's
+    // two entry points show as well.
+    for (const agmIssue of agmDateIssues({
+      agmDate: report.forvaltningsberattelse.agm_date,
+      periodEnd: report.fiscal_period.period_end,
+      signedAt: report.signatures.map((signature) => signature.signed_at),
+      today: todayIso,
+    })) {
+      push(issues, agmIssue.code, agmIssue.severity, 'agm', agmIssue.message, agmIssue.remediation)
     }
     if (!disclosures.agm_disposition_outcome) {
       push(

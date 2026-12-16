@@ -50,6 +50,8 @@ export interface RowProposal {
   why: string
   /** The person set it in the review (lib/transactions/review-choice.ts): theirs, not a recommendation. */
   own?: boolean
+  /** The row's button books it on the click (direct booking allows it); otherwise the click opens the review. */
+  direct?: boolean
 }
 
 // True when the AI tier is active: gates user-facing strings that promise
@@ -63,6 +65,7 @@ import type { BatchAllocationPrefill } from '@/lib/transactions/parts-read'
 import type { CashAccount } from '@/types'
 import type { TxColumnId } from '@/lib/transactions/columns-v2'
 import type { GiroCounterparty } from '@/lib/transactions/giro-counterparty'
+import type { SalaryRunToBook } from '@/lib/transactions/salary-run-payouts'
 import { bankRowTitle } from '@/lib/transactions/row-title'
 import { useGiroText } from './use-giro-text'
 
@@ -146,6 +149,12 @@ interface TransactionInboxCardProps {
    * instead of booking it again.
    */
   salaryRunPeriod?: string | null
+  /**
+   * The salary run this row pays, paid through the bank and not booked yet:
+   * the primary action opens the run, which is booked first.
+   */
+  salaryRunToBook?: SalaryRunToBook | null
+  onOpenSalaryRun?: (run: SalaryRunToBook) => void
   /** Whose giro number a row that names nobody shows (lib/transactions/giro-counterparty, crm#1204). */
   giroCounterparty?: GiroCounterparty | null
 }
@@ -188,6 +197,8 @@ export default function TransactionInboxCard({
   onBookProposal,
   onOpenBookingScreen,
   salaryRunPeriod = null,
+  salaryRunToBook = null,
+  onOpenSalaryRun,
   giroCounterparty = null,
 }: TransactionInboxCardProps) {
   const show = (c: TxColumnId) => columns.has(c)
@@ -289,19 +300,32 @@ export default function TransactionInboxCard({
     salaryRunPeriod && isUnbooked && onOpenMatchVoucher
       ? t('match_salary_run_btn', { period: salaryRunPeriod })
       : null
+  // A run the bank has paid and nobody has booked: booked on its own page,
+  // and the row is matched to its verifikat after that.
+  const salaryToBookLabel =
+    !salaryRunLabel && salaryRunToBook && isUnbooked && onOpenSalaryRun
+      ? t('book_salary_run_btn', { period: salaryRunToBook.period })
+      : null
 
   // Primary action: invoice/supplier-invoice match keeps the 1-click
-  // shortcut, then a salary run's payout; otherwise the user opens the
-  // template picker, or the booking screen where it is switched on.
+  // shortcut, then a salary run's payout (the run first, when it is not
+  // booked yet); otherwise the user opens the template picker, or the
+  // booking screen where it is switched on.
   // Rendered as the row-level quiet pill AND as the drawer's leading pill.
   const runPrimary = (anchor?: HTMLElement) => {
     if (matchLabel) onOpenMatchDialog(transaction)
     else if (salaryRunLabel && onOpenMatchVoucher) onOpenMatchVoucher(transaction)
+    else if (salaryToBookLabel && salaryRunToBook && onOpenSalaryRun) onOpenSalaryRun(salaryRunToBook)
     else if (proposal && onBookProposal) onBookProposal(transaction)
     else if (onOpenBookingScreen) onOpenBookingScreen(transaction)
     else onOpenCategoryDialog(transaction, anchor)
   }
-  const primaryLabel = matchLabel ?? salaryRunLabel ?? 'Bokför'
+  // A bare "Bokför" only where the click books; a click that opens the
+  // review or the booking screen says so, so nobody fears it. The row says
+  // the short "Granska" while the table is too narrow for the whole label.
+  const opensReview = !matchLabel && !salaryRunLabel && !salaryToBookLabel && !proposal?.direct
+  const primaryLabel =
+    matchLabel ?? salaryRunLabel ?? salaryToBookLabel ?? (proposal?.direct ? t('book') : t('review_and_book'))
 
   // Manual invoice-match affordance. Hidden once an auto-detected match is
   // already shown as the primary button: having both makes the row noisy.
@@ -364,7 +388,7 @@ export default function TransactionInboxCard({
   // the same list, in the same order, from one place.
   const overflowItems: DrawerAction[] = []
   if (showInvoiceMatchButton)
-    overflowItems.push({ key: 'invoice', label: invoiceMatchLabel, icon: LinkIcon, onSelect: () => onOpenMatchInvoicePicker(transaction) })
+    overflowItems.push({ key: 'invoice', label: invoiceMatchLabel, icon: LinkIcon, onSelect: () => onOpenMatchInvoicePicker(transaction), prominent: true })
   if (showMatchVoucherItem)
     overflowItems.push({ key: 'voucher', label: t('match_voucher_btn'), icon: DocumentMagnifyingGlassIcon, onSelect: () => onOpenMatchVoucher!(transaction) })
   if (showMatchExpenseItem)
@@ -572,7 +596,14 @@ export default function TransactionInboxCard({
               title={lockedTitle}
               loading={isProcessing}
             >
-              {primaryLabel}
+              {opensReview ? (
+                <>
+                  <span className="@2xl:hidden">{t('review')}</span>
+                  <span className="hidden @2xl:inline">{primaryLabel}</span>
+                </>
+              ) : (
+                primaryLabel
+              )}
             </Button>
             {/* The ⋯ menu hides on a phone (below sm): a tap on the row
                 opens the drawer, which lists the same actions. */}

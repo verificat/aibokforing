@@ -55,6 +55,10 @@ import { z } from 'zod'
  * response changed. A version moved for them would only make every call of a
  * newer installation look ahead of a service not yet re-pinned.
  *
+ * The refusal code CONNECTOR_COMPANY_LIMIT came later without a new version
+ * either (2026-11-26): `code` is a free string, so an older installation
+ * reads it as any other refusal.
+ *
  * 2026-11-30 added payments abroad to the payments family: the `fxQuote`
  * operation (a currency exchange quote from the provider), `fxQuoteId` on
  * the instruction (the quote a cross-border payment is made under),
@@ -63,6 +67,43 @@ import { z } from 'zod'
  * bank's capabilities. All optional: an instruction without `fxQuoteId` is
  * the previous one, and a ledger on the previous version still parses every
  * response.
+ *
+ * The spend family (company card and spend platforms: approved, coded
+ * expenses with their receipts, delivered for booking) came later still,
+ * also without a new version, for the same reason: a new family only,
+ * nothing existing changed shape.
+ *
+ * The company list of a key came without a new version too (2026-12-10). A
+ * key that is not a trusted installation acts only for the companies the
+ * service holds on its list, by organisation number, and the service checks
+ * that itself in every family. Five refusal codes say so (`code` is a free
+ * string, so an older installation reads them as any other refusal):
+ * CONNECTOR_COMPANY_NOT_LISTED, CONNECTOR_COMPANY_MISMATCH,
+ * CONNECTOR_ORG_NUMBER_REQUIRED, CONNECTOR_COMPANY_DAILY_LIMIT and
+ * CONNECTOR_PERIOD_ENDED. The entitlements answer gained the optional
+ * `company_org_numbers`: an older installation ignores it, and an older
+ * service leaves it out, which an installation reads as "not told".
+ *
+ * `bookedReference` on an account's balances (the bank's own day and type for
+ * the booked balance) came without a new version as well (2026-12-11), for
+ * the same reason.
+ *
+ * The bank sync's `pagingLoop` and `truncated` took one more reason each
+ * without a new version (2026-12-13): pages under new continuation keys that
+ * hold only rows already read end the read as a paging loop, and a paging
+ * loop whose last page held only rows already read is reported `truncated`
+ * too. No shape changed, and an installation that reads only `truncated`
+ * keeps such a window incomplete, as after the page cap.
+ *
+ * The spend family took an export identity and a cursor without a new
+ * version (2026-12-14): `exportRef` on an offered expense and on an answer,
+ * `stale` on the acknowledgement's response, `cursor` on the expenses
+ * request and `nextCursor` on its response. All optional: an installation
+ * that sends no `exportRef` answers as before, and an older service strips
+ * the request fields and leaves the response fields out, which an
+ * installation reads as "not told". A service holds at most one waiting
+ * export of an expense per connection, so an installation reads `unknown`
+ * and `stale` by `externalId`.
  */
 
 export const CONTRACT_VERSION = '2026-11-30'
@@ -130,6 +171,15 @@ export const connectorEntitlementsSchema = z.object({
   /** The installation origin this key is pinned to; null until the first sync claims it. */
   instance_url: z.string().nullable(),
   server_time: z.string(),
+  /**
+   * The organisation numbers (ten digits) of the companies the key may act
+   * for, when the service holds such a list for it. Null: the key is not
+   * held to a list (a trusted first-party installation). Absent: the service
+   * did not say (an older service, or the list could not be read), and the
+   * installation offers the connector capabilities as before. It is told for
+   * the installation's screens; the service checks every request itself.
+   */
+  company_org_numbers: z.array(z.string()).nullable().optional(),
 })
 export type ConnectorEntitlements = z.infer<typeof connectorEntitlementsSchema>
 
@@ -167,6 +217,24 @@ export const CONNECTOR_ERROR_CODES = [
   'CONNECTOR_PATH_NOT_ALLOWED',
   'CONNECTOR_NOT_OWNED',
   'CONNECTOR_QUOTA_EXCEEDED',
+  // A company new to the key past its number of companies (a key from the
+  // application form covers the companies listed for it); Accounted adds
+  // companies to the key, so retrying does not help until then.
+  'CONNECTOR_COMPANY_LIMIT',
+  // The request is for a company that is not on the key's company list;
+  // Accounted adds companies to a key, so retrying does not help until then.
+  'CONNECTOR_COMPANY_NOT_LISTED',
+  // The login or consent the request uses was opened for another company
+  // than the one the request names.
+  'CONNECTOR_COMPANY_MISMATCH',
+  // The request does not say which company it is for (its organisation
+  // number), and the key is held to a company list.
+  'CONNECTOR_ORG_NUMBER_REQUIRED',
+  // The company has used its counted requests for the day in this family
+  // (429, Retry-After until the next day in Stockholm time).
+  'CONNECTOR_COMPANY_DAILY_LIMIT',
+  // The key's paid period ended more than three days ago (403).
+  'CONNECTOR_PERIOD_ENDED',
   'CONNECTOR_RATE_LIMITED',
   'CONNECTOR_STATE_INVALID',
   'CONNECTOR_STATE_CONSUMED',
@@ -399,9 +467,19 @@ export const bankSyncResponseSchema = z.object({
   pages: z.number().int().min(0),
   // Added 2026-10-12 with the AIS family (syncTransactions); the Enable
   // Banking sync leaves them out.
-  /** The page cap was reached before the bank ran out of pages: the window is incomplete, ask again with a later date_from. */
+  /**
+   * The read stopped before the bank said it was done: the window is
+   * incomplete. Either the page cap was reached (ask again with a later
+   * date_from), or the bank's paging went round on a page that held only
+   * rows already read (`pagingLoop` too).
+   */
   truncated: z.boolean().optional(),
-  /** The bank handed back a continuation key it had already given; paging stopped there. */
+  /**
+   * The bank's paging went round and the read stopped there: it handed back
+   * a continuation key it had already given, or pages under new keys that
+   * held only rows already read. With `truncated` when the last page held
+   * only rows already read.
+   */
   pagingLoop: z.boolean().optional(),
   /** Rows dropped as exact repeats of a row already read (same id, booking date and amount). */
   duplicates: z.number().int().min(0).optional(),
@@ -1715,6 +1793,14 @@ export type AisBalancesRequest = z.infer<typeof aisBalancesRequestSchema>
 export const aisBalancesSchema = z.object({
   booked: z.number().nullable(),
   available: z.number().nullable(),
+  /**
+   * Added 2026-12-11. The bank's own day (YYYY-MM-DD) and type
+   * (interimBooked, closingBooked, openingBooked, ...) for `booked`: the
+   * booked balance a bank reports during a day can be the close of the day
+   * before. Null when the bank names no day for it; absent from a service
+   * that does not say.
+   */
+  bookedReference: z.object({ date: z.iso.date(), type: z.string() }).nullable().optional(),
 })
 export type AisBalances = z.infer<typeof aisBalancesSchema>
 
@@ -2748,3 +2834,883 @@ export type DeliveryOperation = keyof typeof DELIVERY_OPERATIONS
 
 /** Delivery operations that begin new work; `status` serves a delivery already made. */
 export const DELIVERY_START_OPERATIONS = ['methods', 'send'] as const satisfies readonly DeliveryOperation[]
+
+// ---------------------------------------------------------------------------
+// Spend (installation -> service, /api/connect/spend/*)
+// ---------------------------------------------------------------------------
+
+/**
+ * Company card and spend platforms: expenses a person approved and coded at
+ * the provider (account, VAT code, dimensions), each with its receipt files,
+ * delivered to the installation for booking. One provider-neutral family;
+ * which providers exist is answered at runtime (`providers`), never named
+ * here. Conventions:
+ *
+ * - The service holds the integrator credential and the company's grant at
+ *   the provider (OAuth tokens, or an API key the provider issued to the
+ *   company). The installation never stores either and never sees OAuth
+ *   tokens or the integrator credential; a company's own API key passes
+ *   through it once, in the `connectKey` request, and is not kept. It keeps
+ *   the connection handle `complete` or `connectKey` returned and sends it as
+ *   SPEND_CONNECTION_HEADER. The service keeps only its hash and refuses a
+ *   handle bound to another key or company (CONNECTOR_CONNECTION_NOT_OWNED).
+ * - Connecting through the provider's consent page is a browser round trip.
+ *   `authorize` answers with the consent URL, built on the service's own
+ *   registered redirect URI; the provider sends the browser back to the
+ *   service, which exchanges the code and returns the browser to the
+ *   installation's `returnUrl` with `state` (the installation's own) and
+ *   `result` (opaque). The installation finishes with `complete`, server to
+ *   server. `returnUrl` must be on the connector key's instance.
+ * - The service refuses a connection whose provider company carries a
+ *   Swedish registration number other than `orgNumber`
+ *   (CONNECTOR_SPEND_COMPANY_MISMATCH): one provider company per ledger
+ *   company, never another entity's spend in these books.
+ * - The provider decides when expenses are ready: a person exports them
+ *   there. `expenses` returns what waits for the connection, oldest first.
+ *   Every expense is answered with `acknowledge`: received (the installation
+ *   holds it for booking; a person books it later) or rejected with a code
+ *   and a reason in Swedish, which the provider shows its user. An expense
+ *   left unanswered for SPEND_ACK_DEADLINE_SECONDS is rejected by the
+ *   service so the provider's own deadline never lapses silently; the person
+ *   exports it again and it returns under the same `externalId`, which the
+ *   installation treats as the same expense.
+ * - Each export of an expense has its own `exportRef`: the same on every
+ *   `expenses` answer while that export waits, and a new one once the
+ *   person exports the expense again. The installation sends it back with
+ *   its answer. An answer that names an export which no longer waits (the
+ *   service answered it at its deadline, and the person exported the expense
+ *   again since) is not taken for the export that waits now: the service
+ *   lists its `externalId` in `stale`, and the waiting export is offered
+ *   again, so a late answer never stands for a corrected re-export. An
+ *   answer without `exportRef` answers whichever export of the expense
+ *   waits.
+ * - Per connection, at most one export of an expense (one `externalId`)
+ *   waits at a time: a new export waits only once the earlier one is
+ *   answered, by the installation or by the service at its deadline. So an
+ *   `externalId` in `unknown` or `stale` is unambiguous, and an installation
+ *   matches them by `externalId` alone.
+ * - `expenses` answers from the oldest waiting expense. With `cursor` (the
+ *   `nextCursor` of an earlier answer) it answers only the expenses offered
+ *   after the last one of that answer, so an installation reads past the
+ *   expenses it leaves unanswered for now (a receipt it could not download
+ *   yet). It starts each run without a cursor, so those come back with fresh
+ *   links. `more` says whether expenses wait after the answer's last one.
+ * - Amounts are numbers in `currency` (the wallet's), rounded to two
+ *   decimals by the service, signed from the company's side: positive is
+ *   money out of the wallet or owed to the person (a purchase, an utlägg),
+ *   negative is money back (a refund, a chargeback, cashback). Lines carry
+ *   the expense side only; the counter side is the installation's to choose
+ *   from `kind`. Where `lines` is not empty, the service guarantees that
+ *   their amounts sum to `amount`.
+ * - Codes on lines (`account`, `vat.code`, dimension and value codes) are the
+ *   installation's own, as it published them with `masterData`: the service
+ *   passes them through and never translates them.
+ * - `raw` is the provider's answer for the expense verbatim, which the
+ *   installation archives (BFL 7 kap) and never parses.
+ * - Receipt files are copied from the provider by the service when the
+ *   expense is first offered, and kept only until it is acknowledged and at
+ *   most SPEND_FILE_RETENTION_DAYS. `files[].downloadUrl` is a short-lived
+ *   https link to that copy, renewed on every `expenses` call; the
+ *   installation stores the file itself before it acknowledges.
+ * - Writes at the provider: `masterData` (the installation's accounts, VAT
+ *   codes and dimensions, reconciled into the provider: created, renamed,
+ *   archived, never deleted) and `acknowledge` (each expense's outcome).
+ *   Nothing else in this family writes at the provider.
+ */
+export const SPEND_BASE_PATH = '/api/connect/spend'
+
+/** The connector key scope that opens this family. */
+export const SPEND_SCOPE = 'spend'
+
+/** The connection handle header; the same name the other families use. */
+export const SPEND_CONNECTION_HEADER = CONNECTOR_HEADERS.connection
+
+/** In characters: the provider's answer for one expense, verbatim. */
+export const SPEND_MAX_RAW_CHARS = 200_000
+
+/** An expense not acknowledged this long after it was first offered is rejected by the service. */
+export const SPEND_ACK_DEADLINE_SECONDS = 45 * 60
+
+/** The longest the service keeps its copy of a receipt file. */
+export const SPEND_FILE_RETENTION_DAYS = 7
+
+/** The most expenses one `expenses` call answers with. */
+export const SPEND_EXPENSES_PAGE_MAX = 50
+
+/** The most outcomes one `acknowledge` call takes. */
+export const SPEND_ACK_MAX = 100
+
+const spendRefSchema = z.string().trim().min(1).max(128)
+/** An account number or VAT code as the installation published it. */
+const spendCodeSchema = z.string().trim().min(1).max(32)
+const spendDimensionCodeSchema = z.string().trim().min(1).max(40)
+const spendAmountSchema = z.number().finite()
+const spendSha256Schema = z.string().regex(/^[0-9a-f]{64}$/, 'lower-case hex sha256')
+/** A link back to the installation: https, or http on a local instance. */
+const spendInstanceUrlSchema = z.url({ protocol: /^https?$/ }).max(512)
+
+export const SPEND_CONNECT_MODES = ['oauth', 'api_key'] as const
+export const spendConnectModeSchema = z.enum(SPEND_CONNECT_MODES)
+export type SpendConnectMode = z.infer<typeof spendConnectModeSchema>
+
+/** A spend provider as the installation shows it. */
+export const spendProviderSchema = z.object({
+  /** Stable opaque slug; the installation stores it on its connection. */
+  ref: z.string().trim().min(1).max(64),
+  displayName: z.string().trim().min(1).max(80),
+  legalName: z.string().trim().min(1).max(200).nullable(),
+  portalUrl: httpsUrlSchema.nullable(),
+  supportUrl: httpsUrlSchema.nullable(),
+  /** How a company connects: the provider's consent page, an API key the provider issues, or both. */
+  connectModes: z.array(spendConnectModeSchema).min(1),
+  /** The most dimensions the provider takes from `masterData`; the rest are left out. */
+  maxDimensions: z.number().int().min(0).max(20),
+  /** What a person does at the provider after connecting (map categories, the wallet account), in Swedish. Null when nothing. */
+  setupNoteSv: z.string().max(4000).nullable(),
+})
+export type SpendProvider = z.infer<typeof spendProviderSchema>
+
+export const spendProvidersResponseSchema = z.object({
+  /** Providers this key may connect. */
+  providers: z.array(spendProviderSchema),
+  serverTime: z.string(),
+})
+export type SpendProvidersResponse = z.infer<typeof spendProvidersResponseSchema>
+
+export const spendAuthorizeRequestSchema = z.object({
+  provider: z.string().trim().min(1).max(64),
+  orgNumber: orgNumberSchema,
+  /** Where the service sends the browser after the provider's consent page. On the key's instance. */
+  returnUrl: spendInstanceUrlSchema,
+  /** The installation's own CSRF state, returned unchanged. */
+  state: z.string().trim().min(16).max(200),
+})
+export type SpendAuthorizeRequest = z.infer<typeof spendAuthorizeRequestSchema>
+
+export const spendAuthorizeResponseSchema = z.object({
+  /** The provider's consent page; open it in the person's browser. */
+  authorizeUrl: httpsUrlSchema,
+  /** The consent must be finished before this moment. */
+  expiresAt: z.string(),
+})
+export type SpendAuthorizeResponse = z.infer<typeof spendAuthorizeResponseSchema>
+
+export const spendCompleteRequestSchema = z.object({
+  state: z.string().trim().min(16).max(200),
+  /** The opaque `result` the service put on the return URL. */
+  result: z.string().trim().min(16).max(256),
+})
+export type SpendCompleteRequest = z.infer<typeof spendCompleteRequestSchema>
+
+export const spendConnectKeyRequestSchema = z.object({
+  provider: z.string().trim().min(1).max(64),
+  orgNumber: orgNumberSchema,
+  /** The API key the provider issued to the company. In transit only: the service stores it encrypted and never returns it. */
+  apiKey: z.string().trim().min(8).max(512),
+})
+export type SpendConnectKeyRequest = z.infer<typeof spendConnectKeyRequestSchema>
+
+export const spendConnectionSchema = z.object({
+  /** Opaque and secret-free; the installation stores it and sends it as SPEND_CONNECTION_HEADER. A new connect rotates it. */
+  connectionHandle: z.string().min(16).max(256),
+  provider: spendProviderSchema,
+  mode: spendConnectModeSchema,
+  /** The provider's own id of the connected company. */
+  providerCompanyRef: spendRefSchema,
+  providerCompanyName: z.string().trim().min(1).max(200).nullable(),
+  /** The company's registration number as the provider holds it, digits only; null when it holds none. */
+  providerOrgNumber: z.string().regex(/^\d{6,20}$/).nullable(),
+  connectedAt: z.string(),
+})
+export type SpendConnection = z.infer<typeof spendConnectionSchema>
+
+export const spendIssueSchema = z.object({
+  /** Stable, machine readable; the installation decides what each code means for booking. */
+  code: z.string().trim().min(1).max(64),
+  message: z.string().max(500),
+})
+export type SpendIssue = z.infer<typeof spendIssueSchema>
+
+export const spendStatusResponseSchema = z.object({
+  /** reconnect_required: the grant at the provider is gone (revoked, expired); a person connects again. */
+  state: z.enum(['active', 'reconnect_required', 'provider_error']),
+  detail: z.string().max(500).nullable(),
+  /** Expenses offered and not yet acknowledged. */
+  waitingExpenses: z.number().int().min(0),
+  /** When the provider last handed over a batch of expenses. */
+  lastBatchAt: z.string().nullable(),
+  masterData: z.object({
+    receivedAt: z.string().nullable(),
+    appliedAt: z.string().nullable(),
+    state: z.enum(['none', 'pending', 'applied', 'failed']),
+    issues: z.array(spendIssueSchema).max(50),
+  }),
+  serverTime: z.string(),
+})
+export type SpendStatusResponse = z.infer<typeof spendStatusResponseSchema>
+
+/** standard: the VAT is included in the amount; reverse: none was charged and the buyer accounts for it. */
+export const SPEND_VAT_TYPES = ['standard', 'reverse'] as const
+export const spendVatTypeSchema = z.enum(SPEND_VAT_TYPES)
+export type SpendVatType = z.infer<typeof spendVatTypeSchema>
+
+export const spendMasterAccountSchema = z.object({
+  number: spendCodeSchema,
+  name: z.string().trim().min(1).max(200),
+  /** The account's usual VAT code (one of `vatCodes`); a hint for the provider, never applied by the service. */
+  vatCode: spendCodeSchema.nullable(),
+})
+export type SpendMasterAccount = z.infer<typeof spendMasterAccountSchema>
+
+export const spendVatCodeSchema = z.object({
+  /** Upper case letters, digits and underscore; matched without regard to case at the provider. */
+  code: z.string().regex(/^[A-Z0-9_]{1,32}$/),
+  /** Shown to the people coding expenses at the provider. */
+  name: z.string().trim().min(1).max(100),
+  type: spendVatTypeSchema,
+  /** As a fraction: 0.25 for 25 %. */
+  rate: z.number().min(0).max(1),
+  /** For a reverse code: the accounts the buyer books the VAT on, for the provider's display. Null otherwise. */
+  inputVatAccount: spendCodeSchema.nullable(),
+  outputVatAccount: spendCodeSchema.nullable(),
+})
+export type SpendVatCode = z.infer<typeof spendVatCodeSchema>
+
+export const spendDimensionSchema = z.object({
+  code: spendDimensionCodeSchema,
+  name: z.string().trim().min(1).max(100),
+  values: z.array(z.object({ code: spendDimensionCodeSchema, name: z.string().trim().min(1).max(200) })).max(10_000),
+})
+export type SpendDimension = z.infer<typeof spendDimensionSchema>
+
+/**
+ * The installation's coding vocabulary, in full every time: the service
+ * reconciles the provider to it (creates, renames, archives what is no longer
+ * sent; never deletes). Dimensions beyond the provider's maxDimensions are
+ * left out, in the order sent.
+ */
+export const spendMasterDataRequestSchema = z.object({
+  idempotencyKey: idempotencyKeySchema,
+  accounts: z.array(spendMasterAccountSchema).max(11_000),
+  vatCodes: z.array(spendVatCodeSchema).max(100),
+  dimensions: z.array(spendDimensionSchema).max(20),
+})
+export type SpendMasterDataRequest = z.infer<typeof spendMasterDataRequestSchema>
+
+export const spendMasterDataResponseSchema = z.object({
+  accepted: z.literal(true),
+  /** applied: the provider already reflects it; pending: the service applies it shortly (status reports the outcome). */
+  state: z.enum(['pending', 'applied']),
+})
+export type SpendMasterDataResponse = z.infer<typeof spendMasterDataResponseSchema>
+
+/**
+ * What an expense is, from the company's side. The installation chooses the
+ * counter side of the voucher from it:
+ *
+ * - card_purchase, card_invoice, fee, refund, chargeback, cashback: on the
+ *   wallet (the provider's account holding the company's money);
+ * - out_of_pocket, mileage, per_diem: owed to the person (an utlägg or a
+ *   kostnadsersättning);
+ * - reimbursement: the provider paid the person back from the wallet;
+ * - external_reimbursement: the person was paid back outside the provider;
+ * - wallet_topup, wallet_unload: money between the company's bank and the
+ *   wallet;
+ * - atm_withdrawal, personal_spend: cash or a private purchase on the card;
+ * - invoice, invoice_payment: a supplier invoice registered or paid through
+ *   the provider;
+ * - balance_adjustment: the provider's own correction of the wallet;
+ * - other: a type the service does not recognise, with an issue.
+ */
+export const SPEND_EXPENSE_KINDS = [
+  'card_purchase',
+  'card_invoice',
+  'fee',
+  'refund',
+  'chargeback',
+  'cashback',
+  'out_of_pocket',
+  'mileage',
+  'per_diem',
+  'reimbursement',
+  'external_reimbursement',
+  'wallet_topup',
+  'wallet_unload',
+  'atm_withdrawal',
+  'personal_spend',
+  'invoice',
+  'invoice_payment',
+  'balance_adjustment',
+  'other',
+] as const
+export const spendExpenseKindSchema = z.enum(SPEND_EXPENSE_KINDS)
+export type SpendExpenseKind = z.infer<typeof spendExpenseKindSchema>
+
+export const spendExpenseLineSchema = z.object({
+  /** The account the line is coded on, as published in masterData; null when the provider has none. */
+  account: spendCodeSchema.nullable(),
+  /** In `currency`, VAT included, signed like the expense. */
+  amount: spendAmountSchema,
+  vat: z
+    .object({
+      /** The VAT code as published in masterData; null when the provider sent none. */
+      code: spendCodeSchema.nullable(),
+      type: spendVatTypeSchema,
+      rate: z.number().min(0).max(1),
+      /** The VAT inside `amount` as the provider states it (the receipt's), or the reverse charge it computed; null when it states none. */
+      amount: spendAmountSchema.nullable(),
+    })
+    .nullable(),
+  /** Dimension code to value code, as published in masterData. */
+  dimensions: z.record(spendDimensionCodeSchema, spendDimensionCodeSchema),
+  description: z.string().max(500).nullable(),
+})
+export type SpendExpenseLine = z.infer<typeof spendExpenseLineSchema>
+
+export const spendFileSchema = z.object({
+  fileRef: spendRefSchema,
+  /** The name the provider gave the file, when it has one. */
+  name: z.string().trim().min(1).max(255).nullable(),
+  contentType: z.string().trim().min(1).max(100),
+  /** In bytes. */
+  size: z.number().int().min(0),
+  sha256: spendSha256Schema,
+  /** A short-lived link to the service's copy; renewed on every `expenses` call. */
+  downloadUrl: httpsUrlSchema,
+  downloadExpiresAt: z.string(),
+})
+export type SpendFile = z.infer<typeof spendFileSchema>
+
+export const spendAttendeeSchema = z.object({
+  name: z.string().trim().min(1).max(200),
+  company: z.string().trim().max(200).nullable(),
+  /** True for the company's own people. */
+  internal: z.boolean(),
+})
+export type SpendAttendee = z.infer<typeof spendAttendeeSchema>
+
+export const spendExpenseSchema = z.object({
+  /** The provider's stable id for the expense; an expense exported again carries the same id. */
+  externalId: spendRefSchema,
+  /**
+   * This export of the expense: the same on every answer while it waits, a
+   * new one when the expense is exported again. Sent back with the answer.
+   * Absent from an older service.
+   */
+  exportRef: spendRefSchema.optional(),
+  /** The provider's batch the expense came in, for the installation's trail only. */
+  batchRef: spendRefSchema.nullable(),
+  kind: spendExpenseKindSchema,
+  /** The provider's own word for a sub type, when it has one. */
+  subKind: z.string().trim().min(1).max(64).nullable(),
+  /** When the expense happened, as the provider states it. */
+  date: isoDateSchema,
+  currency: currencyCodeSchema,
+  amount: spendAmountSchema,
+  /** What the merchant charged, when in another currency than `currency`. */
+  original: z.object({ currency: currencyCodeSchema, amount: spendAmountSchema }).nullable(),
+  /** The account the provider says holds the wallet, as published in masterData; null when it says none. */
+  walletAccount: spendCodeSchema.nullable(),
+  lines: z.array(spendExpenseLineSchema).max(100),
+  merchant: z
+    .object({
+      name: z.string().trim().min(1).max(200),
+      country: countryCodeSchema.nullable(),
+      taxId: z.string().trim().max(64).nullable(),
+      /** The card network's merchant category code, when sent. */
+      categoryCode: z.string().trim().max(16).nullable(),
+    })
+    .nullable(),
+  /** Who spent or is owed the money. */
+  person: z.object({ name: z.string().trim().min(1).max(200), ref: z.string().trim().max(128).nullable() }).nullable(),
+  note: z.string().max(2000).nullable(),
+  attendees: z.array(spendAttendeeSchema).max(100),
+  /** The provider's own reference for reconciliation, printed on the voucher. */
+  reference: z.string().trim().max(128).nullable(),
+  /** For a reimbursement: the externalIds of the expenses it settles. */
+  settles: z.array(spendRefSchema).max(500),
+  files: z.array(spendFileSchema).max(20),
+  /** The expense at the provider, for people. */
+  providerUrl: httpsUrlSchema.nullable(),
+  issues: z.array(spendIssueSchema).max(50),
+  raw: z.object({
+    contentType: z.string().max(100),
+    body: z.string().max(SPEND_MAX_RAW_CHARS),
+    /** Lower-case hex sha256 of `body` as UTF-8. */
+    sha256: spendSha256Schema,
+  }),
+})
+export type SpendExpense = z.infer<typeof spendExpenseSchema>
+
+/** An opaque position in the waiting expenses, as the service issued it. */
+const spendCursorSchema = z.string().regex(/^[A-Za-z0-9._~-]{1,200}$/, 'an opaque cursor the service issued')
+
+export const spendExpensesRequestSchema = z.object({
+  limit: z.number().int().min(1).max(SPEND_EXPENSES_PAGE_MAX).optional(),
+  /**
+   * The `nextCursor` of an earlier answer: only the expenses offered after
+   * that answer's last one. Without it the answer starts at the oldest
+   * waiting expense. A cursor the service did not issue is refused.
+   */
+  cursor: spendCursorSchema.optional(),
+})
+export type SpendExpensesRequest = z.infer<typeof spendExpensesRequestSchema>
+
+export const spendExpensesResponseSchema = z.object({
+  expenses: z.array(spendExpenseSchema).max(SPEND_EXPENSES_PAGE_MAX),
+  /** True when more expenses wait after this answer's last one. */
+  more: z.boolean(),
+  /**
+   * Where the next page starts: send it as `cursor` to read past this
+   * answer's expenses, answered or not. Null for an empty answer; absent
+   * from an older service, which has no cursor.
+   */
+  nextCursor: spendCursorSchema.nullable().optional(),
+  serverTime: z.string(),
+})
+export type SpendExpensesResponse = z.infer<typeof spendExpensesResponseSchema>
+
+/** Why the installation refused an expense; the service maps each code to the provider's own failure type. */
+export const SPEND_REJECTION_CODES = [
+  'kind_unsupported',
+  'currency_unsupported',
+  'amounts_mismatch',
+  'account_missing',
+  'account_unknown',
+  'vat_code_missing',
+  'vat_code_unknown',
+  'dimension_unknown',
+  'wallet_account_unknown',
+  'period_locked',
+  'receipt_unusable',
+  'internal_error',
+] as const
+export const spendRejectionCodeSchema = z.enum(SPEND_REJECTION_CODES)
+export type SpendRejectionCode = z.infer<typeof spendRejectionCodeSchema>
+
+export const spendAckResultSchema = z.discriminatedUnion('outcome', [
+  z.object({
+    externalId: spendRefSchema,
+    /** The `exportRef` of the export this answers, as the service sent it; without it, whichever export waits. */
+    exportRef: spendRefSchema.optional(),
+    outcome: z.literal('received'),
+    /** The installation's own id for the expense. */
+    ledgerRef: spendRefSchema,
+    /** Where a person finds it in the installation; null when it has no public address. */
+    ledgerUrl: spendInstanceUrlSchema.nullable(),
+  }),
+  z.object({
+    externalId: spendRefSchema,
+    /** The `exportRef` of the export this answers, as the service sent it; without it, whichever export waits. */
+    exportRef: spendRefSchema.optional(),
+    outcome: z.literal('rejected'),
+    reasonCode: spendRejectionCodeSchema,
+    /** Shown to the provider's user, in Swedish: what to fix there before exporting again. */
+    reasonSv: z.string().trim().min(1).max(500),
+  }),
+])
+export type SpendAckResult = z.infer<typeof spendAckResultSchema>
+
+export const spendAcknowledgeRequestSchema = z.object({
+  results: z.array(spendAckResultSchema).min(1).max(SPEND_ACK_MAX),
+})
+export type SpendAcknowledgeRequest = z.infer<typeof spendAcknowledgeRequestSchema>
+
+export const spendAcknowledgeResponseSchema = z.object({
+  accepted: z.number().int().min(0),
+  /** externalIds the service does not hold as waiting (already answered, or never offered). */
+  unknown: z.array(spendRefSchema),
+  /**
+   * externalIds whose answer named an export that no longer waits: the
+   * expense was exported again since, and that export waits and is offered
+   * again. Not taken. Per connection at most one export of an expense
+   * waits at a time, so an externalId here is unambiguous. Absent from an
+   * older service.
+   */
+  stale: z.array(spendRefSchema).optional(),
+})
+export type SpendAcknowledgeResponse = z.infer<typeof spendAcknowledgeResponseSchema>
+
+export const spendDisconnectResponseSchema = z.object({ disconnected: z.literal(true) })
+
+/**
+ * The operation table, paths under SPEND_BASE_PATH. `connection` marks the
+ * operations that carry SPEND_CONNECTION_HEADER.
+ */
+export const SPEND_OPERATIONS = {
+  providers: { method: 'POST', path: '/providers', company: true, connection: false, request: z.object({}), response: spendProvidersResponseSchema },
+  authorize: { method: 'POST', path: '/authorize', company: true, connection: false, request: spendAuthorizeRequestSchema, response: spendAuthorizeResponseSchema },
+  complete: { method: 'POST', path: '/complete', company: true, connection: false, request: spendCompleteRequestSchema, response: spendConnectionSchema },
+  connectKey: { method: 'POST', path: '/connect-key', company: true, connection: false, request: spendConnectKeyRequestSchema, response: spendConnectionSchema },
+  status: { method: 'POST', path: '/status', company: true, connection: true, request: z.object({}), response: spendStatusResponseSchema },
+  masterData: { method: 'POST', path: '/master-data', company: true, connection: true, request: spendMasterDataRequestSchema, response: spendMasterDataResponseSchema },
+  expenses: { method: 'POST', path: '/expenses', company: true, connection: true, request: spendExpensesRequestSchema, response: spendExpensesResponseSchema },
+  acknowledge: { method: 'POST', path: '/acknowledge', company: true, connection: true, request: spendAcknowledgeRequestSchema, response: spendAcknowledgeResponseSchema },
+  disconnect: { method: 'POST', path: '/disconnect', company: true, connection: true, request: z.object({}), response: spendDisconnectResponseSchema },
+} as const
+export type SpendOperation = keyof typeof SPEND_OPERATIONS
+
+/**
+ * Error codes of this family, in addition to the shared ones.
+ * CONNECTOR_SPEND_RECONNECT_REQUIRED: the grant at the provider is gone and a
+ * person connects again. CONNECTOR_SPEND_PROVIDER_RATE_LIMITED is the
+ * PROVIDER's 429, answered with its Retry-After.
+ */
+export const SPEND_ERROR_CODES = [
+  'CONNECTOR_CONNECTION_NOT_OWNED',
+  'CONNECTOR_SPEND_PROVIDER_UNKNOWN',
+  'CONNECTOR_SPEND_MODE_UNSUPPORTED',
+  'CONNECTOR_SPEND_COMPANY_MISMATCH',
+  'CONNECTOR_SPEND_ALREADY_CONNECTED',
+  'CONNECTOR_SPEND_RECONNECT_REQUIRED',
+  'CONNECTOR_SPEND_PROVIDER_ACCESS_DENIED',
+  'CONNECTOR_SPEND_PROVIDER_RATE_LIMITED',
+  'CONNECTOR_SPEND_PROVIDER_ERROR',
+] as const
+export type SpendErrorCode = (typeof SPEND_ERROR_CODES)[number]
+
+// ---------------------------------------------------------------------------
+// Payment feeds (installation -> service, /api/connect/payment-feeds/*)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a payment provider holds for a company: the transactions on the
+ * balance it keeps for the company (a payment account) and the payouts it
+ * makes to the company's bank, each with what the payout is made of. One
+ * provider-neutral family; which providers exist, what each delivers and
+ * which credentials a company enters are answered at runtime (`providers`),
+ * never named here. Conventions:
+ *
+ * - The company creates the credentials itself in the provider's own portal
+ *   (an API key, a client id and secret, a merchant login). `connect` carries
+ *   them once: the service checks them with the provider, stores them
+ *   encrypted and never returns them. Every later call carries the handle
+ *   `connect` returned, in PAYMENT_FEEDS_CONNECTION_HEADER; the service keeps
+ *   only its hash and refuses a handle bound to another key or company
+ *   (CONNECTOR_CONNECTION_NOT_OWNED).
+ * - Reads only: nothing in this family writes at the provider.
+ * - Amounts are numbers in the row's `currency`, rounded to two decimals by
+ *   the service. A transaction is signed from the company's side: positive
+ *   is money into the balance. A payout line is signed toward the payout:
+ *   positive adds to what reaches the bank.
+ * - `transactions` answers with booked rows only, one row per movement of
+ *   the balance. A fee the provider states inside a payment is a row of its
+ *   own (`kind` fee, `relatedId` the payment's id), so the rows of a day sum
+ *   to what the balance moved. `id` is the provider's own, unique within the
+ *   account and the same on every read: the installation derives its stored
+ *   key from it and never from the text.
+ * - `payouts` answers with the service's model of each payout and, when the
+ *   provider issues one, its settlement report verbatim (`report`): the same
+ *   file a person downloads from the provider's portal. Where `lines` is not
+ *   empty the service guarantees that their amounts sum to `amount`.
+ * - `rawPages` and `report` are the provider's answers verbatim, which the
+ *   installation archives (BFL 7 kap).
+ * - One call covers at most PAYMENT_FEEDS_MAX_WINDOW_DAYS days. `more` says
+ *   whether rows wait after the answer's last one; `nextCursor` continues.
+ */
+export const PAYMENT_FEEDS_BASE_PATH = '/api/connect/payment-feeds'
+
+/** The connector key scope that opens this family. */
+export const PAYMENT_FEEDS_SCOPE = 'payment_feeds'
+
+/** The connection handle header; the same name the other families use. */
+export const PAYMENT_FEEDS_CONNECTION_HEADER = CONNECTOR_HEADERS.connection
+
+/** The longest window one `transactions` or `payouts` call covers, both days included. */
+export const PAYMENT_FEEDS_MAX_WINDOW_DAYS = 31
+
+/** The most rows one `transactions` call answers with. */
+export const PAYMENT_FEEDS_TRANSACTIONS_PAGE_MAX = 1_000
+
+/** The most payouts one `payouts` call answers with. */
+export const PAYMENT_FEEDS_PAYOUTS_PAGE_MAX = 25
+
+/** In characters: one raw provider page, or one settlement report, verbatim. */
+export const PAYMENT_FEEDS_MAX_RAW_CHARS = 1_000_000
+
+const paymentFeedRefSchema = z.string().trim().min(1).max(128)
+const paymentFeedAmountSchema = z.number().finite()
+const paymentFeedCurrencySchema = z.string().regex(/^[A-Z]{3}$/, 'ISO 4217, upper case')
+const paymentFeedSha256Schema = z.string().regex(/^[0-9a-f]{64}$/, 'lower-case hex sha256')
+const paymentFeedCursorSchema = z.string().min(1).max(2_000)
+
+/** What a provider's connection delivers. */
+export const PAYMENT_FEED_KINDS = ['transactions', 'payouts'] as const
+export const paymentFeedKindSchema = z.enum(PAYMENT_FEED_KINDS)
+export type PaymentFeedKind = z.infer<typeof paymentFeedKindSchema>
+
+/** One value the company enters to connect, as the installation's form shows it. */
+export const paymentFeedCredentialFieldSchema = z.object({
+  /** The key the value is sent under in `connect`. */
+  key: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/),
+  labelSv: z.string().trim().min(1).max(80),
+  /** True for a value the form must not show while it is typed or afterwards. */
+  secret: z.boolean(),
+  /** True when the value may span lines (a key file's text). */
+  multiline: z.boolean(),
+  /** False for a value the provider only needs in some setups. */
+  required: z.boolean(),
+})
+export type PaymentFeedCredentialField = z.infer<typeof paymentFeedCredentialFieldSchema>
+
+/** A payment provider as the installation shows it. */
+export const paymentFeedProviderSchema = z.object({
+  /** Stable opaque slug; the installation stores it on its connection. */
+  ref: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/),
+  displayName: z.string().trim().min(1).max(80),
+  legalName: z.string().trim().min(1).max(200).nullable(),
+  portalUrl: httpsUrlSchema.nullable(),
+  supportUrl: httpsUrlSchema.nullable(),
+  feeds: z.array(paymentFeedKindSchema).min(1),
+  credentials: z.array(paymentFeedCredentialFieldSchema).min(1).max(8),
+  /** Where in the provider's portal the company creates the credentials, in Swedish. */
+  setupNoteSv: z.string().max(4000).nullable(),
+})
+export type PaymentFeedProvider = z.infer<typeof paymentFeedProviderSchema>
+
+export const paymentFeedProvidersResponseSchema = z.object({
+  /** Providers this key may connect. */
+  providers: z.array(paymentFeedProviderSchema),
+  serverTime: z.string(),
+})
+export type PaymentFeedProvidersResponse = z.infer<typeof paymentFeedProvidersResponseSchema>
+
+export const paymentFeedConnectRequestSchema = z.object({
+  provider: z.string().trim().min(1).max(64),
+  orgNumber: orgNumberSchema,
+  /**
+   * The values of the provider's credential fields, by key. In transit only:
+   * the service stores them encrypted and never returns them.
+   */
+  credentials: z.record(z.string().regex(/^[a-z][a-z0-9_]{0,31}$/), z.string().min(1).max(8_192)),
+})
+export type PaymentFeedConnectRequest = z.infer<typeof paymentFeedConnectRequestSchema>
+
+/** One balance the provider keeps for the company. A provider with one balance per currency lists one account per currency. */
+export const paymentFeedAccountSchema = z.object({
+  /** The provider's own, non-secret id of the balance; the same on every read. */
+  ref: paymentFeedRefSchema,
+  currency: paymentFeedCurrencySchema,
+  name: z.string().trim().min(1).max(200).nullable(),
+})
+export type PaymentFeedAccount = z.infer<typeof paymentFeedAccountSchema>
+
+export const paymentFeedConnectionSchema = z.object({
+  /** Opaque and secret-free; the installation stores it and sends it as PAYMENT_FEEDS_CONNECTION_HEADER. A new connect rotates it. */
+  connectionHandle: z.string().min(16).max(256),
+  provider: paymentFeedProviderSchema,
+  /** The provider's own id of the connected merchant or account holder. */
+  merchantRef: paymentFeedRefSchema,
+  merchantName: z.string().trim().min(1).max(200).nullable(),
+  /** The balances `transactions` reads; empty for a provider that delivers payouts only. */
+  accounts: z.array(paymentFeedAccountSchema).max(100),
+  connectedAt: z.string(),
+})
+export type PaymentFeedConnection = z.infer<typeof paymentFeedConnectionSchema>
+
+export const paymentFeedStatusResponseSchema = z.object({
+  /** reconnect_required: the provider refuses the stored credentials (revoked, expired); a person connects again. */
+  state: z.enum(['connected', 'reconnect_required']),
+  accounts: z.array(paymentFeedAccountSchema).max(100),
+  checkedAt: z.string(),
+})
+export type PaymentFeedStatusResponse = z.infer<typeof paymentFeedStatusResponseSchema>
+
+/**
+ * What a row of the balance is. `payout` is money leaving the balance for
+ * the company's own bank account and `topup` money arriving from it;
+ * `conversion` is one leg of an exchange between two of the company's
+ * balances. A provider word the service does not recognise is `other`.
+ */
+export const PAYMENT_FEED_TRANSACTION_KINDS = [
+  'payment',
+  'refund',
+  'fee',
+  'payout',
+  'topup',
+  'conversion',
+  'chargeback',
+  'adjustment',
+  'other',
+] as const
+export const paymentFeedTransactionKindSchema = z.enum(PAYMENT_FEED_TRANSACTION_KINDS)
+export type PaymentFeedTransactionKind = z.infer<typeof paymentFeedTransactionKindSchema>
+
+export const paymentFeedTransactionSchema = z.object({
+  /** The provider's own id of the row, unique within the account and the same on every read. */
+  id: z.string().trim().min(1).max(200),
+  /** The day the balance moved, as a calendar day in Europe/Stockholm. */
+  bookingDate: z.iso.date(),
+  /** The moment the balance moved as the provider states it (ISO 8601 with an offset), when it states one. */
+  bookedAt: z.string().max(64).nullable(),
+  amount: paymentFeedAmountSchema,
+  currency: paymentFeedCurrencySchema,
+  kind: paymentFeedTransactionKindSchema,
+  /** Never empty: the provider's own text, or the service's wording of `kind` when the provider gives none. */
+  description: z.string().trim().min(1).max(500),
+  counterpartyName: z.string().trim().min(1).max(200).nullable(),
+  /** What the counterparty or the provider wrote for a person to recognise the row by (an invoice number, an order number, a message). */
+  reference: z.string().trim().min(1).max(200).nullable(),
+  /** The `id` of the row this one belongs to: a fee's payment, a refund's payment. */
+  relatedId: z.string().trim().min(1).max(200).nullable(),
+  /** The amount in the currency the counterparty paid or was paid in, when that is not the balance's. */
+  instructedAmount: paymentFeedAmountSchema.nullable(),
+  instructedCurrency: paymentFeedCurrencySchema.nullable(),
+  /** The provider's rate from `instructedCurrency` to `currency`. */
+  exchangeRate: z.number().positive().nullable(),
+  /** The balance after this row, when the provider states it. */
+  balanceAfter: paymentFeedAmountSchema.nullable(),
+  /** Index into `rawPages` of the page this row arrived in. */
+  rawPageIndex: z.number().int().min(0),
+})
+export type PaymentFeedTransaction = z.infer<typeof paymentFeedTransactionSchema>
+
+const paymentFeedWindowShape = {
+  dateFrom: z.iso.date(),
+  dateTo: z.iso.date(),
+  /** `nextCursor` of the previous answer for the same window; omitted on the first call. */
+  cursor: paymentFeedCursorSchema.nullable().optional(),
+}
+
+export const paymentFeedTransactionsRequestSchema = z.object({
+  /** One of the connection's `accounts[].ref`. */
+  accountRef: paymentFeedRefSchema,
+  ...paymentFeedWindowShape,
+})
+export type PaymentFeedTransactionsRequest = z.infer<typeof paymentFeedTransactionsRequestSchema>
+
+export const paymentFeedTransactionsResponseSchema = z.object({
+  accountRef: paymentFeedRefSchema,
+  transactions: z.array(paymentFeedTransactionSchema).max(PAYMENT_FEEDS_TRANSACTIONS_PAGE_MAX),
+  /** The provider's pages verbatim, for the installation's archive. */
+  rawPages: z.array(z.string().max(PAYMENT_FEEDS_MAX_RAW_CHARS)).max(50),
+  /** Rows the provider has not booked yet: left out, and read again once booked. */
+  skippedPending: z.number().int().min(0),
+  more: z.boolean(),
+  nextCursor: paymentFeedCursorSchema.nullable(),
+  fetchedAt: z.string(),
+})
+export type PaymentFeedTransactionsResponse = z.infer<typeof paymentFeedTransactionsResponseSchema>
+
+/**
+ * What a payout is made of. `sale`, `return` and `reversal` are the
+ * customers' payments, their refunds and the payments taken back;
+ * `fee` is the provider's fees excluding VAT and `fee_vat` the VAT it charges
+ * on them; `holdback` is what the provider keeps as security and `release`
+ * what it pays back of it. Anything else the provider nets into the payout
+ * (a repayment, a correction, a charge) is `adjustment`.
+ */
+export const PAYMENT_FEED_PAYOUT_LINE_KINDS = [
+  'sale',
+  'return',
+  'reversal',
+  'fee',
+  'fee_vat',
+  'holdback',
+  'release',
+  'adjustment',
+] as const
+export const paymentFeedPayoutLineKindSchema = z.enum(PAYMENT_FEED_PAYOUT_LINE_KINDS)
+export type PaymentFeedPayoutLineKind = z.infer<typeof paymentFeedPayoutLineKindSchema>
+
+export const paymentFeedPayoutLineSchema = z.object({
+  kind: paymentFeedPayoutLineKindSchema,
+  /** Signed toward the payout: a sale is positive, a fee negative. */
+  amount: paymentFeedAmountSchema,
+})
+export type PaymentFeedPayoutLine = z.infer<typeof paymentFeedPayoutLineSchema>
+
+export const paymentFeedIssueSchema = z.object({
+  /** Stable, machine readable; the installation decides which codes keep a payout from being proposed. */
+  code: z.string().trim().min(1).max(64),
+  message: z.string().max(500),
+})
+export type PaymentFeedIssue = z.infer<typeof paymentFeedIssueSchema>
+
+export const paymentFeedPayoutSchema = z.object({
+  /** The provider's own reference of the payout: what the bank row carries, and the same on every read. */
+  reference: z.string().trim().min(1).max(200),
+  /** The day the provider sent the money, as it states it. */
+  payoutDate: z.iso.date(),
+  currency: paymentFeedCurrencySchema,
+  /** What reaches the bank. */
+  amount: paymentFeedAmountSchema,
+  /** One line per kind; [] when the provider states the payout's amount only. */
+  lines: z.array(paymentFeedPayoutLineSchema).max(PAYMENT_FEED_PAYOUT_LINE_KINDS.length),
+  /** The provider's settlement report for the payout, verbatim; null when it issues none. */
+  report: z
+    .object({
+      filename: z.string().trim().min(1).max(200),
+      contentType: z.string().max(100),
+      body: z.string().max(PAYMENT_FEEDS_MAX_RAW_CHARS),
+      /** Lower-case hex sha256 of `body` as UTF-8. */
+      sha256: paymentFeedSha256Schema,
+    })
+    .nullable(),
+  /** Where the service had to assume something, for a person to check. */
+  issues: z.array(paymentFeedIssueSchema).max(20),
+})
+export type PaymentFeedPayout = z.infer<typeof paymentFeedPayoutSchema>
+
+export const paymentFeedPayoutsRequestSchema = z.object(paymentFeedWindowShape)
+export type PaymentFeedPayoutsRequest = z.infer<typeof paymentFeedPayoutsRequestSchema>
+
+export const paymentFeedPayoutsResponseSchema = z.object({
+  /** Payouts whose `payoutDate` falls in the window, oldest first. */
+  payouts: z.array(paymentFeedPayoutSchema).max(PAYMENT_FEEDS_PAYOUTS_PAGE_MAX),
+  more: z.boolean(),
+  nextCursor: paymentFeedCursorSchema.nullable(),
+  fetchedAt: z.string(),
+})
+export type PaymentFeedPayoutsResponse = z.infer<typeof paymentFeedPayoutsResponseSchema>
+
+export const paymentFeedDisconnectResponseSchema = z.object({ disconnected: z.literal(true) })
+
+/**
+ * The operation table, paths under PAYMENT_FEEDS_BASE_PATH. `connection`
+ * marks the operations that carry PAYMENT_FEEDS_CONNECTION_HEADER.
+ */
+export const PAYMENT_FEEDS_OPERATIONS = {
+  providers: { method: 'POST', path: '/providers', company: true, connection: false, request: z.object({}), response: paymentFeedProvidersResponseSchema },
+  connect: { method: 'POST', path: '/connect', company: true, connection: false, request: paymentFeedConnectRequestSchema, response: paymentFeedConnectionSchema },
+  status: { method: 'POST', path: '/status', company: true, connection: true, request: z.object({}), response: paymentFeedStatusResponseSchema },
+  transactions: { method: 'POST', path: '/transactions', company: true, connection: true, request: paymentFeedTransactionsRequestSchema, response: paymentFeedTransactionsResponseSchema },
+  payouts: { method: 'POST', path: '/payouts', company: true, connection: true, request: paymentFeedPayoutsRequestSchema, response: paymentFeedPayoutsResponseSchema },
+  disconnect: { method: 'POST', path: '/disconnect', company: true, connection: true, request: z.object({}), response: paymentFeedDisconnectResponseSchema },
+} as const
+export type PaymentFeedsOperation = keyof typeof PAYMENT_FEEDS_OPERATIONS
+
+/**
+ * Error codes of this family, in addition to the shared ones.
+ * CONNECTOR_PAYMENT_FEEDS_CREDENTIALS_INVALID: a credential field is missing
+ * or the provider refuses the values at `connect`.
+ * CONNECTOR_PAYMENT_FEEDS_COMPANY_MISMATCH: the provider holds the merchant
+ * under another organisation number than the one `connect` named.
+ * CONNECTOR_PAYMENT_FEEDS_ALREADY_CONNECTED: another company on this key
+ * already holds the merchant.
+ * CONNECTOR_PAYMENT_FEEDS_MERCHANT_UNNAMED: the credentials work, but the
+ * provider names the merchant only on a payout and has made none yet; the
+ * company connects again after its first payout.
+ * CONNECTOR_PAYMENT_FEEDS_RECONNECT_REQUIRED: the provider refuses the stored
+ * credentials on a read and a person connects again.
+ * CONNECTOR_PAYMENT_FEEDS_PROVIDER_ACCESS_DENIED: the credentials are valid
+ * but may not read this feed (a permission the company switches on at the
+ * provider). CONNECTOR_PAYMENT_FEEDS_PROVIDER_RATE_LIMITED is the PROVIDER's
+ * 429, answered with its Retry-After.
+ */
+export const PAYMENT_FEEDS_ERROR_CODES = [
+  'CONNECTOR_CONNECTION_NOT_OWNED',
+  'CONNECTOR_PAYMENT_FEEDS_PROVIDER_UNKNOWN',
+  'CONNECTOR_PAYMENT_FEEDS_CREDENTIALS_INVALID',
+  'CONNECTOR_PAYMENT_FEEDS_COMPANY_MISMATCH',
+  'CONNECTOR_PAYMENT_FEEDS_ALREADY_CONNECTED',
+  'CONNECTOR_PAYMENT_FEEDS_MERCHANT_UNNAMED',
+  'CONNECTOR_PAYMENT_FEEDS_FEED_UNSUPPORTED',
+  'CONNECTOR_PAYMENT_FEEDS_ACCOUNT_UNKNOWN',
+  'CONNECTOR_PAYMENT_FEEDS_WINDOW_INVALID',
+  'CONNECTOR_PAYMENT_FEEDS_RECONNECT_REQUIRED',
+  'CONNECTOR_PAYMENT_FEEDS_PROVIDER_ACCESS_DENIED',
+  'CONNECTOR_PAYMENT_FEEDS_PROVIDER_RATE_LIMITED',
+  'CONNECTOR_PAYMENT_FEEDS_PROVIDER_ERROR',
+] as const
+export type PaymentFeedsErrorCode = (typeof PAYMENT_FEEDS_ERROR_CODES)[number]

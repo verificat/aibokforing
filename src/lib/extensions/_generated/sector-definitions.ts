@@ -11,7 +11,8 @@ export const EXTENSION_DEFINITIONS: Record<string, ExtensionDefinition[]> = {
           "icon": "ArrowRightLeft",
           "dataPattern": "manual",
           "description": "Migrera bokföring från Fortnox, Visma, Bokio, Björn Lundén eller Briox",
-          "longDescription": "Flytta all bokföringsdata från ditt gamla system till Accounted. Importerar kontoplan, verifikationer, kunder, leverantörer och öppna fakturor automatiskt via säker API-integration direkt med leverantören."
+          "longDescription": "Flytta all bokföringsdata från ditt gamla system till Accounted. Importerar kontoplan, verifikationer, kunder, leverantörer och öppna fakturor automatiskt via säker API-integration direkt med leverantören.",
+          "hasWorkspace": true
     },
     {
           "slug": "mcp-server",

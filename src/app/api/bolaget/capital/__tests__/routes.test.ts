@@ -15,31 +15,37 @@ vi.mock('@/lib/bolaget/capital/dividends', () => ({
   bookDividend: vi.fn(),
   payDividend: vi.fn(),
   cancelDividend: vi.fn(),
-  listLedgerDividendPayouts: vi.fn(),
+  listPayoutsAwaitingRecipients: vi.fn(),
   recordLedgerDividend: vi.fn(),
   loadDividend: vi.fn(),
   dividendPayoutCandidates: vi.fn(),
 }))
-vi.mock('@/lib/bolaget/capital/ku31', () => ({ loadKu31Status: vi.fn(), saveKu31Settings: vi.fn(), generateKu31File: vi.fn() }))
+vi.mock('@/lib/bolaget/capital/ku31', () => ({ loadKu31Status: vi.fn(), saveKu31Settings: vi.fn(), generateKu31File: vi.fn(), generateKu31Statements: vi.fn() }))
+vi.mock('@/lib/bolaget/capital/ku-statements-pdf', () => ({ renderKuStatementsPdf: vi.fn().mockResolvedValue(Buffer.from('%PDF-ku31')) }))
+vi.mock('@/lib/bolaget/capital/ku-file-identifiers', () => ({ setKuWithdrawalNeverFiled: vi.fn() }))
 vi.mock('@/lib/bolaget/capital/contributions', () => ({ createShareholderContribution: vi.fn() }))
 vi.mock('@/lib/bolaget/capital/capital-changes', () => ({ createCapitalChange: vi.fn(), bookCapitalChange: vi.fn() }))
 
 import { requireAuth } from '@/lib/auth/require-auth'
 import { bolagetGate } from '@/lib/bolaget/gate'
 import { loadCapitalView } from '@/lib/bolaget/capital/view'
-import { bookDividend, cancelDividend, createDividend, dividendPayoutCandidates, loadDividend, payDividend, recordLedgerDividend } from '@/lib/bolaget/capital/dividends'
-import { generateKu31File, loadKu31Status, saveKu31Settings } from '@/lib/bolaget/capital/ku31'
+import { bookDividend, cancelDividend, createDividend, dividendPayoutCandidates, listPayoutsAwaitingRecipients, loadDividend, payDividend, recordLedgerDividend } from '@/lib/bolaget/capital/dividends'
+import { generateKu31File, generateKu31Statements, loadKu31Status, saveKu31Settings } from '@/lib/bolaget/capital/ku31'
+import { renderKuStatementsPdf } from '@/lib/bolaget/capital/ku-statements-pdf'
+import { setKuWithdrawalNeverFiled } from '@/lib/bolaget/capital/ku-file-identifiers'
 import { createShareholderContribution } from '@/lib/bolaget/capital/contributions'
 import { bookCapitalChange, createCapitalChange } from '@/lib/bolaget/capital/capital-changes'
 import { GET as getCapital } from '../route'
 import { POST as postDividend } from '../dividends/route'
 import { POST as postBook } from '../dividends/[id]/book/route'
 import { POST as postPay } from '../dividends/[id]/pay/route'
-import { POST as postLedger } from '../dividends/ledger/route'
+import { GET as getLedger, POST as postLedger } from '../dividends/ledger/route'
 import { GET as getPayouts } from '../dividends/[id]/payouts/route'
 import { POST as postCancel } from '../dividends/[id]/cancel/route'
 import { GET as getKu31, PUT as putKu31 } from '../ku31/[year]/route'
 import { GET as getKu31File } from '../ku31/[year]/file/route'
+import { GET as getKu31Statements } from '../ku31/[year]/statements/route'
+import { PATCH as patchKuWithdrawal } from '../ku-withdrawals/[id]/route'
 import { POST as postContribution } from '../contributions/route'
 import { POST as postChange } from '../changes/route'
 import { POST as postChangeBook } from '../changes/[id]/book/route'
@@ -239,6 +245,38 @@ describe('/api/bolaget/capital/dividends/ledger', () => {
     vi.mocked(recordLedgerDividend).mockResolvedValueOnce({ ok: true, data: { dividend_id: DIVIDEND, status: 'paid', total_amount: 100, record_date: '2026-04-20', payment_date: '2026-04-30', distributions: [] }, created: true })
     expect((await postLedger(req('/api/bolaget/capital/dividends/ledger', valid), noParams)).status).toBe(201)
   })
+
+  it('GET returns 401 when not authenticated', async () => {
+    unauthenticated()
+    expect((await getLedger(req('/api/bolaget/capital/dividends/ledger?year=2026', undefined, 'GET'), noParams)).status).toBe(401)
+    expect(listPayoutsAwaitingRecipients).not.toHaveBeenCalled()
+  })
+
+  it('GET refuses a missing or odd year', async () => {
+    expect((await getLedger(req('/api/bolaget/capital/dividends/ledger', undefined, 'GET'), noParams)).status).toBe(400)
+    expect((await getLedger(req('/api/bolaget/capital/dividends/ledger?year=26', undefined, 'GET'), noParams)).status).toBe(400)
+  })
+
+  it('GET answers 404 outside the rollout', async () => {
+    vi.mocked(bolagetGate).mockResolvedValueOnce('BOLAGET_DISABLED')
+    expect((await getLedger(req('/api/bolaget/capital/dividends/ledger?year=2026', undefined, 'GET'), noParams)).status).toBe(404)
+  })
+
+  it('GET answers the payouts awaiting recipients of the year, each with the aktiebok split', async () => {
+    const payout = {
+      journal_entry_id: ENTRY,
+      voucher: 'A12',
+      entry_date: '2026-04-30',
+      description: 'Utdelning',
+      amount: 100,
+      suggestion: { as_of: '2026-04-30', rows: [{ party_id: 'p1', name: 'Anna Ek', share_count: 100, amount: 100 }] },
+    }
+    vi.mocked(listPayoutsAwaitingRecipients).mockResolvedValueOnce([payout])
+    const res = await getLedger(req('/api/bolaget/capital/dividends/ledger?year=2026', undefined, 'GET'), noParams)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ data: { payouts: [payout] } })
+    expect(vi.mocked(listPayoutsAwaitingRecipients).mock.calls[0]![1]).toBe(2026)
+  })
 })
 
 describe('/api/bolaget/capital/ku31/{year}', () => {
@@ -263,7 +301,7 @@ describe('/api/bolaget/capital/ku31/{year}', () => {
   })
 
   it('downloads the file as XML, and refuses with the blockers when not ready', async () => {
-    vi.mocked(generateKu31File).mockResolvedValueOnce({ ok: true, data: { filename: 'KU31_2026_5560000001.xml', xml: '<?xml version="1.0"?><Skatteverket/>', recipients: 1, total_reported: 1 } })
+    vi.mocked(generateKu31File).mockResolvedValueOnce({ ok: true, data: { filename: 'KU31_2026_5560000001.xml', xml: '<?xml version="1.0"?><Skatteverket/>', recipients: 1, withdrawals: 0, total_reported: 1 } })
     const file = await getKu31File(req('/api/bolaget/capital/ku31/2026/file', undefined, 'GET'), yearParams('2026'))
     expect(file.status).toBe(200)
     expect(file.headers.get('Content-Type')).toContain('application/xml')
@@ -274,6 +312,45 @@ describe('/api/bolaget/capital/ku31/{year}', () => {
     const refused = await getKu31File(req('/api/bolaget/capital/ku31/2026/file', undefined, 'GET'), yearParams('2026'))
     expect(refused.status).toBe(409)
     expect((await refused.json()).error.code).toBe('KU31_NOT_READY')
+  })
+})
+
+describe('PATCH /api/bolaget/capital/ku-withdrawals/{id}', () => {
+  const WITHDRAWAL = '55555555-5555-4555-8555-555555555555'
+  const url = `/api/bolaget/capital/ku-withdrawals/${WITHDRAWAL}`
+
+  it('returns 401 when not authenticated', async () => {
+    unauthenticated()
+    expect((await patchKuWithdrawal(req(url, { never_filed: true }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(401)
+    expect(setKuWithdrawalNeverFiled).not.toHaveBeenCalled()
+  })
+
+  it('answers 404 outside the rollout and for an id that is no uuid', async () => {
+    vi.mocked(bolagetGate).mockResolvedValueOnce('BOLAGET_DISABLED')
+    expect((await patchKuWithdrawal(req(url, { never_filed: true }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(404)
+    expect((await patchKuWithdrawal(req('/api/bolaget/capital/ku-withdrawals/w1', { never_filed: true }, 'PATCH'), idParams('w1'))).status).toBe(404)
+    expect(setKuWithdrawalNeverFiled).not.toHaveBeenCalled()
+  })
+
+  it('refuses a body that is not one boolean', async () => {
+    expect((await patchKuWithdrawal(req(url, { never_filed: 'yes' }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(400)
+    expect((await patchKuWithdrawal(req(url, { never_filed: true, withdrawn: false }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(400)
+    expect(setKuWithdrawalNeverFiled).not.toHaveBeenCalled()
+  })
+
+  it('answers 404 for a row of another company, 403 for a member who is no administrator', async () => {
+    vi.mocked(setKuWithdrawalNeverFiled).mockResolvedValueOnce({ ok: false, code: 'NOT_FOUND' })
+    expect((await patchKuWithdrawal(req(url, { never_filed: true }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(404)
+    vi.mocked(setKuWithdrawalNeverFiled).mockResolvedValueOnce({ ok: false, code: 'FORBIDDEN', messageSv: 'Bara ägare och administratörer kan ändra vad kontrolluppgiftsfilen tar bort.' })
+    expect((await patchKuWithdrawal(req(url, { never_filed: true }, 'PATCH'), idParams(WITHDRAWAL))).status).toBe(403)
+  })
+
+  it('says the file was never filed, and takes it back', async () => {
+    vi.mocked(setKuWithdrawalNeverFiled).mockResolvedValueOnce({ ok: true, data: { id: WITHDRAWAL, never_filed: true } })
+    const res = await patchKuWithdrawal(req(url, { never_filed: true }, 'PATCH'), idParams(WITHDRAWAL))
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toEqual({ id: WITHDRAWAL, never_filed: true })
+    expect(vi.mocked(setKuWithdrawalNeverFiled).mock.calls[0]!.slice(1)).toEqual([WITHDRAWAL, true])
   })
 })
 
@@ -312,5 +389,48 @@ describe('POST /api/bolaget/capital/contributions and /changes', () => {
     vi.mocked(bookCapitalChange).mockResolvedValueOnce({ ok: false, code: 'CAPITAL_CHANGE_NOT_PAID' })
     const res = await postChangeBook(req(`/api/bolaget/capital/changes/${CHANGE}/book`, { step: 'registration', date: '2026-10-01' }), idParams(CHANGE))
     expect(res.status).toBe(409)
+  })
+
+  it('answers the warnings of a registration, so the page shows that KU31 or KU32 is not made for a repayment', async () => {
+    const warning = { code: 'CAPITAL_REPAYMENT_NOT_REPORTED', message_sv: 'Lämna den själv.', message_en: 'Report it yourself.' }
+    vi.mocked(bookCapitalChange).mockResolvedValueOnce({ ok: true, data: { capital_change_id: CHANGE, step: 'registration', journal_entry_id: ENTRY, status: 'registered' }, warnings: [warning] })
+    const res = await postChangeBook(req(`/api/bolaget/capital/changes/${CHANGE}/book`, { step: 'registration', date: '2026-10-01' }), idParams(CHANGE))
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ data: { capital_change_id: CHANGE, step: 'registration', journal_entry_id: ENTRY, status: 'registered' }, warnings: [warning] })
+    vi.mocked(bookCapitalChange).mockResolvedValueOnce({ ok: true, data: { capital_change_id: CHANGE, step: 'payment', journal_entry_id: ENTRY, status: 'decided' } })
+    const plain = await postChangeBook(req(`/api/bolaget/capital/changes/${CHANGE}/book`, { step: 'payment', date: '2026-10-01' }), idParams(CHANGE))
+    expect((await plain.json()).warnings).toEqual([])
+  })
+})
+
+// SFL 34 kap. 3 §: each recipient is informed of the kontrolluppgift by 31 January.
+describe('GET /api/bolaget/capital/ku31/{year}/statements', () => {
+  const url = '/api/bolaget/capital/ku31/2026/statements'
+
+  it('returns 401 when not authenticated', async () => {
+    unauthenticated()
+    expect((await getKu31Statements(req(url, undefined, 'GET'), yearParams('2026'))).status).toBe(401)
+  })
+
+  it('returns 400 for a year that is not one', async () => {
+    expect((await getKu31Statements(req(url, undefined, 'GET'), yearParams('1999'))).status).toBe(400)
+    expect(generateKu31Statements).not.toHaveBeenCalled()
+  })
+
+  it('refuses, with its code, until the KU31 file can be made', async () => {
+    vi.mocked(generateKu31Statements).mockResolvedValueOnce({ ok: false, code: 'KU31_NOT_READY', messageSv: 'Anna Ek saknar personnummer.' })
+    const res = await getKu31Statements(req(url, undefined, 'GET'), yearParams('2026'))
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('KU31_NOT_READY')
+  })
+
+  it('downloads one PDF with a page per recipient', async () => {
+    const data = { company: { name: 'Exempel AB', org_number: '5560000001' }, statements: [], generated_at: '2027-01-10' }
+    vi.mocked(generateKu31Statements).mockResolvedValueOnce({ ok: true, data })
+    const res = await getKu31Statements(req(url, undefined, 'GET'), yearParams('2026'))
+    expect(res.status).toBe(200)
+    expect(res.headers.get('Content-Type')).toContain('application/pdf')
+    expect(res.headers.get('Content-Disposition')).toContain('KU31-information_2026.pdf')
+    expect(renderKuStatementsPdf).toHaveBeenCalledWith(data)
   })
 })

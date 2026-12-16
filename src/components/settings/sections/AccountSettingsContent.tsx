@@ -13,6 +13,7 @@ import {
 } from '@/components/icons'
 import { useTheme } from 'next-themes'
 import { createClient } from '@/lib/supabase/client'
+import { needsSecondStep, secondStepUrl } from '@/lib/auth/second-step'
 import { fetchSessionUser } from '@/lib/auth/session-client'
 import { InstallAppSection } from '@/components/settings/InstallAppSection'
 import { CalendarFeedSettings } from '@/components/settings/CalendarFeedSettings'
@@ -127,6 +128,14 @@ export function AccountSettingsContent() {
       })
       const json = await res.json().catch(() => null)
       if (!res.ok) {
+        // The auth server wants the code from the authenticator app first. The
+        // field holds the old address when they come back, so the sentence goes
+        // with them.
+        if (needsSecondStep(json)) {
+          toast({ title: getErrorMessage(json, { locale: activeLocale }) })
+          router.push(secondStepUrl())
+          return
+        }
         toast({
           title: tSettings('email_change_failed'),
           description: getErrorMessage(json, {
@@ -263,9 +272,11 @@ export function AccountSettingsContent() {
         </SettingsRow>
 
         <SettingsRow label={tSettings('section_appearance')}>
-          {mounted && (
+          {/* Drawn unseen until the browser's own choice is known: the rows keep
+              their height, and no wrong choice is shown as picked. */}
+          <div className={mounted ? 'contents' : 'invisible contents'}>
             <SettingsSeg
-              value={theme ?? 'system'}
+              value={mounted ? (theme ?? 'system') : 'system'}
               onChange={setTheme}
               aria-label={tSettings('section_appearance')}
               options={[
@@ -298,7 +309,7 @@ export function AccountSettingsContent() {
                 },
               ]}
             />
-          )}
+          </div>
         </SettingsRow>
 
         <SettingsRow
@@ -306,14 +317,14 @@ export function AccountSettingsContent() {
           help={tSettings('palette_description')}
           align="baseline"
         >
-          {mounted && (
+          <div className={mounted ? 'contents' : 'invisible contents'}>
             <PalettePicker
               value={palette}
               onChange={setPalette}
               labels={paletteLabels}
               aria-label={tSettings('palette_label')}
             />
-          )}
+          </div>
         </SettingsRow>
 
         <SettingsRow

@@ -52,7 +52,18 @@ describe('GET /api/invoices/recurring', () => {
     const response = await GET(createMockRequest('/api/invoices/recurring'), { params: Promise.resolve({}) })
     const { status, body } = await parseJsonResponse<{ data: unknown[] }>(response)
     expect(status).toBe(200)
-    expect(body.data).toEqual(schedules)
+    expect(body.data).toEqual([{ ...schedules[0], items: [], one_off_items: [] }])
+  })
+
+  it('shows the lines for the next invoice only beside the template, and none an invoice has billed', async () => {
+    const template = { id: 'l-1', sort_order: 0, description: 'Hyra', one_off: false, one_off_invoice_id: null }
+    const waiting = { id: 'l-2', sort_order: 0, description: 'Nyckel', one_off: true, one_off_invoice_id: null }
+    const billed = { id: 'l-3', sort_order: 1, description: 'Deposition', one_off: true, one_off_invoice_id: 'inv-1' }
+    enqueue({ data: [{ id: 's-1', items: [billed, waiting, template] }], error: null })
+
+    const response = await GET(createMockRequest('/api/invoices/recurring'), { params: Promise.resolve({}) })
+    const { body } = await parseJsonResponse<{ data: unknown[] }>(response)
+    expect(body.data).toEqual([{ id: 's-1', items: [template], one_off_items: [waiting] }])
   })
 })
 
@@ -258,6 +269,53 @@ describe('POST /api/invoices/recurring', () => {
     expect(findCall('recurring_invoice_schedules', 'insert')).toBeUndefined()
   })
 
+  it('rejects an end_date before the first run, before any write', async () => {
+    enqueue({ data: { id: '550e8400-e29b-41d4-a716-446655440000' }, error: null })
+
+    const request = createMockRequest('/api/invoices/recurring', {
+      method: 'POST',
+      body: {
+        customer_id: '550e8400-e29b-41d4-a716-446655440000',
+        name: 'Hyra',
+        day_of_month: 15,
+        start_date: '2999-02-15',
+        end_date: '2999-02-14',
+        items: [{ description: 'Hyra', quantity: 1, unit: 'st', unit_price: 12000 }],
+      },
+    })
+    const response = await POST(request, { params: Promise.resolve({}) })
+    const { status, body } = await parseJsonResponse<{ type: string; error: string }>(response)
+    expect(status).toBe(400)
+    expect(body.error).toMatch(/end_date/)
+    expect(findCall('recurring_invoice_schedules', 'insert')).toBeUndefined()
+  })
+
+  it('stores the end_date with the schedule', async () => {
+    const createdSchedule = { id: 's-3', next_run_date: '2999-02-15', end_date: '2999-12-31', status: 'active' }
+    enqueue({ data: { id: '550e8400-e29b-41d4-a716-446655440000' }, error: null })
+    enqueue({ data: createdSchedule, error: null })
+    enqueue({ data: null, error: null })
+    enqueue({ data: { ...createdSchedule, items: [] }, error: null })
+
+    const request = createMockRequest('/api/invoices/recurring', {
+      method: 'POST',
+      body: {
+        customer_id: '550e8400-e29b-41d4-a716-446655440000',
+        name: 'Hyra',
+        day_of_month: 15,
+        start_date: '2999-02-15',
+        end_date: '2999-12-31',
+        items: [{ description: 'Hyra', quantity: 1, unit: 'st', unit_price: 12000 }],
+      },
+    })
+    const response = await POST(request, { params: Promise.resolve({}) })
+    expect(response.status).toBe(201)
+    expect(findCall('recurring_invoice_schedules', 'insert')?.[0]).toMatchObject({
+      next_run_date: '2999-02-15',
+      end_date: '2999-12-31',
+    })
+  })
+
   it('uses an explicit start_date as the first run so a yearly schedule keeps its month', async () => {
     const createdSchedule = {
       id: 's-2',
@@ -419,6 +477,60 @@ describe('POST /api/invoices/recurring: text rows and billing period', () => {
     )
     expect(status).toBe(400)
     expect(JSON.stringify(body)).toContain('Periodstart')
+  })
+
+  describe('lines that periodiserar to the invoice period', () => {
+    beforeEach(() => reset())
+
+    const post = (extra: Record<string, unknown>, item: Record<string, unknown> = {}) =>
+      POST(
+        createMockRequest('/api/invoices/recurring', {
+          method: 'POST',
+          body: {
+            customer_id: CUSTOMER_ID,
+            name: 'Hyra',
+            day_of_month: 1,
+            items: [{ description: 'Hyra', quantity: 1, unit: 'mån', unit_price: 8000, accrue_to_period: true, ...item }],
+            ...extra,
+          },
+        }),
+        { params: Promise.resolve({}) },
+      )
+
+    it('stores the choice on the line', async () => {
+      const inserted = captureInserts()
+      enqueue({ data: { id: CUSTOMER_ID }, error: null })
+      enqueue({ data: { id: 's-1', name: 'Hyra' }, error: null })
+      enqueue({ data: null, error: null })
+      enqueue({ data: { id: 's-1', name: 'Hyra', items: [] }, error: null })
+      expect((await post({ period_start: '2027-01-01' })).status).toBe(201)
+      const rows = inserted['recurring_invoice_schedule_items'][0] as Array<Record<string, unknown>>
+      expect(rows[0]).toMatchObject({ accrue_to_period: true })
+    })
+
+    it('leaves the column out of a save no line asks for it in', async () => {
+      const inserted = captureInserts()
+      enqueue({ data: { id: CUSTOMER_ID }, error: null })
+      enqueue({ data: { id: 's-1', name: 'Hyra' }, error: null })
+      enqueue({ data: null, error: null })
+      enqueue({ data: { id: 's-1', name: 'Hyra', items: [] }, error: null })
+      expect((await post({}, { accrue_to_period: false })).status).toBe(201)
+      const rows = inserted['recurring_invoice_schedule_items'][0] as Array<Record<string, unknown>>
+      expect(rows[0]).not.toHaveProperty('accrue_to_period')
+    })
+
+    it('refuses one without a period_start, and one on a line with no positive amount', async () => {
+      const inserted = captureInserts()
+      const noPeriod = await parseJsonResponse<{ errors: Array<{ field: string }> }>(await post({}))
+      expect(noPeriod.status).toBe(400)
+      expect(noPeriod.body.errors.map((e) => e.field)).toEqual(['period_start'])
+      const rebate = await parseJsonResponse<{ errors: Array<{ field: string }> }>(
+        await post({ period_start: '2027-01-01' }, { unit_price: -500 }),
+      )
+      expect(rebate.status).toBe(400)
+      expect(rebate.body.errors.map((e) => e.field)).toEqual(['items.0.accrue_to_period'])
+      expect(inserted).toEqual({})
+    })
   })
 })
 

@@ -1,10 +1,14 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CashAccount, CashAccountSource, MappingResult } from '@/types'
 import { createLogger } from '@/lib/logger'
+import { dbError } from '@/lib/errors/db-error'
+import { isUuid } from '@/lib/invariants/uuid'
+import { isCashLedger } from '@/lib/bookkeeping/bank-leg'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import { syncMappedAccounts } from '@/lib/import/account-sync'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
 import { ledgersWithPostedLines, pickKeeper, type TwinCandidate } from '@/lib/cash-accounts/twins'
+import { cardRowOfAccount } from '@/lib/cash-accounts/card-ledger'
 import {
   bankLedgerName,
   defaultLedgerForCurrency,
@@ -192,6 +196,16 @@ function twinLedgersOf(
 }
 
 /**
+ * Whether money may be proposed to have moved to or from this account: it is
+ * switched on and no live account has taken its place (the orphaned set the
+ * commit guards refuse, so a proposal is never refused later). An account no
+ * connection reads, such as one fed by bank files, counts.
+ */
+function isTransferEnd(topology: CashAccountTopology, row: CashAccount): boolean {
+  return row.enabled && !topology.orphaned.has(row.ledger_account)
+}
+
+/**
  * Find the cash account an own-account TRANSFER may pair with, by IBAN.
  *
  * Replaces the old findByIban for this purpose (issue #1643): a broken reconnect
@@ -230,9 +244,7 @@ export async function findPairableCashAccountByIban(
   const ownId = opts.excludeCashAccountId ?? null
   const own = ownId ? (onIban.find((row) => row.id === ownId) ?? null) : null
 
-  let rows = onIban.filter(
-    (row) => row.enabled && row.id !== ownId && !topology.orphaned.has(row.ledger_account),
-  )
+  let rows = onIban.filter((row) => row.id !== ownId && isTransferEnd(topology, row))
   if (own) {
     const ownCurrency = currencyKey(own.currency)
     rows = rows.filter((row) => currencyKey(row.currency) !== ownCurrency)
@@ -477,11 +489,30 @@ export interface CounterLegContext {
   twins: ReadonlySet<string>
 }
 
+/** One of the company's own kronor accounts a transfer may be proposed to or from. */
+export interface TransferAccount {
+  /** Its 19xx ledger. */
+  ledger: string
+  name: string | null
+  /** Normalized (normalizeIban); null when the account has none. */
+  iban: string | null
+  /** The bank account the row stands for (physicalAccountKey). */
+  physicalKey: string | null
+}
+
 export interface CounterLegTopology {
   /** Ledgers that must never be PROPOSED or accepted as a counter leg. */
   orphaned: ReadonlySet<string>
+  /**
+   * The accounts a transfer may be proposed between, by cash_accounts id:
+   * isTransferEnd, in kronor, on a 19xx ledger. Cards (28xx) and clearing
+   * accounts (1686) are booked otherwise and are not among them.
+   */
+  transferAccounts: ReadonlyMap<string, TransferAccount>
   /** The ledgers of the company's cards: money ledgers besides 19xx (bank-leg.ts). */
   cardLedgers: readonly string[]
+  /** The ledgers of the company's accounts in another currency than kronor. */
+  foreignLedgers: ReadonlySet<string>
   contextFor: (cashAccountId: string | null | undefined) => CounterLegContext
 }
 
@@ -503,6 +534,15 @@ export async function loadCounterLegTopology(
   return {
     orphaned: topology.orphaned,
     cardLedgers: topology.rows.filter((row) => row.kind === 'card').map((row) => row.ledger_account),
+    foreignLedgers: new Set(topology.rows.filter((row) => !isKronorCurrency(row.currency)).map((row) => row.ledger_account)),
+    transferAccounts: new Map(
+      topology.rows
+        .filter((row) => isTransferEnd(topology, row) && isKronorCurrency(row.currency) && isCashLedger(row.ledger_account))
+        .map((row) => [
+          row.id,
+          { ledger: row.ledger_account, name: row.name, iban: normalizeIban(row.iban), physicalKey: physicalAccountKey(row) },
+        ]),
+    ),
     contextFor: (cashAccountId) => {
       if (!cashAccountId) return { settlementLedger: null, twins: new Set() }
       const cached = cache.get(cashAccountId)
@@ -947,8 +987,15 @@ export async function resolvePsd2LedgerAccount(
       // (company_id, ledger_account) UNIQUE constraint.
       const matches = ((data ?? []) as Array<TwinCandidate & Pick<CashAccount, 'iban' | 'currency'>>)
         .filter(row => physicalAccountKey(row) === wanted && !exclude.has(row.ledger_account))
-      let match: TwinCandidate | null = matches[0] ?? null
-      if (matches.length > 1) {
+      // A company card that carries the IBAN is the account (a card the bank
+      // connection reads, lib/cash-accounts/ledger-change.ts): a renewal or a
+      // reconnect keeps it a card, whatever history a bank row left with the
+      // same IBAN holds, and on the card the account step's save holds it to
+      // (cardRowOfAccount). The database holds a member to the same rule
+      // (promote_psd2_cash_account).
+      const card = cardRowOfAccount(matches)
+      let match: TwinCandidate | null = card ?? matches[0] ?? null
+      if (!card && matches.length > 1) {
         // Twin rows left by a broken reconnect: land on the row with the
         // bookkeeping history instead of whichever PostgREST returned first.
         // A group already split across two posted ledgers has no keeper; rank
@@ -1163,7 +1210,11 @@ export async function findCashAccountCurrencyMismatch(
  * Keyed on the (company_id, ledger_account) UNIQUE constraint: a concurrent
  * insert surfaces as 23505, which we treat as "someone else won the race" and
  * re-read. The row's currency follows the first transaction that created it; a
- * ledger account holds one currency by that same constraint.
+ * ledger account holds one currency by that same constraint. `marks` are
+ * written on a row this makes, never on one it finds (a payment provider's
+ * balance names its provider and account: lib/cash-accounts/provider-balance-read.ts).
+ * `acceptFound` sees the id of a row this finds (up front or as a race's
+ * winner) before it is returned, and refuses it by throwing.
  */
 export async function ensureManualCashAccount(
   supabase: SupabaseClient,
@@ -1171,6 +1222,8 @@ export async function ensureManualCashAccount(
   ledgerAccount: string,
   currency: string,
   name?: string | null,
+  marks: { payment_provider?: string; payment_provider_account?: string } = {},
+  acceptFound?: (id: string) => Promise<void>,
 ): Promise<string> {
   const existing = await supabase
     .from('cash_accounts')
@@ -1201,6 +1254,7 @@ export async function ensureManualCashAccount(
       invoice_payee: boolean | null
     }
     const id = idIfSameCurrency(row)
+    await acceptFound?.(id)
     await reenableIfUnused(supabase, companyId, { ...row, id })
     return id
   }
@@ -1215,6 +1269,8 @@ export async function ensureManualCashAccount(
       enabled: true,
       is_primary: false,
       source: 'manual' as CashAccountSource,
+      payment_provider: marks.payment_provider,
+      payment_provider_account: marks.payment_provider_account,
     })
     .select('id')
     .single()
@@ -1229,7 +1285,9 @@ export async function ensureManualCashAccount(
         .eq('ledger_account', ledgerAccount)
         .maybeSingle()
       if (reread.data) {
-        return idIfSameCurrency(reread.data as { id: string; currency: string | null })
+        const id = idIfSameCurrency(reread.data as { id: string; currency: string | null })
+        await acceptFound?.(id)
+        return id
       }
     }
     log.error('ensureManualCashAccount insert failed', {
@@ -1296,6 +1354,27 @@ export async function resolveDefaultCashAccount(
   const candidates = bankConnectionId ? rows.filter((row) => row.bank_connection_id === bankConnectionId) : rows
   const picked = candidates.length === 1 ? candidates[0] : candidates.find((row) => row.is_primary === true)
   return picked ? { id: picked.id, ledger_account: picked.ledger_account } : null
+}
+
+/**
+ * Whether the id is one of the company's own bank connections: what a row
+ * that does not come from the bank feed may be tied to (create_transactions,
+ * when it is staged and when it is approved). Throws when it cannot be read.
+ */
+export async function isBankConnectionOfCompany(
+  supabase: SupabaseClient,
+  companyId: string,
+  connectionId: string,
+): Promise<boolean> {
+  if (!isUuid(connectionId)) return false
+  const { data, error } = await supabase
+    .from('bank_connections')
+    .select('id')
+    .eq('id', connectionId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (error) throw dbError(error, 'bank connection lookup failed')
+  return !!data
 }
 
 /**

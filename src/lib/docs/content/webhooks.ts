@@ -2,6 +2,7 @@ import {
   PUBLIC_WEBHOOK_EVENT_GROUPS,
   type PublicWebhookEventGroup,
 } from '@/lib/webhooks/public-events'
+import { DEAD_DELIVERIES_DISABLED_REASON, DEAD_DELIVERY_DISABLE_AFTER_DAYS } from '@/lib/webhooks/dead-streak'
 
 /**
  * The "Event types" section, rendered from the same catalogue the fan-out
@@ -30,7 +31,7 @@ If you've used [Stripe webhooks](https://docs.stripe.com/webhooks), the model is
 3. **Accounted emits events** internally (e.g. an invoice is marked paid via the dashboard or another API call). The webhook handler enqueues a delivery row.
 4. **The dispatcher runs immediately after the event**, signs the payload with HMAC-SHA256, and POSTs to your URL with a 10-second timeout. A cron sweep every minute picks up anything the immediate pass did not get to, so first-attempt latency is normally a second or two but is never guaranteed to be: treat delivery as prompt, not synchronous.
 5. **Your receiver verifies the signature**, processes the event idempotently, and returns 2xx.
-6. **Failed deliveries retry** at \`1m / 5m / 30m / 2h / 12h / 24h / 48h\` (7 retries, ~87 hours total, about 3.6 days). After all attempts the delivery is marked \`dead\`. HTTP 410 from your receiver short-circuits to \`dead\` immediately and **auto-disables** the webhook.
+6. **Failed deliveries retry** at \`1m / 5m / 30m / 2h / 12h / 24h / 48h\` (7 retries, ~87 hours total, about 3.6 days). After all attempts the delivery is marked \`dead\`. HTTP 410 from your receiver short-circuits to \`dead\` immediately and **auto-disables** the webhook; so do ${DEAD_DELIVERY_DISABLE_AFTER_DAYS} days in which every delivery died.
 
 ## Endpoint verification
 
@@ -77,7 +78,7 @@ The challenge is nested in the request but must come back at the top level: echo
 
 ## Event types
 
-The following event types are deliverable as webhooks. Listing a type that requires elevated scope (\`salary_run.*\` and \`agi.*\` need \`payroll:read\`; \`company_question.*\` need \`agent:read\`) returns \`INSUFFICIENT_SCOPE\` at registration time, and when \`PATCH\` sets it.
+The following event types are deliverable as webhooks. Listing a type that requires elevated scope (\`salary_run.*\` and \`agi.*\` need \`payroll:read\`; \`company_question.*\` need \`agent:read\`; \`pending_operation.*\` need \`pending_operations:read\`) returns \`INSUFFICIENT_SCOPE\` at registration time, and when \`PATCH\` sets it.
 
 ${renderEventTypes()}
 
@@ -123,7 +124,7 @@ X-Gnubok-Api-Version: 2026-05-12
 X-Request-Id: whdel_d290f1ee-6c54-4b01-90e6-d701748f0851
 \`\`\`
 
-The \`X-Gnubok-Delivery\` header is the canonical correlation id: log it on receipt and use it to deduplicate retries (deliveries are at-least-once, so the same delivery id may arrive more than once after a network blip).
+The \`X-Gnubok-Delivery\` header is the canonical correlation id: log it on receipt and use it to deduplicate the dispatcher's retries (deliveries are at-least-once, so the same delivery id may arrive more than once after a network blip). A replay through the retry endpoint is a new delivery with a new id, which this header does not catch: see *Delivery debugging*.
 
 ## Verifying signatures
 
@@ -248,15 +249,19 @@ def verify_signature(body: bytes, header: str, secret: bytes) -> bool:
 
 ## Catching up: the event feed
 
-Every event type listed under [Event types](#event-types) is also written to the event log, which \`GET /api/events\` serves in \`sequence\` order (scope \`events:read\`; \`salary_run.*\` and \`agi.*\` also need \`payroll:read\` and \`company_question.*\` also need \`agent:read\`: a key without the scope does not see those events, and naming one in \`types\` answers \`403 INSUFFICIENT_SCOPE\`). Pass \`after\` (the last \`sequence\` you processed), optionally \`types\` (comma-separated) and \`limit\` (up to 100), and keep the returned \`cursor\`. A receiver that was down past the retry window, or whose webhook was paused, reads from its last cursor to catch up; an agent can use the feed instead of a webhook. Rows are kept for as long as the company is. After 30 days an event's \`data\` keeps its ids, dates, amounts, flags, statuses and codes; names, e-mail and postal addresses, phone numbers, references and other text in it become \`null\`. A polled row carries the same minimised payload under \`data\` but no delivery id, so deduplicate on event type and entity, not on \`X-Gnubok-Delivery\`.
+Every event type listed under [Event types](#event-types) is also written to the event log of its company, which \`GET /api/events\` serves in \`sequence\` order (scope \`events:read\`; \`salary_run.*\` and \`agi.*\` also need \`payroll:read\`, \`company_question.*\` also need \`agent:read\` and \`pending_operation.*\` also need \`pending_operations:read\`: a key without the scope does not see those events, and naming one in \`types\` answers \`403 INSUFFICIENT_SCOPE\`). The feed reads one company per key, the key's default company: the company the key was created in, or the first company on its list when the key is limited to others. It takes no company parameter (a \`company_id\` in the query is ignored), so a key that reaches several companies through \`/api/v1\` still reads only that one here; across companies, catch up through the delivery log as described at the end of this section. The feed is not part of \`/api/v1\` and is not in the OpenAPI document at \`/api/v1/openapi.json\`.
+
+Pass \`after\` (the last \`sequence\` you processed), optionally \`types\` (comma-separated) and \`limit\` (up to 100), and keep the returned \`cursor\`. For the key's default company, a receiver that was down past the retry window, or whose webhook was paused, reads from its last cursor to catch up; an agent can use the feed instead of a webhook. Rows are kept for as long as the company is. After 30 days an event's \`data\` keeps its ids, dates, amounts, flags, statuses and codes; names, e-mail and postal addresses, phone numbers, references and other text in it become \`null\`, and so do \`operationType\`, \`taskState\`, \`riskLevel\`, \`actorType\` and \`rejectionCategory\` of a \`pending_operation.*\` event. A polled row carries the same minimised payload under \`data\` but no delivery id, so deduplicate on event type and entity, not on \`X-Gnubok-Delivery\`.
 
 \`journal_entry.committed\` is written to the feed in the same database transaction that posts the verifikat: the row exists exactly when the voucher was posted, even if the request that posted it crashed right after. Webhook deliveries are queued after that commit, so a crash in between can still cost a delivery but never the feed row; reconcile against the feed. Other event types are written to the feed right after their change commits.
 
+**Across several companies**, catch up through each webhook's delivery log (scope \`webhooks:manage\`). [\`GET /api/v1/companies/{companyId}/webhooks/{webhookId}/deliveries\`](/docs/api/reference/webhooks#get-webhooks-deliveries-list) lists every delivery queued for the webhook, newest first, each with its \`status\`. [\`POST /api/v1/webhook-deliveries/{deliveryId}/retry\`](/docs/api/reference/webhooks#post-webhook_deliveries-retry) sends a \`dead\` (or \`delivered\`) delivery of the last 30 days again as a new delivery with its own \`X-Gnubok-Delivery\` id, so deduplicate a replayed event on the event, not on that header (see *Delivery debugging*). A retry needs the webhook active and receiving events (\`verified\` or \`grace_period\`): switch a disabled webhook back on with \`PATCH\` and \`active: true\` first. The log holds only what was queued: an event that fired while the webhook was disabled, \`pending\` or \`paused\` was never queued and cannot be retried. For those, read the feed with a key created in that company.
+
 ## Delivery debugging
 
-Use [\`GET /api/v1/companies/{companyId}/webhooks/{webhookId}/deliveries\`](/docs/api/reference/webhooks#get-webhooks-deliveries-list) to list the recent delivery history for a webhook: every row has the response status, response body (truncated to 4 KB, only \`text/plain\` and \`application/json\` content types persisted), error message, and current state (\`pending\` / \`in_flight\` / \`delivered\` / \`failed\` / \`dead\`).
+Use [\`GET /api/v1/companies/{companyId}/webhooks/{webhookId}/deliveries\`](/docs/api/reference/webhooks#get-webhooks-deliveries-list) to list the recent delivery history for a webhook: every row has the response status, response body (truncated to 4 KB, only \`text/plain\` and \`application/json\` content types persisted, and kept for 30 days), error message, and current state (\`pending\` / \`in_flight\` / \`delivered\` / \`failed\` / \`dead\`).
 
-To replay a \`dead\` or \`delivered\` delivery, call [\`POST /api/v1/webhook-deliveries/{deliveryId}/retry\`](/docs/api/reference/webhooks#post-webhook_deliveries-retry). The retry creates a fresh delivery row pointing at the same payload: the original audit row stays in place. Receivers must be idempotent on the \`X-Gnubok-Delivery\` header.
+To replay a \`dead\` or \`delivered\` delivery, call [\`POST /api/v1/webhook-deliveries/{deliveryId}/retry\`](/docs/api/reference/webhooks#post-webhook_deliveries-retry). The retry creates a fresh delivery row pointing at the same payload: the original audit row stays in place. Once names and other text have left a delivery's payload, which a nightly run does after it is 30 days old, it is not sent again (\`400 VALIDATION_ERROR\`; see *Audit + retention* below). The replay is a new delivery: its \`id\`, \`X-Gnubok-Delivery\` and \`created\` (the time of the attempt) are new, its \`type\` and \`data.object\` are the original's, and no delivery carries an id of the event itself. Deduplicating on \`X-Gnubok-Delivery\` therefore does not catch a replay, and a replayed \`delivered\` delivery reaches a receiver that already processed it. Make the handler idempotent on the event instead: apply the record in \`data.object\` by its id, so a second copy changes nothing, or key work that must run once on \`type\` together with \`data.object\`, which a replay repeats unchanged.
 
 To send a synthetic test event without driving real state, call [\`POST /api/v1/companies/{companyId}/webhooks/{webhookId}/test\`](/docs/api/reference/webhooks#post-webhooks-test). The dispatcher delivers a \`webhook.test\` event with a static payload immediately, so the outcome is normally visible within a second or two. The webhook must be verified (or in its grace window) first.
 
@@ -269,12 +274,13 @@ The dispatcher disables a webhook (sets \`active=false\` + \`disabled_reason\`) 
 - The receiver returns **HTTP 410 Gone**: explicit "stop sending"
 - The receiver returns **HTTP 3xx redirect**: refusing to follow redirects to internal IPs is a security policy; a stable receiver should not return 3xx
 - The webhook URL **resolves to a private/loopback/link-local/cloud-metadata IP** at dispatch time (DNS rebinding refusal)
+- **Every delivery has died for ${DEAD_DELIVERY_DISABLE_AFTER_DAYS} days**: nothing was delivered in that time, the last delivery before it used up its retries and died within it, and the webhook was not changed in it (\`disabled_reason: "${DEAD_DELIVERIES_DISABLED_REASON}"\`). A new URL, a new secret or switching it back on starts a fresh ${DEAD_DELIVERY_DISABLE_AFTER_DAYS} days
 
 Re-enable with [\`PATCH /api/v1/companies/{companyId}/webhooks/{webhookId}\`](/docs/api/reference/webhooks#patch-webhooks-update) setting \`active: true\`. This clears \`disabled_at\` + \`disabled_reason\` but does NOT replay the deliveries that died while disabled: replay them individually with the retry endpoint.
 
 ## Audit + retention
 
-Webhook delivery rows are *behandlingshistorik* (a system-event log) per BFNAR 2013:2 kap 8 §: they are immutable once they reach a terminal state (\`delivered\` or \`dead\`) so the audit trail of who-was-notified-when stays intact. The underlying *räkenskapsinformation* (the verifikation, the faktura, the AGI XML itself) lives in its own table with its own BFL 7 kap retention: webhook delivery rows are NOT räkenskapsinformation and the 7-year retention applies to the underlying record, not to the delivery envelope.
+Webhook delivery rows are *behandlingshistorik* (a system-event log) per BFNAR 2013:2 kap 8 §: they are immutable once they reach a terminal state (\`delivered\` or \`dead\`) so the audit trail of who-was-notified-when stays intact. Such a row takes two changes: its \`webhook_id\` becomes \`null\` when its webhook is deleted (below), and it takes the change an event in the feed takes: 30 days after the delivery was queued, its payload keeps its ids, dates, amounts, flags, statuses and codes; names, e-mail and postal addresses, phone numbers, references and other text in it become \`null\`; and the receiver's response body is removed. The event type, status, attempts, response status and error stay. A delivery past that point is not sent again by the retry endpoint. The underlying *räkenskapsinformation* (the verifikation, the faktura, the AGI XML itself) lives in its own table with its own BFL 7 kap retention: webhook delivery rows are NOT räkenskapsinformation and the 7-year retention applies to the underlying record, not to the delivery envelope.
 
 For accounting-event delivery rows (\`journal_entry.*\`, \`period.*\`, \`salary_run.booked\`, \`agi.generated\`, \`invoice.paid\`, \`supplier_invoice.paid\`), Accounted keeps the delivery rows for 7 years. **This is a voluntary operational audit-trail policy Accounted chose because the duration aligns conveniently with BFL 7 kap retention on the underlying records: it is NOT itself a statutory obligation.** The 7-year statutory retention under BFL 7 kap 1 § applies to the underlying verifikation / faktura / AGI XML in its own table, not to the delivery envelope. The integrator's own retention obligations likewise attach to the underlying records you receive (and any local copies you persist), not to the delivery-row metadata.
 

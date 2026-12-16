@@ -9,7 +9,7 @@
  * external_id dedup cannot see that, because a voucher made outside the feed
  * has no external_id.
  *
- * Two kinds of voucher say the books already hold the money:
+ * Three kinds of voucher say the books already hold the money:
  * - the migrated ledger (fetchMigrationCoverageEnd): every affärshändelse up
  *   to the last imported voucher is in it, on whatever account the old system
  *   used (seen: Stripe and POS sales migrated on 1510/1580/1930, never 1686);
@@ -17,6 +17,11 @@
  *   samlingsverifikat for a range of Stripe sales on 1686. Counted even when
  *   a feed row was later linked to it: linking does not make it a feed
  *   booking.
+ * - a mailed SIE file's verifikat on the connector's settlement account
+ *   (lib/import/sie-mail-proposal.ts): a register or a card provider mails
+ *   its days, and a person approved them. Counted per account, as a
+ *   hand-entered voucher is: it is no migration (imported-entries.ts), so it
+ *   never stands for every account.
  * A voucher the booking of a feed row created (bank_transaction), an invoice
  * payment or a single booked order is one movement, not the period, and is
  * left out: it would floor a backfill on one sale. So is a manual voucher's
@@ -46,27 +51,27 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
+import { feedBookingOnAccount, type BookedFromRow } from '@/lib/bookkeeping/feed-booking-on-account'
 import { fetchMigrationCoverageEnd } from '@/lib/bookkeeping/migration-coverage-end'
+import { IMPORTED_ENTRIES, mailedFilesOnly } from '@/lib/bookkeeping/imported-entries'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
-import { equalOre, sumOre } from '@/lib/money'
 
 /** The kind of voucher that says the books already hold a day. */
-export type LedgerCoverageSource = 'migrated_ledger' | 'manual_voucher'
+export type LedgerCoverageSource = 'migrated_ledger' | 'manual_voucher' | 'mailed_file'
 
 export interface LedgerCoverage {
   /** The latest day on or after `fromDay` that the books already hold. */
   through: string
   /**
    * What is dated that day: the migrated ledger's last imported voucher, or a
-   * hand-entered voucher on the settlement account. On a tie the hand-entered
-   * one, which can be named.
+   * hand-entered or mailed file's voucher on the settlement account. On a tie
+   * the voucher on the account, which can be named.
    */
   source: LedgerCoverageSource
   /**
-   * The hand-entered voucher dated `through`, when it is the source. It sets
-   * the day; an earlier one may be the voucher that holds an earlier row.
+   * The voucher on the account dated `through`, when it is the source. It
+   * sets the day; an earlier one may be the voucher that holds an earlier row.
    */
   voucher?: { journal_entry_id: string; voucher_label: string }
 }
@@ -77,9 +82,10 @@ export interface LedgerCoverage {
  * refusal built on it names the day and its source, so nobody has to probe
  * day by day for the boundary (crm#1901).
  *
- * Throws when the hand-entered vouchers cannot be read: the caller must not
- * guess the floor. The migration end reads a failure as "no migration"
- * (fetchMigrationCoverageEnd), which leaves the backfill as it was before.
+ * Throws when the hand-entered or mailed vouchers cannot be read: the caller
+ * must not guess the floor. The migration end reads a failure before any
+ * voucher is read as "no migration" (fetchMigrationCoverageEnd), which leaves
+ * the backfill as it was before.
  */
 export async function ledgerCoverage(
   supabase: SupabaseClient,
@@ -92,13 +98,10 @@ export async function ledgerCoverage(
     entry_date: string
     voucher_series?: string | null
     voucher_number?: number | null
-    bank_booking_context?: Array<{
-      settlement_account?: string | null
-      amount?: number | null
-      currency?: string | null
-    }> | null
+    bank_booking_context?: BookedFromRow[] | null
   }
-  const [migratedThrough, handLines] = await Promise.all([
+  type MailedEntry = { id: string; entry_date: string; voucher_series?: string | null; voucher_number?: number | null }
+  const [migratedThrough, handLines, mailedLines] = await Promise.all([
     fetchMigrationCoverageEnd(supabase, companyId),
     settlementAccounts.length === 0
       ? Promise.resolve([])
@@ -120,48 +123,42 @@ export async function ledgerCoverage(
           filterLines: (q: EntryLinesQuery) => q.in('account_number', [...settlementAccounts]),
           attachEntriesAs: 'journal_entry',
         }),
+    settlementAccounts.length === 0
+      ? Promise.resolve([])
+      : fetchEntryLines<{ account_number: string; journal_entry: MailedEntry }>({
+          supabase,
+          entryTable: IMPORTED_ENTRIES,
+          entryColumns: 'entry_date, voucher_series, voucher_number',
+          lineColumns: 'account_number',
+          filterEntries: (q: EntryLinesQuery) =>
+            mailedFilesOnly(q)
+              .eq('company_id', companyId)
+              .eq('status', 'posted')
+              .gte('entry_date', fromDay),
+          filterLines: (q: EntryLinesQuery) => q.in('account_number', [...settlementAccounts]),
+          attachEntriesAs: 'journal_entry',
+        }),
   ])
 
-  // Each voucher's movement on each settlement account: its lines' nets
-  // (debit positive) and their sizes (debit plus credit).
-  const netKey = (entryId: string, account: string) => `${entryId}\u0000${account}`
-  const moves = new Map<string, { nets: number[]; sizes: number[] }>()
+  // Each voucher's lines on each settlement account.
+  const lineKey = (entryId: string, account: string) => `${entryId}\u0000${account}`
+  const moves = new Map<string, Array<{ debit_amount: number; credit_amount: number }>>()
   for (const line of handLines) {
     if (!line.journal_entry) continue
-    const k = netKey(line.journal_entry.id, line.account_number)
-    const debit = Number(line.debit_amount)
-    const credit = Number(line.credit_amount)
-    const move = moves.get(k) ?? { nets: [], sizes: [] }
-    move.nets.push(debit - credit)
-    move.sizes.push(debit + credit)
+    const k = lineKey(line.journal_entry.id, line.account_number)
+    const move = moves.get(k) ?? []
+    move.push(line)
     moves.set(k, move)
   }
-  // The voucher's lines on the account move exactly the rows it names there,
-  // or, when it names rows only on other accounts, exactly their mirror (the
-  // transfer off this account): a feed booking. They move nothing besides:
-  // all one way (the rows netted), or, for rows on this account, as much each
-  // way as the rows (row by row). Lines that go both ways further can hold a
-  // period's sales and still net to the rows. A row without an amount, or in
-  // another currency than kronor, never matches, so the voucher counts.
-  const booksOwnRows = (entry: HandEntry, account: string): boolean => {
-    const context = entry.bank_booking_context ?? []
-    if (context.length === 0) return false
-    const own = context.filter((row) => row.settlement_account === account)
-    const rows = own.length > 0 ? own : context
-    if (!rows.every((row) => isKronorCurrency(row.currency))) return false
-    const move = moves.get(netKey(entry.id, account))
-    const net = sumOre(move?.nets ?? [])
-    const size = sumOre(move?.sizes ?? [])
-    const amounts = rows.map((row) => Number(row.amount))
-    const rowsNet = own.length > 0 ? sumOre(amounts) : -sumOre(amounts)
-    if (!equalOre(rowsNet, net)) return false
-    if (equalOre(size, Math.abs(net))) return true
-    return own.length > 0 && equalOre(size, sumOre(amounts.map(Math.abs)))
-  }
+  // A feed booking (feedBookingOnAccount): its lines on the account move only
+  // the rows it was booked from, or their mirror, so the voucher counts only
+  // when they do not.
+  const booksOwnRows = (entry: HandEntry, account: string): boolean =>
+    feedBookingOnAccount(entry.bank_booking_context, moves.get(lineKey(entry.id, account)) ?? [], account) !== null
   // Once per voucher and account, not once per line.
   const ownRows = new Map<string, boolean>()
   const isOwnBooking = (entry: HandEntry, account: string): boolean => {
-    const k = netKey(entry.id, account)
+    const k = lineKey(entry.id, account)
     const known = ownRows.get(k)
     if (known !== undefined) return known
     const own = booksOwnRows(entry, account)
@@ -180,6 +177,18 @@ export async function ledgerCoverage(
       latest = {
         through: day,
         source: 'manual_voucher',
+        voucher: { journal_entry_id: entry.id, voucher_label: formatVoucher(entry) },
+      }
+    }
+  }
+  for (const line of mailedLines) {
+    const entry = line.journal_entry
+    const day = entry?.entry_date
+    if (!day) continue
+    if (latest === null || day > latest.through || (day === latest.through && latest.source === 'migrated_ledger')) {
+      latest = {
+        through: day,
+        source: 'mailed_file',
         voucher: { journal_entry_id: entry.id, voucher_label: formatVoucher(entry) },
       }
     }

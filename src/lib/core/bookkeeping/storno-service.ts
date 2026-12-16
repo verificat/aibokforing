@@ -14,6 +14,8 @@ import {
   releaseBankRowsOfReversedEntry,
 } from '@/lib/bookkeeping/engine'
 import { linkBusinessEventToDraft, type BusinessEventLink } from '@/lib/bookkeeping/business-event-link'
+import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { buildStornoLines } from '@/lib/bookkeeping/line-side'
 import { storedLineValues } from '@/lib/bookkeeping/line-balance'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
@@ -54,11 +56,14 @@ import {
   JournalEntryNotBalancedError,
   JournalEntryNotFoundError,
   MeaninglessCorrectionError,
+  MonthlyRevaluationCorrectionRefusedError,
   NoOpenPeriodForDateError,
   TargetPeriodClosedError,
   TargetPeriodLockedError,
   UnattendedCommitLimitExceededError,
+  stornoCompareAndSetRefusal,
 } from '@/lib/bookkeeping/errors'
+import { isMonthEndRevaluationHalf } from '@/lib/bookkeeping/month-end-revaluation-shape'
 
 /**
  * True when every account's (debit − credit) sum across the proposed lines is
@@ -267,6 +272,27 @@ async function linkCorrectionDraft(
 type OriginalWithLines = JournalEntry & { lines?: JournalEntryLine[] | null }
 
 /**
+ * Half of a month end's currency revaluation pair (month-end-revaluation-shape.ts)
+ * is never corrected on its own, as a kundförlust or kvittning voucher is
+ * not: the two halves turn each other back across the month end, so the pair
+ * is undone only whole, by a storno of the half on its own date and the
+ * month end revalued again (MonthlyRevaluationCorrectionRefusedError). A
+ * corrected verifikat would be half of no pair, and past a lock its storno
+ * would be moved while the half stayed posted. Reads only for a
+ * currency_revaluation: its year, and for a verifikat of the shape the other
+ * half linked to it (hasMonthEndRevaluationPartner).
+ */
+async function refuseMonthEndRevaluationHalf(
+  supabase: SupabaseClient,
+  companyId: string,
+  original: Pick<JournalEntry, 'id' | 'source_type' | 'source_id' | 'entry_date' | 'fiscal_period_id'>,
+): Promise<void> {
+  if (await isMonthEndRevaluationHalf(supabase, companyId, original, 'load_month_end_revaluation_pair')) {
+    throw new MonthlyRevaluationCorrectionRefusedError(original.id)
+  }
+}
+
+/**
  * The fiscal period a corrected verifikat dated `date` lands in, classified
  * with the same two layers the DB triggers enforce (company lock date, then
  * the covering period's is_closed/locked_at), so a closed, locked or
@@ -412,6 +438,8 @@ export async function correctEntry(
     }
     original = data as OriginalWithLines
   }
+  // A preloaded original was read with the same embed, so it is completed too.
+  original = await withAllLines(supabase, original)
 
   if (original.status !== 'posted') {
     throw new CannotCorrectNonPostedError(original.status)
@@ -426,6 +454,7 @@ export async function correctEntry(
   if (original.source_type === 'counterparty_setoff') {
     throw new SetoffVoucherLockedError()
   }
+  await refuseMonthEndRevaluationHalf(supabase, companyId, original)
 
   // A kontantmetod year-end carry (#3440) is never corrected in place: it is
   // stornoed on its own date and the cut-off is run again, which rebuilds it
@@ -643,13 +672,19 @@ export async function correctEntry(
     }
   })
 
-  const { error: reversalLinesError } = await supabase
-    .from('journal_entry_lines')
-    .insert(reversalLineInserts)
+  // Refused with CASH_ACCOUNT_OPERATION_BUSY while another booking of the
+  // company is being numbered; a refused insert writes nothing, so it is
+  // tried again on the shared bounded waits (cash-account-busy.ts). So are
+  // the corrected lines and the compare-and-set below, which come after this
+  // storno holds its number.
+  const { error: reversalLinesError } = await retryWhileCashAccountBusy(
+    async () => await supabase.from('journal_entry_lines').insert(reversalLineInserts),
+    (outcome) => isCashAccountBusy(outcome.error),
+  )
 
   if (reversalLinesError) {
     await cancelEntry(supabase, companyId, userId, reversalEntry.id)
-    throw new BookkeepingDatabaseError('create_reversal_lines', reversalLinesError.message)
+    throw new BookkeepingDatabaseError('create_reversal_lines', reversalLinesError.message, reversalLinesError.code)
   }
 
   // Post the reversal entry: number, status and commit stamp together.
@@ -755,12 +790,16 @@ export async function correctEntry(
       ...line,
     }))
 
-    const { error: correctedLinesError } = await supabase
-      .from('journal_entry_lines')
-      .insert(correctedLineInserts)
+    const { error: correctedLinesError } = await retryWhileCashAccountBusy(
+      async () => await supabase.from('journal_entry_lines').insert(correctedLineInserts),
+      (outcome) => isCashAccountBusy(outcome.error),
+    )
 
     if (correctedLinesError) {
       await cancelEntry(supabase, companyId, userId, correctedEntry.id)
+      // Without the error code, as before: the storno is posted by now, and
+      // a retryable busy answer would be wrong if the catch below cannot
+      // cancel it (a retry is then refused by the standing storno).
       throw new BookkeepingDatabaseError('create_corrected_lines', correctedLinesError.message)
     }
 
@@ -794,15 +833,19 @@ export async function correctEntry(
   let recordRelinkError: string | undefined
   if (!moved) {
     // ===== Mark original as reversed (CAS guard: only if still 'posted') =====
-    const { data: updatedOriginal, error: casError } = await supabase
-      .from('journal_entries')
-      .update({
-        status: 'reversed',
-        reversed_by_id: reversalEntry.id,
-      })
-      .eq('id', originalEntryId)
-      .eq('status', 'posted')
-      .select('id')
+    const { data: updatedOriginal, error: casError } = await retryWhileCashAccountBusy(
+      async () =>
+        await supabase
+          .from('journal_entries')
+          .update({
+            status: 'reversed',
+            reversed_by_id: reversalEntry.id,
+          })
+          .eq('id', originalEntryId)
+          .eq('status', 'posted')
+          .select('id'),
+      (outcome) => isCashAccountBusy(outcome.error),
+    )
 
     if (casError || !updatedOriginal || updatedOriginal.length === 0) {
       // Concurrent reversal beat us: cancel both our entries, the reversal
@@ -811,8 +854,10 @@ export async function correctEntry(
       // netted to zero with no replacement, erasing the affärshändelse.
       const reversalCancelled = await cancelEntry(supabase, companyId, userId, reversalEntry.id)
       if (reversalCancelled) {
-        await cancelEntry(supabase, companyId, userId, correctedEntry!.id)
-        throw new EntryAlreadyReversedError()
+        // A replacement left posted (cancelEntry logs it) would be posted a
+        // second time by a retry: busy is answered only when both are gone.
+        const correctedCancelled = await cancelEntry(supabase, companyId, userId, correctedEntry!.id)
+        throw stornoCompareAndSetRefusal(casError, correctedCancelled)
       }
 
       // The cleanup door refuses a reversal the original points at, which is
@@ -960,16 +1005,17 @@ export async function recordateEntry(
   }
 ): Promise<{ reversal: JournalEntry; corrected: JournalEntry }> {
   // Fetch original with lines
-  const { data: original, error: fetchError } = await supabase
+  const { data: found, error: fetchError } = await supabase
     .from('journal_entries')
     .select('*, lines:journal_entry_lines(*)')
     .eq('id', originalEntryId)
     .eq('company_id', companyId)
     .single()
 
-  if (fetchError || !original) {
+  if (fetchError || !found) {
     throw new JournalEntryNotFoundError()
   }
+  const original = await withAllLines(supabase, found)
   if (original.status !== 'posted') {
     throw new CannotCorrectNonPostedError(original.status)
   }
@@ -983,6 +1029,7 @@ export async function recordateEntry(
   if (original.source_type === 'counterparty_setoff') {
     throw new SetoffVoucherLockedError()
   }
+  await refuseMonthEndRevaluationHalf(supabase, companyId, original as JournalEntry)
   if (newDate === original.entry_date) {
     throw new MeaninglessCorrectionError('no_date_change')
   }

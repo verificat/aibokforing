@@ -9,7 +9,7 @@ import { paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
 import { MarkInvoiceSentPaidAtIssueSchema } from '@/lib/api/schemas'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
-import { isInvoicerRole } from '@/lib/auth/invoicer-role'
+import { INVOICER_PAID_AT_ISSUE_REFUSAL, roleMayIssueInvoicePaid } from '@/lib/auth/invoicer-role'
 import type {
   CompanySettings,
   CreditNote,
@@ -108,13 +108,13 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
   // The invoicing-only role issues an invoice here as it does by sending it
   // (lib/auth/invoicer-role.ts). Issuing it paid also registers the payment
   // on a 19xx account, which the role cannot do anywhere else (mark-paid is
-  // outside its routes), so it is refused here too.
-  if (paidAtIssue && isInvoicerRole(role)) {
+  // outside its routes), so it is refused here too, as on v1 mark-sent.
+  if (paidAtIssue && !roleMayIssueInvoicePaid(role)) {
     return errorResponseFromCode('FORBIDDEN', log, {
       requestId,
-      messageSv: 'Rollen Fakturering kan inte registrera en faktura som betald.',
-      messageEn: 'The Invoicing role cannot register an invoice as paid.',
-      details: { code: 'INVOICER_PAID_AT_ISSUE_NOT_ALLOWED' },
+      messageSv: INVOICER_PAID_AT_ISSUE_REFUSAL.messageSv,
+      messageEn: INVOICER_PAID_AT_ISSUE_REFUSAL.messageEn,
+      details: { code: INVOICER_PAID_AT_ISSUE_REFUSAL.code },
     })
   }
   // issueAndBookInvoice refuses every document it cannot issue paid, for
@@ -223,9 +223,12 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
     recordDelivery: true,
   })
   if (!issued.ok) {
+    // A credit-note date no fiscal year covers names the date and the year
+    // to create (invoice-date-period-refusal.ts).
     return errorResponseFromCode(issued.code, log, {
       requestId,
       ...(issued.details ? { details: issued.details } : {}),
+      ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
     })
   }
   const { journalEntryId, partialFailures, originalJournalEntryId } = issued

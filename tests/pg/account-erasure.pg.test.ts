@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import type { PoolClient } from 'pg'
 import { describe, expect, it } from 'vitest'
 import { getPool, withUserContext } from './setup'
 import { insertAuthUser, insertCompany, insertCompanyMember, insertFiscalPeriod } from './fixtures'
@@ -17,6 +18,21 @@ import { insertAuthUser, insertCompany, insertCompanyMember, insertFiscalPeriod 
  * from public to auth.users must be classified here, so a new user-keyed table
  * fails CI until someone decides whether account deletion erases it.
  */
+
+/**
+ * A bank connection's session and accounts are written by the server only
+ * (20261207021000): seed them under service-role claims, then give the
+ * transaction the user's claims back.
+ */
+async function seedAsServer<T>(client: PoolClient, seed: () => Promise<T>): Promise<T> {
+  const { rows } = await client.query<{ claims: string | null }>(
+    `SELECT current_setting('request.jwt.claims', true) AS claims`,
+  )
+  await client.query(`SELECT set_config('request.jwt.claims', '{"role":"service_role"}', true)`)
+  const seeded = await seed()
+  await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [rows[0]?.claims ?? ''])
+  return seeded
+}
 
 /** Removed, or revoked and shredded, by public.erase_user_personal_data. */
 const ERASED = new Set([
@@ -87,6 +103,7 @@ const RETAINED = new Set([
   'inventory_counts.user_id', // Who made an inventeringslista (LIV 1955:257); räkenskapsinformation the company keeps.
   'bank_file_imports.user_id',
   'bank_connect_invites.created_by', // Who sent the firmatecknare a signatory link; the company keeps the record.
+  'whatsapp_phone_links.created_by', // Who linked a customer's number to the company; the link stops filing once that member is gone.
   'payment_signing_links.created_by', // Who asked the firmatecknare to sign a basket of payments; the company keeps the record.
   'signing_requests.created_by', // Who sent a document for BankID signing; the company keeps the record with the signatures.
   'share_register_events.created_by', // Who entered an aktiebok entry; the aktiebok is kept 10 years after dissolution (ABL 5:3).
@@ -99,6 +116,7 @@ const RETAINED = new Set([
   'capital_changes.created_by', // Who recorded a change of aktiekapital; the company keeps it with its registration.
   'ku31_filings.famansforetag_confirmed_by', // Who confirmed the fåmansföretag answer a KU31 filing rests on; the company keeps the record.
   'ku31_filings.last_generated_by', // Who last made the KU31 file; the company keeps the record of its filing.
+  'ku_file_identifiers.never_filed_by', // Who said a downloaded KU31 or KU20 file was never filed, so no borttag went out; the company keeps the record of its filing.
   'k10_owner_inputs.updated_by', // Who last entered an owner's K10 figures; the company keeps the record behind the underlag.
   'owner_loans.created_by', // Who registered an owner loan; the company keeps the register (the ABL 21:10 list ten years).
   'owner_loan_interest.updated_by', // Who entered a year's interest on an owner loan; the company keeps the record KU20 rests on.
@@ -111,6 +129,8 @@ const RETAINED = new Set([
   'company_attest_substitutes.user_id', // The attester a substitute stands in for; company configuration, a departed member stops counting.
   'company_attest_substitutes.substitute_user_id', // Who stands in; a departed member's attest stops counting.
   'company_attest_substitutes.created_by', // Who named the substitute; the company keeps the record.
+  'salary_payslip_checks.checked_by', // Who checked a payslip before approval (lib/salary/run-review.ts); the company keeps the record with the run.
+  'company_settings.salary_auto_run_by', // The person the month's draft salary run is created as (lib/salary/auto-run.ts); company configuration, a departed member stops counting: the job creates nothing without their membership.
   'company_capability_config.decided_by', // Who approved a package switch (a processing-rule change); the company keeps the record.
   'legal_acceptances.user_id', // Which document version a person accepted and when: the evidence of the agreement outlives the account.
   'company_grants.accepted_by', // Who accepted a rule for automatic booking (a dated processing rule); the company keeps the record.
@@ -122,11 +142,15 @@ const RETAINED = new Set([
   'booking_review_stamps.reviewed_by', // Who reviewed and booked a verifikat a booking review rule matched; the company keeps the record.
   'supplier_invoice_attestations.user_id', // Who attested or rejected a supplier invoice; the company keeps the record.
   'supplier_invoice_attestations.on_behalf_of', // The attester a substitute decided for; the company keeps the record.
+  'expense_claim_attestations.user_id', // Who attested or rejected an utlägg; the company keeps the record.
+  'expense_claim_attestations.on_behalf_of', // The attester a substitute decided for; the company keeps the record.
   'supplier_invoice_attest_links.attester_user_id', // The attester an attest link speaks for; the link refuses anyone no longer a member.
   'supplier_invoice_attest_batches.attester_user_id', // The attester a batched attest link speaks for; the link refuses anyone no longer a member.
   'supplier_invoices.approved_by', // Who gave the attest; the company keeps the record.
+  'self_billing_drafts.created_by', // Who saved a självfaktura draft before it is issued; the company's record (SET NULL on a hard delete).
   'company_payment_verifications.started_by', // Who created the payment provider's verification form link; the company keeps the record.
   'supplier_payee_confirmations.decided_by', // Who confirmed or rejected a supplier account; the company keeps the payment control record.
+  'pending_operation_bankid_links.decided_by', // Who decided a proposal with BankID through its link; the signature is evidence the company keeps.
   'vat_check_reviews.actor', // Who accepted or withdrew a VAT warning for a period; the company keeps the review record.
   'vat_momsredovisning_marks.actor', // Who marked a verifikat as a correction, not a momsredovisning, or withdrew it; it decides what the declaration read, the company keeps it.
   'cash_forecast_rows.created_by', // Who added a row to the liquidity forecast; company planning data, the company keeps it.
@@ -151,12 +175,14 @@ const RETAINED = new Set([
   'event_log.user_id',
   'fiscal_period_tax_adjustments.user_id',
   'ink3_underlag_inputs.updated_by', // Who last saved a förening's INK3 inputs; the company keeps the record.
+  'ink2_declaration_inputs.updated_by', // Who last saved a company's INK2 answers; the company keeps the record.
   'ne_declaration_inputs.updated_by', // Who last saved an enskild firma's NE-bilaga inputs; the company keeps the record.
   'tax_loss_carryforwards.updated_by', // Who last saved a year of the underskottsregister; the company keeps the record.
   'fiscal_periods.user_id',
   'journal_entries.user_id',
   'rattelse_actor_names.user_id', // The name of who corrected an entry, kept until that year's bevarandetid ends (BFL 5 kap. 5 §), then deleted daily.
   'journal_entry_no_doc_required.user_id',
+  'journal_entry_eu_buyers.user_id', // Who named the buyer of an EU sale on a verifikat; part of the periodisk sammanställning's basis.
   'operations.user_id',
   'payment_match_log.user_id',
   'pending_operations.user_id',
@@ -192,6 +218,7 @@ const RETAINED = new Set([
   'payment_order_events.actor_user_id',
   'payment_orders.approved_by',
   'payment_orders.cancelled_by',
+  'payment_orders.expense_claims_released_by', // Who let an executed utlägg payment's claims go: the payment's own record.
   'payment_orders.submitted_by',
   'payment_orders.user_id',
   'peppol_access.requested_by',
@@ -206,12 +233,30 @@ const RETAINED = new Set([
   'supplier_payment_batches.user_id',
   'suppliers.user_id',
   'pos_sales_days.booked_by',
+  'spend_items.booked_by',
   'webshop_orders.hidden_by',
   'webshop_orders.manually_booked_by',
   'webshop_orders.user_id',
+  'webshop_payouts.user_id',
   // Payroll, expenses and filings
   'agi_declarations.submitted_by',
   'agi_declarations.user_id',
+  // An employee's reported absence and its decision are payroll underlag of
+  // the company. The login row keeps who held access; a deleted account's
+  // tombstone cannot sign in, so the link reaches nothing.
+  'employee_absence_requests.decided_by',
+  'employee_absence_requests.requested_by',
+  'employee_worked_hours_reports.decided_by',
+  'employee_worked_hours_reports.requested_by',
+  'employee_pay_input_reports.decided_by',
+  'employee_pay_input_reports.requested_by',
+  // An expense an employee reported and its decision: the underlag of the
+  // expense claim it became, kept by the company like the claim.
+  'employee_expense_reports.decided_by',
+  'employee_expense_reports.requested_by',
+  'employee_logins.invited_by',
+  'employee_logins.revoked_by',
+  'employee_logins.user_id',
   'employee_benefits.user_id',
   'employee_opening_balances.created_by',
   'employee_opening_balances.updated_by',
@@ -231,6 +276,7 @@ const RETAINED = new Set([
   'vacation_year_closures.closed_by',
   // Annual reports and Bolagsverket
   'annual_report_profiles.user_id',
+  'annual_report_step_approvals.approved_by', // Who approved a step of the nine-step årsredovisning: the review trail before the lock.
   'annual_report_validation_runs.user_id',
   'annual_report_versions.finalized_by',
   'annual_report_versions.user_id',
@@ -253,6 +299,10 @@ const RETAINED = new Set([
   'byra_task_rules.assignee_user_id',
   'byra_task_rules.created_by',
   'byra_task_completions.done_by',
+  // Who made a byrå's kundkännedom record of a client: the firm's documentation
+  // of its due diligence, kept five years after the relationship ends (Lag
+  // 2017:630 5 kap. 3 §); an erased author shows as a deleted account.
+  'byra_client_kyc.created_by',
   'agent_profiles.verified_by_user_id',
   'company_skills.created_by',
   'community_feedback.user_id', // An upvote on a shared item: one count among others, no personal content.
@@ -279,6 +329,12 @@ const RETAINED = new Set([
   // company's record of how it joined the byrå's client list.
   'company_team_transfer_requests.decided_by',
   'company_team_transfer_requests.requested_by',
+  // Who at a byrå chose that it pays for a client company, or asked the
+  // company to pay itself: the byrå's record behind what it is charged.
+  'byra_company_payers.chosen_by',
+  // Who answered whether Accounted's question agent may ask the company: the
+  // company's record of its answer.
+  'company_settings.agent_questions_decided_by',
   'company_settings.user_id',
   'counterparty_aliases.user_id',
   'deadlines.user_id',
@@ -347,6 +403,10 @@ const RETAINED = new Set([
   // Company integrations: the company's accounts, not the person's
   'pos_connections.created_by',
   'pos_connections.ended_by',
+  'spend_connections.created_by',
+  'spend_connections.ended_by',
+  'payment_feed_connections.created_by',
+  'payment_feed_connections.ended_by',
   'shopify_connections.user_id',
   'skatteverket_company_connections.created_by',
   'stripe_connections.user_id',
@@ -571,11 +631,13 @@ describe('account erasure (pg)', () => {
         userId,
       ])
       await client.query(`INSERT INTO public.user_preferences (user_id) VALUES ($1)`, [userId])
-      const { rows: bankRows } = await client.query<{ id: string }>(
-        `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id, authorization_id, oauth_state, accounts_data)
-         VALUES ($1, $2, 'seb-se', 'active', 'session-1', 'authorization-1', 'state-1', '[{"iban": "SE0000000000000000000000"}]'::jsonb)
-         RETURNING id`,
-        [userId, companyId],
+      const { rows: bankRows } = await seedAsServer(client, () =>
+        client.query<{ id: string }>(
+          `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id, authorization_id, oauth_state, accounts_data)
+           VALUES ($1, $2, 'seb-se', 'active', 'session-1', 'authorization-1', 'state-1', '[{"iban": "SE0000000000000000000000"}]'::jsonb)
+           RETURNING id`,
+          [userId, companyId],
+        ),
       )
       const { rows: mailRows } = await client.query<{ id: string }>(
         `INSERT INTO public.mail_connections (company_id, provider, email_address, encrypted_refresh_token, encrypted_access_token, connected_by, status)
@@ -695,10 +757,12 @@ describe('account erasure (pg)', () => {
     await withUserContext(userId, async (client) => {
       await client.query('RESET ROLE')
       const connection = async (owner: string) => {
-        const { rows } = await client.query<{ id: string }>(
-          `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id)
-           VALUES ($1, $2, 'seb-se', 'active', $3) RETURNING id`,
-          [owner, companyId, randomUUID()],
+        const { rows } = await seedAsServer(client, () =>
+          client.query<{ id: string }>(
+            `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id)
+             VALUES ($1, $2, 'seb-se', 'active', $3) RETURNING id`,
+            [owner, companyId, randomUUID()],
+          ),
         )
         await client.query(
           `INSERT INTO public.bank_connection_psus (connection_id, company_id, psu_id_enc, source) VALUES ($1, $2, '\\xc0ffee', 'typed')`,
@@ -746,11 +810,13 @@ describe('account erasure (pg)', () => {
     await withUserContext(userId, async (client) => {
       await client.query('RESET ROLE')
       // The connection goes in before the reset row: the archive refuses inserts too.
-      const { rows: bankRows } = await client.query<{ id: string }>(
-        `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id, authorization_id, oauth_state, accounts_data)
-         VALUES ($1, $2, 'seb-se', 'active', 'session-1', 'authorization-1', 'state-1', '[{"iban": "SE0000000000000000000000"}]'::jsonb)
-         RETURNING id`,
-        [userId, sourceCompanyId],
+      const { rows: bankRows } = await seedAsServer(client, () =>
+        client.query<{ id: string }>(
+          `INSERT INTO public.bank_connections (user_id, company_id, provider, status, session_id, authorization_id, oauth_state, accounts_data)
+           VALUES ($1, $2, 'seb-se', 'active', 'session-1', 'authorization-1', 'state-1', '[{"iban": "SE0000000000000000000000"}]'::jsonb)
+           RETURNING id`,
+          [userId, sourceCompanyId],
+        ),
       )
       const bankId = bankRows[0]!.id
       await client.query(

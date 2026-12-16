@@ -46,6 +46,7 @@ import type { ActorContext, McpTool, McpToolAnnotations } from './server'
 import { annotationsForEffect, withToolEffect } from './tool-effects'
 import type { NextActionHint } from './tool-result'
 import { withRetryKey } from './retry-key'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 
 const log = createLogger('mcp-operation-tools')
 
@@ -88,7 +89,7 @@ interface Deps {
     companyId: string,
     userId: string,
     operationType: string,
-    title: string,
+    title: StagedTitle,
     params: Record<string, unknown>,
     previewData: Record<string, unknown>,
     actor?: ActorContext,
@@ -260,7 +261,7 @@ export function createOperationTools(operations: readonly AnyOperation[], deps: 
         // The preview runs every check the commit will run, so a staged
         // operation that could never commit is refused here, not at approval.
         const preview = await op.run(
-          { supabase, companyId, userId, log: log.child({ operation: op.id }) },
+          { supabase, companyId, userId, log: log.child({ operation: op.id }), forApproval: true },
           input,
           { dryRun: true },
         )

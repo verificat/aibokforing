@@ -203,6 +203,7 @@ export async function loadNavGateContext(
     hasMileage: (settings?.mileage_enabled ?? false) || navFlags.hasMileageTrips,
     hasExpenseClaims: navFlags.hasExpenseClaims,
     hasPosSales: navFlags.hasPosSales,
+    hasSpend: navFlags.hasSpend,
     ...navRollouts(companyId),
     capabilities: entitlements.capabilities,
     hiddenNavHrefs: new Set(getBranding().hiddenNavHrefs),
@@ -364,6 +365,7 @@ export function menuTrail(route: string, input: UiMapInput): string[] | null {
 /** Menu pages whose contents the settings search describes (settings_nav keywords_*). */
 const SIDEBAR_PAGE_KEYWORDS: ReadonlyArray<{ href: string; keywordsKey: string }> = [
   { href: '/import', keywordsKey: 'keywords_import' },
+  { href: '/export', keywordsKey: 'keywords_export' },
 ]
 
 export interface RenderUiGroundingInput extends UiMapInput {

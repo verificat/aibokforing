@@ -44,6 +44,11 @@ describe('invoiceMailboxBlock', () => {
     expect(invoiceMailboxBlock(makeInvoice({ status: 'paid' }))).toBe('DIGITAL_MAILBOX_INVOICE_NOT_SENDABLE')
     expect(invoiceMailboxBlock(makeInvoice({ currency: 'EUR' }))).toBe('DIGITAL_MAILBOX_CURRENCY_UNSUPPORTED')
   })
+
+  it('refuses a självfaktura: the customer issued it, so it goes to no mailbox from any door', () => {
+    expect(invoiceMailboxBlock(makeInvoice({ status: 'sent', is_self_billed: true }))).toBe('DIGITAL_MAILBOX_INVOICE_NOT_SENDABLE')
+    expect(invoiceMailboxBlock(makeInvoice({ status: 'sent', is_self_billed: false }))).toBeNull()
+  })
 })
 
 describe('invoiceMailboxRecipient', () => {
@@ -201,6 +206,16 @@ describe('sendInvoiceToDigitalMailbox', () => {
     expect(recipient).toEqual({ kind: 'company', orgNumber: '4420059208' })
     expect(invoice).toMatchObject({ invoiceNumber: '1042', payment: { method: 'bankgiro', account: '991-2346', referenceType: 'ocr' } })
     expect(dispatches[0]).toMatchObject({ provider: 'kivra', invoice_id: 'inv-1', status: 'sent', provider_ref: 'content-1', recipient_kind: 'company' })
+  })
+
+  it("refuses an invoice issued elsewhere when the caller planned to issue a draft (the list's send), sending nothing", async () => {
+    sender.isReachable.mockResolvedValue(true)
+    invoiceRow = { ...invoiceRow, status: 'sent', invoice_number: '1042' }
+    const outcome = await sendInvoiceToDigitalMailbox(ctx(), 'inv-1', 'kivra', { draftOnly: true })
+    expect(outcome).toEqual({ ok: false, code: 'INVOICE_ALREADY_SENT', details: { currentStatus: 'sent' } })
+    expect(issueAndBookInvoice).not.toHaveBeenCalled()
+    expect(sender.sendInvoice).not.toHaveBeenCalled()
+    expect(dispatches).toEqual([])
   })
 
   it('keeps the issue and logs a failed dispatch when the delivery fails', async () => {

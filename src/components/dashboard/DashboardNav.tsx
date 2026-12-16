@@ -41,10 +41,10 @@ import { signOutAndNavigate } from '@/lib/auth/session-client'
 import { SettingsRail } from '@/components/settings/SettingsRail'
 import NewClientCompanyDialog from './NewClientCompanyDialog'
 import { AREA_SIDEBAR_ID, AreaSidebar, type AreaRow, type AreaRowGroup } from './AreaSidebar'
-import { ShellRail, type RailCreate, type RailEntry } from './ShellRail'
+import { ShellRail, type RailEntry } from './ShellRail'
 import { useNeedCount } from './need-count'
 import { useInboxUpload } from '@/components/inkorg/UploadButton'
-import { NAV_ROW_ICON_CLASS } from './nav-row-class'
+import { NAV_LINK_BUSY_CLASS, NAV_ROW_ICON_CLASS } from './nav-row-class'
 import type { NavGateFlags } from './nav-v2'
 import { NAV_V3_AREAS, areaCreate, areaCreatePage, areaItems, createOpenForRole, gateAreas, hrefPath, resolveNavPlace, type NavAreaId, type NavV3Area, type NavV3Item } from './nav-v3'
 import { useNavRowClaim } from './nav-row-claim'
@@ -101,7 +101,7 @@ interface DashboardNavProps {
 /** The switches of a shell with no company open: all off but offerter, which is on unless a company switches it off. */
 const NAV_GATE_DEFAULTS = {
   dimensionsEnabled: false, salesOrdersEnabled: false, quotesEnabled: true, hasWebshop: false, hasMileage: false, hasExpenseClaims: false,
-  hasPosSales: false, arkivEnabled: false, agentsEnabled: false, inkorgV2Enabled: false, autogiroEnabled: false,
+  hasPosSales: false, hasSpend: false, arkivEnabled: false, agentsEnabled: false, inkorgV2Enabled: false, autogiroEnabled: false,
 }
 
 /**
@@ -148,6 +148,19 @@ const sheetRowClass = (enabled: boolean, active: boolean) =>
       ? cn('transition-colors duration-150', active ? 'bg-secondary text-strong font-medium' : 'text-foreground active:bg-muted/60')
       : 'text-muted-foreground',
   )
+
+/** The end of a row in the phone's "Mer" sheet: its tag (Beta, Ny), else its count. */
+function SheetRowEnd({ tag, badge }: { tag: string | undefined; badge: number | null }) {
+  if (tag) {
+    return <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">{tag}</span>
+  }
+  if (badge === null) return null
+  return (
+    <span data-ph-mask className="text-[12px] tabular-nums text-muted-foreground">
+      {badge > 99 ? '99+' : badge}
+    </span>
+  )
+}
 
 export default function DashboardNav({ navGate, isSandbox = false, extensionNavItems = [], userName = null, userEmail = null, showDiscordInvite = false, navFavorites, navSideHidden = false, children }: DashboardNavProps) {
   const pathname = usePathname()
@@ -397,12 +410,15 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
             ? inboxCount
             : null
 
+  /** A menu row can be opened here: its page is not gated off and is not still coming. */
+  const rowOpens = (item: NavV3Item) => isItemEnabled(item.href) && !item.comingSoon
+
   const toRow = (item: NavV3Item): AreaRow => ({
     href: item.href,
     label: tNav(item.labelKey as never),
     icon: renderNavIcon(item, cn(NAV_ROW_ICON_CLASS, isActive(item.href) && 'text-strong')),
     active: isActive(item.href),
-    enabled: isItemEnabled(item.href) && !item.comingSoon,
+    enabled: rowOpens(item),
     count: badgeFor(item.href),
     tag: rowTag(item),
   })
@@ -419,38 +435,34 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   // of the tree. A favourite outside them is not drawn and stays stored, and
   // so is one whose row cannot be opened here (a shell with no company, a
   // page that is still coming): the group holds shortcuts, never dead rows.
+  // The phone has no sidebar, so its "Mer" sheet lists the same favourites
+  // first.
   const menuRows = visibleAreas.filter((area) => area.id !== 'byra' || cockpitMode).flatMap(areaItems)
-  const favoriteRows = resolveFavorites(favorites.stored, menuRows)
-    .map(toRow)
-    .filter((row) => row.enabled)
+  const favoriteItems = resolveFavorites(favorites.stored, menuRows).filter(rowOpens)
+  const favoriteRows = favoriteItems.map(toRow)
   const favoriteHrefs = new Set(favorites.stored)
 
   // Byrå owner/admin add a client through the "Nytt klientbolag" confirm,
   // the same dialog the user menu opens (NewClientCompanyDialog).
   const canCreateClient = !isSandbox && (byraTeam?.role === 'owner' || byraTeam?.role === 'admin')
-  /** An area's create action as the shell offers it; undefined when it cannot be used here. */
-  const createFor = (area: NavV3Area | undefined): (RailCreate & { onClick?: () => void }) | undefined => {
+  /** An area's create action as its sidebar offers it; undefined when it cannot be used here. */
+  const createFor = (
+    area: NavV3Area | undefined,
+  ): { label: string; symbol?: 'upload'; href?: string; onClick?: () => void } | undefined => {
     const create = area && areaCreate(area)
     if (!create || !createOpenForRole(create, role)) return undefined
     // A create page under a page the brand hides (/invoices/new under /invoices) goes with it.
     const createPath = hrefPath(create.href)
     if ([...hiddenNavHrefs].some((hidden) => createPath.startsWith(`${hidden}/`))) return undefined
-    const base = { key: create.href, label: tNav(create.labelKey as never), symbol: create.symbol }
+    const base = { label: tNav(create.labelKey as never), symbol: create.symbol }
     if (create.action === 'new-client') return canCreateClient ? { ...base, onClick: () => setClientDialogOpen(true) } : undefined
     if (create.action === 'upload-inbox') {
       // The inbox's own upload, opened from this click; the label counts the files while they go up.
-      return hasCompany ? { ...base, key: 'upload-inbox', label: inboxUpload.label ?? base.label, onClick: inboxUpload.pick } : undefined
+      return hasCompany ? { ...base, label: inboxUpload.label ?? base.label, onClick: inboxUpload.pick } : undefined
     }
     return isItemEnabled(create.href) ? { ...base, href: create.href } : undefined
   }
   const shownCreate = createFor(shownArea)
-  // The rail's plus: every area's create action, one line per target.
-  const railCreates: RailCreate[] = []
-  for (const area of visibleAreas) {
-    const create = createFor(area)
-    if (!create || railCreates.some((c) => c.key === create.key)) continue
-    railCreates.push({ ...create, icon: area.icon, onSelect: create.onClick })
-  }
 
   // The area's settings pages, behind its one Inställningar row. Company settings need a
   // company, and the invoicing-only role opens only its own pages.
@@ -464,9 +476,9 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     const backToClients = area.id === 'byra' && !cockpitMode
     return {
       id: area.id,
-      // The area's name, shown under the icon. One source: the sidebar's heading reads the same key.
+      // The area's name, shown beside the icon. One source: the sidebar's heading reads the same key.
       label: tNav(area.labelKey as never),
-      icon: <AreaIcon className="h-5 w-5" />,
+      icon: <AreaIcon className="h-4 w-4 flex-shrink-0" />,
       href: areaLanding(area),
       active: area.id === activeAreaId,
       // The name says "Byrå"; the tooltip says where the button leads.
@@ -488,8 +500,6 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
       <div className="md:flex md:min-h-0 md:flex-1">
         <ShellRail
           ariaLabel={tNav('main_navigation')}
-          creates={railCreates}
-          createLabel={tNav('v3_create')}
           searchLabel={tNav('v3_search')}
           onSearch={openCommandPalette}
           groups={railGroups}
@@ -585,7 +595,8 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                   // A tap on the tab of the page already showing, scrolled
                   // down: back to the top (the phone tab-bar convention)
                   // instead of a refresh that changes nothing visible. At the
-                  // top, NavLink refreshes and the tab dims while it runs.
+                  // top, NavLink refreshes and the tab dims while it runs, as
+                  // any tab does while the page it leads to loads.
                   if (window.scrollY < 8) return
                   if (!isCurrentPageHref(item.href, window.location.pathname, window.location.search)) return
                   e.preventDefault()
@@ -595,7 +606,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                 className={cn(
                   'relative flex flex-col items-center justify-center flex-1 min-w-0 h-full text-xs',
                   enabled
-                    ? cn('transition-[color,opacity] duration-150 data-[refreshing]:opacity-50', item.active ? 'text-strong' : 'text-muted-foreground')
+                    ? cn(NAV_LINK_BUSY_CLASS, item.active ? 'text-strong' : 'text-muted-foreground')
                     : 'text-muted-foreground',
                 )}
               >
@@ -703,6 +714,37 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                   <div className="mx-3 mt-1.5 h-px bg-border/30" />
                 </div>
               )}
+              {/* Favoriter: the sidebar's group, first in the sheet, so a
+                  pinned page is two taps away on a phone too. Without a
+                  favourite there is no group. */}
+              {favoriteItems.length > 0 && (
+                <nav aria-label={tNav('v3_favorites')} className="mb-1.5">
+                  <div className="flex items-center gap-3 mb-1.5 px-3">
+                    <span className="text-xs font-semibold text-muted-foreground">{tNav('v3_favorites')}</span>
+                    <div className="flex-1 h-px bg-border/30" />
+                  </div>
+                  <div className="space-y-0.5">
+                    {favoriteItems.map((item) => {
+                      const active = isActive(item.href)
+                      return (
+                        <PhoneNavRow
+                          key={item.href}
+                          enabled
+                          href={item.href}
+                          onClick={closeMobileMenu}
+                          aria-current={active ? 'page' : undefined}
+                          className={sheetRowClass(true, active)}
+                        >
+                          {renderNavIcon(item, cn('h-[18px] w-[18px] flex-shrink-0', active ? 'text-strong' : 'text-muted-foreground'))}
+                          <span className="text-sm flex-1">{tNav(item.labelKey as never)}</span>
+                          <SheetRowEnd tag={rowTag(item)} badge={badgeFor(item.href)} />
+                        </PhoneNavRow>
+                      )
+                    })}
+                  </div>
+                  <div className="mx-3 mt-1.5 h-px bg-border/30" />
+                </nav>
+              )}
               {/* Every area and its menu ("Mer" lists them all): an area
                   folds open to its rows, the one the user is in first. */}
               <div className="space-y-0.5">
@@ -738,8 +780,6 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                             {[...areaItems(area), ...(createPage ? [createPage] : [])].map((item) => {
                               const active = isActive(item.href) || (item === createPage && current && pathname === hrefPath(item.href))
                               const enabled = isItemEnabled(item.href) && !item.comingSoon
-                              const badge = badgeFor(item.href)
-                              const tag = rowTag(item)
                               return (
                                 <PhoneNavRow
                                   key={item.href}
@@ -750,15 +790,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                                   className={sheetRowClass(enabled, active)}
                                 >
                                   <span className="text-sm flex-1">{tNav(item.labelKey as never)}</span>
-                                  {tag ? (
-                                    <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">{tag}</span>
-                                  ) : (
-                                    badge !== null && (
-                                      <span data-ph-mask className="text-[12px] tabular-nums text-muted-foreground">
-                                        {badge > 99 ? '99+' : badge}
-                                      </span>
-                                    )
-                                  )}
+                                  <SheetRowEnd tag={rowTag(item)} badge={badgeFor(item.href)} />
                                 </PhoneNavRow>
                               )
                             })}

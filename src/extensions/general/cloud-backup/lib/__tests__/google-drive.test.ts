@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   DriveFileGoneError,
   ensureFolder,
@@ -8,6 +8,20 @@ import {
   uploadFile,
 } from '../google-drive'
 import { CloudScopeMissingError, type FileBytes } from '../cloud-provider'
+import { ExecutionBudgetExceeded, withExecutionDeadline } from '@/lib/http/execution-budget'
+
+const UNTIL_DEADLINE_MS = 1000
+
+/**
+ * A request nobody answers, on a faked clock: time runs on to the deadline,
+ * and the request ends only when its signal aborts it, as fetch does.
+ */
+function neverAnswers(_input: unknown, init?: RequestInit): Promise<Response> {
+  return new Promise((_, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true })
+    vi.advanceTimersByTime(UNTIL_DEADLINE_MS)
+  })
+}
 
 beforeEach(() => {
   vi.restoreAllMocks()
@@ -364,6 +378,38 @@ describe('updateFile (resumable, in place)', () => {
     await expect(
       updateFile('at', 'gone-id', fileOf(new Uint8Array([1]).buffer))
     ).rejects.toBeInstanceOf(DriveFileGoneError)
+  })
+})
+
+describe('a Drive call that never answers, under an execution deadline', () => {
+  // The clock stands still until the request has been made (neverAnswers). On
+  // the real clock a slow moment could pass the deadline before that.
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('is given up when the deadline passes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(neverAnswers)
+    await expect(
+      withExecutionDeadline(Date.now() + UNTIL_DEADLINE_MS, 'test', () => getFileMeta('at', 'folder-1'))
+    ).rejects.toBeInstanceOf(ExecutionBudgetExceeded)
+  })
+
+  it('ends a chunk upload at the deadline instead of retrying it', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(null, { status: 200, headers: { location: 'https://upload.test/session' } }))
+      .mockImplementation(neverAnswers)
+    await expect(
+      withExecutionDeadline(Date.now() + UNTIL_DEADLINE_MS, 'test', () =>
+        uploadFile('at', 'folder-1', 'Arkiv 2024.zip', fileOf(new ArrayBuffer(8)))
+      )
+    ).rejects.toBeInstanceOf(ExecutionBudgetExceeded)
+    // The session start and the one chunk request the deadline ended.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
 

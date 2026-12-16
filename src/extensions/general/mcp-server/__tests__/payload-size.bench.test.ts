@@ -804,6 +804,73 @@ describe('tools/list payload size guard', () => {
     //     vat_box on create_account and update_account, on_existing_year on
     //     import_sie), which a connector directory review requires: +29.
     //     Measured 66 882 (main 67 575 with `effect`). Ceiling unchanged.
+    //   * 2026-12-04: amount_only on gnubok_update_invoice's lines (the row
+    //     prints its description and amount only), paid for on the same
+    //     tool's lines: shorter article_id and line_type descriptions.
+    //     gnubok_create_invoice accepts the field without listing it, like
+    //     its deduction and accrual fields. Ceiling unchanged.
+    //   * 2026-12-07: document_id and mismatch_reason on
+    //     gnubok_categorize_transaction (one proposal pins the underlag and
+    //     books the row), bare and named in the description, paid for on the
+    //     same tool: the description's account_override sentence (its own
+    //     parameter says it) and the notes example (in examples) go.
+    //     Measured 67 543 (main 67 535). Ceiling unchanged.
+    //   * 2026-12-07: _meta["accounted/money_destination"] on the tools whose
+    //     inputs change where money goes (../money-destination.ts), five of
+    //     them listed. Wire data on existing tools, paid for on three of
+    //     them: gnubok_create_supplier's field descriptions (their patterns
+    //     carry the formats) and the approve sentence of the two employee
+    //     tools (_meta.approve_tool carries it). Measured 67 532 (main
+    //     67 548). Ceiling unchanged.
+    //   * 2026-12-10: ap_credit in the settlement_side enum of
+    //     gnubok_find_voucher_candidates_for_supplier_invoice (an invoice
+    //     below zero settles on the 244x credit), paid for in the
+    //     description of gnubok_link_supplier_invoice_to_voucher. Measured
+    //     67 555 (main 67 556). Ceiling unchanged.
+    //   * 2026-12-10: pension_premiums (NE R38) on
+    //     gnubok_preview_ef_declaration, bare and named in the description,
+    //     paid for on the same tool: "Read-only" (the annotations say it),
+    //     a shorter category note and periodiseringsfond note. Measured
+    //     67 556 (main 67 555). Ceiling unchanged.
+    //   * 2026-12-10: the amount of both link-to-voucher tools says to leave
+    //     it out on a whole_remainder candidate, paid for on the same two
+    //     tools: shorter journal_entry_id and notes descriptions and the
+    //     invoice tool's opening clause. Measured 67 552 (main 67 556).
+    //     Ceiling unchanged.
+    //   * 2026-12-11: employee_number (anställningsnummer) on
+    //     gnubok_list_employees, gnubok_create_employee and
+    //     gnubok_update_employee, bare (the name says it; v1's docs carry
+    //     the rules), paid for on the same tools: the field lists in the
+    //     create and update descriptions (their schemas list them), and a
+    //     shorter masking note and active_only description on the list.
+    //     Measured 67 548 (main 67 556). Ceiling unchanged.
+    //   * 2026-12-12: gnubok_feedback says what a report sets off (a support
+    //     case for the company, answered by e-mail to the person) and takes
+    //     the person's yes as a required input (user_approved, bare: the
+    //     description names it), paid for on the same tool: the descriptions
+    //     of suggestion, tool_name and skill_slug (their names say it), a
+    //     shorter context and upvote description, and the rate limit, which
+    //     the server instructions and the briefing state. Measured 67 547
+    //     (main 67 547). Ceiling unchanged.
+    //   * 2026-12-13: regional_support on gnubok_create_employee and
+    //     gnubok_update_employee (bare on the update), paid for on the same
+    //     tools and gnubok_list_employees: a shorter Växa-stöd note, jämkning
+    //     note, list description, dimensions and workdays notes. Measured
+    //     67 557 (main 67 557). Ceiling unchanged.
+    //   * 2026-12-13: semestertillagg_rate on gnubok_create_employee and
+    //     gnubok_update_employee (bare on the update), paid for on the same
+    //     two tools (shorter schedule, personnummer, tax, Växa-stöd and
+    //     is_active notes). The workplace fields are accepted without being
+    //     listed (undeclaredArgs). Measured 67 554 (main 67 557). Ceiling
+    //     unchanged.
+    //   * 2026-12-14: representation_participants and
+    //     representation_vat_breakdown on gnubok_categorize_transaction (the
+    //     server books the deductible moms of a representation meal), paid
+    //     for on the same tool: bare transaction_id and category (their names
+    //     say it) and shorter vat_amount, account_override, notes,
+    //     allow_duplicate and proposal_id descriptions; the rules live in the
+    //     bookkeep workflow and the agent prompts. Measured 67 554 (main
+    //     67 553). Ceiling unchanged.
     expect(approxTokens).toBeLessThan(FULL_CATALOG_CEILING)
   })
 
@@ -1053,6 +1120,42 @@ describe('tools/list payload size guard', () => {
     // bare, with the four page fields in its output schema and one clause in
     // its description. Wire data on an existing tool. Measured 62 529 (full
     // catalog 66 938; main 62 472 and 66 881). Ceiling unchanged.
+    // 2026-12-07: document_id and mismatch_reason on
+    // gnubok_categorize_transaction, paid for on the same tool (see the full
+    // catalog case). Measured 63 134 (main 63 126). Ceiling unchanged.
+    // 2026-12-07: the money-destination mark on five listed tools, paid for
+    // on three of them (see the full catalog case). Measured 63 124 (main
+    // 63 140). Ceiling unchanged.
+    // 2026-12-08: a link of bank rows in one other currency on
+    // gnubok_bulk_book_transactions, paid for in its own description.
+    // Measured 63 134. Ceiling unchanged.
+    // 2026-12-10: ap_credit in a settlement_side enum, paid for in the
+    // description of gnubok_link_supplier_invoice_to_voucher (see the full
+    // catalog case). Measured 63 146 (main 63 147). Ceiling unchanged.
+    // 2026-12-10: pension_premiums on gnubok_preview_ef_declaration, paid
+    // for on the same tool (see the full catalog case). Measured 63 148
+    // (main 63 146). Ceiling unchanged.
+    // 2026-12-10: leave out amount on a whole_remainder candidate, on both
+    // link-to-voucher tools, paid for on the same tools (see the full
+    // catalog case). Measured 63 143 (main 63 148). Ceiling unchanged.
+    // 2026-12-11: gnubok_bulk_book_transactions says it refuses transfers
+    // between own accounts, paid for in the same description. Measured
+    // 63 145. Ceiling unchanged.
+    // 2026-12-11: employee_number on the three employee tools, paid for on
+    // the same tools (see the full catalog case). Measured 63 139 (main
+    // 63 147). Ceiling unchanged.
+    // 2026-12-12: gnubok_feedback says what a report sets off and takes the
+    // person's yes (user_approved), paid for on the same tool (see the full
+    // catalog case). Measured 63 138 (main 63 138). Ceiling unchanged.
+    // 2026-12-13: regional_support on the two employee tools, paid for on the
+    // same tools (see the full catalog case). Measured 63 149 (main 63 149).
+    // Ceiling unchanged.
+    // 2026-12-13: AUD in gnubok_create_invoice's currency enum, paid for in
+    // the same tool's dimensions and due_date descriptions. Measured 63 148
+    // (main 63 149). Ceiling unchanged.
+    // 2026-12-13: semestertillagg_rate on the two employee tools, paid for on
+    // the same tools (see the full catalog case). Measured 63 146 against a
+    // main of 63 149, before the AUD change. Ceiling unchanged.
     expect(simple).toBeLessThan(SIMPLE_CATALOG_CEILING)
   })
 

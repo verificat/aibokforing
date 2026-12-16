@@ -129,6 +129,29 @@ describe('categorizeTransaction: dry run', () => {
     expect(payloads('fiscal_periods', 'upsert')).toEqual([])
   })
 
+  // Leasing or hiring a personbil: half the moms is ingående moms, the rest a
+  // cost (ML 2023:200 13 kap. 22 §), also when the underlag's moms replaces
+  // the rate's.
+  it.each([
+    ['the rate\'s moms', {}, 125, 1125],
+    ['the underlag\'s moms', { vat_amount: 240 }, 120, 1130],
+  ])('books half of %s on a Billeasing row and the rest on 5615', async (_case, extra, inputVat, cost) => {
+    const { supabase } = ledger()
+
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, {
+      is_business: true,
+      template_id: 'vehicle_leasing',
+      ...extra,
+    }, { ...live, dryRun: true })
+
+    expect(outcome.ok && outcome.dryRun).toBe(true)
+    if (!outcome.ok || !outcome.dryRun) return
+    const lines = outcome.preview.lines
+    expect(lines).toContainEqual(expect.objectContaining({ account_number: '2641', debit_amount: inputVat }))
+    expect(lines).toContainEqual(expect.objectContaining({ account_number: '5615', debit_amount: cost }))
+    expect(lines).toContainEqual(expect.objectContaining({ account_number: '1930', credit_amount: 1250 }))
+  })
+
   // crm#1962: the preview shows the document the row holds; it says whether
   // that document's total is the row's sum.
   it.each([
@@ -151,6 +174,26 @@ describe('categorizeTransaction: dry run', () => {
     expect(outcome.ok && outcome.dryRun).toBe(true)
     if (!outcome.ok || !outcome.dryRun) return
     expect(outcome.preview.underlag).toMatchObject({ document_id: 'doc-1', matches_row_amount: matches })
+  })
+
+  // An agent's categorize with document_id: the approval pins that document
+  // before it books, so the preview reads it as the row's underlag.
+  it('reads the document the approval pins first as the row\'s underlag', async () => {
+    const { supabase, findCall } = ledger({
+      transactions: { data: row({ document_id: null }), error: null },
+      document_attachments: { data: { id: 'doc-2', extracted_data: { totals: { total: 1250 }, invoice: { currency: 'SEK' } } }, error: null },
+    })
+
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, business, {
+      ...live,
+      dryRun: true,
+      pinDocumentId: 'doc-2',
+    })
+
+    expect(outcome.ok && outcome.dryRun).toBe(true)
+    if (!outcome.ok || !outcome.dryRun) return
+    expect(outcome.preview.underlag).toMatchObject({ document_id: 'doc-2', total: 1250, matches_row_amount: true })
+    expect(findCall('document_attachments', 'eq')).toEqual(['id', 'doc-2'])
   })
 
   it('refuses a Stripe feed row on a day the ledger already covers, in the dry run too, naming the day and what holds it', async () => {
@@ -1294,8 +1337,8 @@ describe('categorizeTransaction: the decision record', () => {
     vi.mocked(detectBookingDuplicate).mockResolvedValue(null)
   })
 
-  it('hands the row\'s provider identity to the duplicate guard (crm#1271)', async () => {
-    const stripeRow = { external_id: 'stripe_acct_A_txn_1_fee', import_source: 'stripe', bank_connection_id: null }
+  it('hands the row\'s provider identity and bank balance to the duplicate guard (crm#1271)', async () => {
+    const stripeRow = { external_id: 'stripe_acct_A_txn_1_fee', import_source: 'stripe', bank_connection_id: null, balance_after: 10_000 }
     const { supabase } = ledger({
       transactions: [{ data: row(stripeRow), error: null }, { data: [row({ ...stripeRow, journal_entry_id: 'je-1' })], error: null }],
     })

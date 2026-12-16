@@ -30,6 +30,8 @@ import {
   type StructuredErrorRemediation,
 } from './structured-errors'
 import { bankRowAlreadyBookedMessages } from './match-si-tx-already-booked'
+import { agiIncompleteDataMessages } from '@/lib/salary/agi/missing-company-data'
+import { peppolRefusalMessages } from '@/lib/invoices/peppol-refusal-code'
 import {
   AccountsNotInChartError,
   AccruedCostPeriodInvalidError,
@@ -38,6 +40,8 @@ import {
   AccruedIncomePeriodLockedError,
   DeferralPeriodPastError,
   deferralPeriodPastDetails,
+  monthlyRevaluationHalfStandsDetails,
+  monthlyRevaluationStornoRefusedDetails,
   BookkeepingDatabaseError,
   CannotCancelNonDraftError,
   CannotEditNonDraftError,
@@ -52,10 +56,20 @@ import {
   ImportVatWithoutBaseError,
   CorrectionBankAccountChangedError,
   DepreciationCorrectionOwnFlowError,
+  K3TransitionCorrectionOwnFlowError,
   OpeningBalanceCorrectionOwnFlowError,
   SalaryRunCorrectionOwnFlowError,
   MigratedDeductionHeldByRequestError,
   ReversalHookMissingError,
+  SupplierInvoiceRegistrationHasPaymentsError,
+  SupplierInvoiceRegistrationCreditedError,
+  IssuedInvoiceStornoError,
+  WithdrawnInvoiceStornoError,
+  BookedSalaryRunStornoError,
+  RegisteredExpenseClaimStornoError,
+  PaidExpenseClaimStornoError,
+  CutoffCarryReversalDateError,
+  KontantmetodCarryHasSettlementsError,
   FiscalPeriodNotFoundError,
   InvalidMappingResultError,
   JournalEntryNotBalancedError,
@@ -72,6 +86,10 @@ import {
   TransactionLinesNotBalancedError,
   UnattendedCommitLimitExceededError,
   AccrualDraftPostedByScheduleError,
+  MonthlyRevaluationCorrectionRefusedError,
+  MonthlyRevaluationPostedInPairError,
+  MonthlyRevaluationHalfStandsError,
+  MonthlyRevaluationStornoRefusedError,
   BookingReviewRequiredError,
   BookingReviewLimitError,
   isBookkeepingError,
@@ -375,6 +393,9 @@ export function classifyError(error: unknown): ErrorClassification {
   const transient = isTransientFailure(error, message)
 
   if (isPostgresError(error)) {
+    // A refusal one of our triggers names in its HINT: the code it answers.
+    const hinted = hintedRefusalCode(error)
+    if (hinted) return { code: hinted, details: { pgCode: error.code }, transient: false }
     // Application conflicts use PT409 so PostgREST does not retry them as
     // serialization failures. A serialization failure or a statement timeout
     // is the opposite: the same statement may succeed on retry.
@@ -407,8 +428,11 @@ export function classifyError(error: unknown): ErrorClassification {
 
   const code = extractCode(error)
   if (code) {
+    // An operation's refusal that brought both its sentences (OperationError).
+    const messageEn = (error as { messageEn?: unknown }).messageEn
     return {
       code,
+      ...(typeof messageEn === 'string' && messageEn ? { message_sv: message, message_en: messageEn } : {}),
       ...(code === 'VALIDATION_ERROR' ? { details: thrownIssues(error) } : {}),
       ...(remediation ? { remediation } : {}),
       transient,
@@ -478,10 +502,17 @@ export function getStructuredError(
     }
   }
 
+  // A refused AGI thrown with its details (the MCP staging door) is worded
+  // from them, as buildResponse words the REST envelope.
+  const agiIncomplete =
+    code === 'AGI_INCOMPLETE_DATA' && !classified.authored
+      ? agiIncompleteDataMessages((error as { details?: unknown } | null)?.details)
+      : null
+
   return {
     code,
-    message_sv,
-    message_en,
+    message_sv: agiIncomplete?.message_sv ?? message_sv,
+    message_en: agiIncomplete?.message_en ?? message_en,
     ...(remediation ? { remediation } : {}),
     // Registry declaration wins; otherwise the transient inference decides.
     // Always explicit: agents must never have to distinguish absent from false.
@@ -587,6 +618,27 @@ function isPostgresError(err: unknown): err is { code: string; message: string }
   )
 }
 
+/**
+ * The refusals our own triggers raise with a HINT that names them (RAISE ...
+ * USING HINT), by that hint: the registry code each one answers at every door
+ * instead of a bare 23514. Migration 20261213235400:
+ *   - expense_claim_in_bank_payment: a claim a bank payment holds is deleted,
+ *     changed or put on a payslip (expense_claim_bank_payment_hold,
+ *     salary_line_items_bank_payment_hold).
+ *   - expense_payout_claim_gone: an utlägg payment is approved or signed after
+ *     one of its claims was removed or paid (freeze_expense_payout_payment_order).
+ */
+const HINTED_REFUSALS: Readonly<Record<string, string>> = {
+  expense_claim_in_bank_payment: 'EXPENSE_CLAIM_IN_BANK_PAYMENT',
+  expense_payout_claim_gone: 'EXPENSE_BANK_PAYMENT_CLAIM_GONE',
+}
+
+/** The registry code of a refusal one of our triggers named in its HINT, or null. */
+export function hintedRefusalCode(error: unknown): string | null {
+  const hint = typeof error === 'object' && error !== null ? (error as { hint?: unknown }).hint : undefined
+  return typeof hint === 'string' ? (HINTED_REFUSALS[hint] ?? null) : null
+}
+
 export function isIgnoredTransactionJournalConstraint(error: unknown): boolean {
   return (
     isPostgresError(error) &&
@@ -669,9 +721,10 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
       details: { totalDebit: err.totalDebit, totalCredit: err.totalCredit, kind: err.kind },
     }
   }
-  // Both malformed-line errors. Without an arm here they fall through to the
-  // INTERNAL_ERROR default below and a caller-side mistake surfaces as a 500
-  // on /api/v1; the negative-amount arm was missing for the same reason.
+  // Both malformed-line errors. Without an arm here they fell through to the
+  // INTERNAL_ERROR default this function ended in, and a caller-side mistake
+  // surfaced as a 500 on /api/v1; the negative-amount arm was missing for the
+  // same reason.
   if (
     err instanceof JournalLineNegativeAmountError ||
     err instanceof JournalLineBothSidesNonZeroError
@@ -723,6 +776,36 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
   if (err instanceof ReversalHookMissingError) {
     return { code: err.code, details: { sourceType: err.sourceType } }
   }
+  // The storno a register refuses before anything is written
+  // (lib/composition/reversal-hooks.ts), with the record the registry's next
+  // step names. Without these arms the refusals fell through to the
+  // INTERNAL_ERROR default this function ended in: a 500 that said neither
+  // why the storno was refused nor what to do instead.
+  if (
+    err instanceof SupplierInvoiceRegistrationHasPaymentsError ||
+    err instanceof SupplierInvoiceRegistrationCreditedError
+  ) {
+    return { code: err.code, details: { supplierInvoiceId: err.supplierInvoiceId } }
+  }
+  if (err instanceof IssuedInvoiceStornoError) {
+    return { code: err.code, details: { invoiceId: err.invoiceId } }
+  }
+  if (err instanceof WithdrawnInvoiceStornoError) {
+    return { code: err.code, details: { invoiceId: err.invoiceId, invoiceStatus: err.invoiceStatus } }
+  }
+  if (err instanceof BookedSalaryRunStornoError) {
+    return { code: err.code, details: { salaryRunId: err.salaryRunId } }
+  }
+  if (err instanceof RegisteredExpenseClaimStornoError || err instanceof PaidExpenseClaimStornoError) {
+    return { code: err.code, details: { expenseClaimId: err.expenseClaimId } }
+  }
+  // The same for a kontantmetod year-end carry (kontantmetod-carry-guard.ts).
+  if (err instanceof CutoffCarryReversalDateError) {
+    return { code: err.code, details: { carryDate: err.carryDate, reversalDate: err.reversalDate } }
+  }
+  if (err instanceof KontantmetodCarryHasSettlementsError) {
+    return { code: err.code, details: { invoiceId: err.invoiceId } }
+  }
   if (err instanceof CurrencyRevaluationAlreadyExistsError) return { code: err.code }
   if (err instanceof InvalidMappingResultError) {
     return {
@@ -758,6 +841,15 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
   if (err instanceof AccrualDraftPostedByScheduleError) {
     return { code: err.code, ...(err.journalEntryId ? { details: { journal_entry_id: err.journalEntryId } } : {}) }
   }
+  if (err instanceof MonthlyRevaluationPostedInPairError || err instanceof MonthlyRevaluationCorrectionRefusedError) {
+    return { code: err.code, details: { journal_entry_id: err.journalEntryId } }
+  }
+  if (err instanceof MonthlyRevaluationStornoRefusedError) {
+    return { code: err.code, details: monthlyRevaluationStornoRefusedDetails(err) }
+  }
+  if (err instanceof MonthlyRevaluationHalfStandsError) {
+    return { code: err.code, details: monthlyRevaluationHalfStandsDetails(err) }
+  }
   if (err instanceof BookingReviewLimitError) {
     return { code: err.code, details: { amount_sek: err.amountSek, limit_sek: err.limitSek } }
   }
@@ -789,6 +881,9 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
   if (err instanceof DepreciationCorrectionOwnFlowError) {
     return { code: err.code, details: { assetId: err.assetId } }
   }
+  if (err instanceof K3TransitionCorrectionOwnFlowError) {
+    return { code: err.code, details: { journal_entry_id: err.journalEntryId } }
+  }
   // Without this arm a required-dimension refusal (account_dimension_rules)
   // fell through to the INTERNAL_ERROR default: a 500 that never said which
   // account needs which dimension, so the user could not fix the tag.
@@ -819,7 +914,14 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
   if (err instanceof BookkeepingDatabaseError) {
     return { code: err.code, details: { operation: err.operation, ...(err.pgCode ? { pgCode: err.pgCode } : {}) } }
   }
-  return { code: 'INTERNAL_ERROR' }
+  // A typed bookkeeping error answers as itself. The arms above add what a
+  // class carries beside its code; one that carries nothing
+  // (CutoffCarryCorrectionRefusedError), or that joins isBookkeepingError
+  // before it has an arm, still answers its own code here, and with it the
+  // registry's status and sentence. This used to be INTERNAL_ERROR for any
+  // class without an arm, although the guard had just named it a refusal.
+  const own = isBookkeepingError(err) ? (err as { code?: unknown }).code : undefined
+  return { code: typeof own === 'string' ? own : 'INTERNAL_ERROR' }
 }
 
 function buildResponse(
@@ -873,6 +975,22 @@ function buildResponse(
   if (alreadyBooked) {
     body.error.message = alreadyBooked.message_sv
     body.error.message_en = alreadyBooked.message_en
+  }
+  // A refused AGI names only what it lacks (details.missing_fields, or the
+  // generator's own sentence), not every field an AGI could lack.
+  const agiIncomplete = !authoredMessage && code === 'AGI_INCOMPLETE_DATA' ? agiIncompleteDataMessages(details) : null
+  if (agiIncomplete) {
+    body.error.message = agiIncomplete.message_sv
+    body.error.message_en = agiIncomplete.message_en
+  }
+  // A refused Peppol registration says what the access point refused
+  // (details.code, e.g. the id is published with another operator) and what
+  // to do, the same sentence the settings page shows under the switch, not
+  // the verdict's "contact support".
+  const peppolRefusal = !authoredMessage ? peppolRefusalMessages(code, details) : null
+  if (peppolRefusal) {
+    body.error.message = peppolRefusal.message_sv
+    body.error.message_en = peppolRefusal.message_en
   }
   const res = NextResponse.json(body, { status: entry.httpStatus })
   if (requestId) res.headers.set('X-Request-Id', requestId)

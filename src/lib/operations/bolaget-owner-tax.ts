@@ -17,12 +17,16 @@ import { saneIsoDateSchema } from '@/lib/invariants/zod'
 import { bolagetGate } from '@/lib/bolaget/gate'
 import { loadK10Year, saveK10Inputs, type K10OwnerInputs, type K10YearView } from '@/lib/bolaget/owner-tax/k10'
 import { K10_LINE_KEYS } from '@/lib/bolaget/owner-tax/k10-math'
-import { loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { ku20StatusForMember, loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { requireCompanyAdmin } from './access'
 import { createOwnerLoan, setLoanInterest, updateOwnerLoan } from '@/lib/bolaget/owner-tax/loans'
 import { loadOwnerLoansView } from '@/lib/bolaget/owner-tax/loans-view'
 import { K10InputsBody, LoanInterestBody, OwnerLoanCreateBody, OwnerLoanUpdateBody } from '@/lib/bolaget/owner-tax/schemas'
+import { KuWithdrawalOut } from '@/lib/bolaget/capital/schemas'
+import { kuWithdrawalsForApi } from '@/lib/bolaget/capital/ku-file-identifiers'
 import { DEFAULT_LOAN_ACCOUNTS, LOAN_DIRECTIONS, LOAN_EXCEPTIONS, LOAN_KINDS, LOAN_RELATIONS, LOAN_STATUSES } from '@/lib/bolaget/owner-tax/types'
 import { defineOperation, type OperationContext, type OperationOutcome } from './types'
+import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -78,6 +82,23 @@ const K10ResultOut = z.object({
   saved_space_carried_forward: z.number(),
 })
 
+const K10BlankettOut = z
+  .object({
+    blankett: z.string().describe('The blankettblock, e.g. K10-2026P4.'),
+    edition: z.string().describe('Skatteverket\'s field-name table the fields follow (SKV 269).'),
+    filoverforing_opens: z.string().describe('The day Skatteverket\'s Filöverföring takes the blankettblock\'s period (2027-01-07 for 2026P4).'),
+    fields: z.array(
+      z.object({
+        point: z.string().nullable().describe('The point on the blankett (1.1); null for the fields above section A.'),
+        code: z.string().describe('The fältkod.'),
+        label_sv: z.string(),
+        value: z.number().int().describe('Hela kronor (öre dropped), or a number of shares for 4531 and 4532.'),
+      }),
+    ),
+    owner_completes_sv: z.array(z.string()).describe('What the owner fills in on the blankett: the books do not hold it.'),
+  })
+  .describe('The result laid out as blankett K10 in hela kronor, the fields the dashboard\'s K10 SRU file holds (with the company\'s organisationsnummer, 4530). Section B is left out when there is no dividend. Null without a result, or for an inkomstår whose K10 Skatteverket has not published.')
+
 const K10YearOut = z.object({
   income_year: z.number().int(),
   supported: z.boolean(),
@@ -110,6 +131,7 @@ const K10YearOut = z.object({
         .describe('Kvalificerade andelar (IL 57:4): the owner\'s answer, or counted as qualified from cash pay the year before; value null while unknown.'),
       cost_basis: z.object({ register_amount: z.number(), contributions_amount: z.number(), amount: z.number(), complete: z.boolean(), gaps_sv: z.array(z.string()) }),
       result: K10ResultOut.nullable().describe('Null when the shares are not kvalificerade: no K10.'),
+      blankett: K10BlankettOut.nullable(),
       warnings: z.array(WARNING),
     }),
   ),
@@ -161,6 +183,7 @@ function k10ForDoors(view: K10YearView) {
       qualified: o.qualified,
       cost_basis: { register_amount: o.cost_basis.register_amount, contributions_amount: o.cost_basis.contributions_amount, amount: o.cost_basis.amount, complete: o.cost_basis.complete, gaps_sv: o.cost_basis.gaps_sv },
       result: o.result,
+      blankett: o.blankett,
       warnings: o.warnings,
     })),
     unlinked_dividend_payouts: view.unlinked_dividend_payouts,
@@ -243,6 +266,9 @@ const Ku20StatusOut = z.object({
       reason: z.enum(['personnummer_missing']).nullable(),
     }),
   ),
+  withdrawals: z
+    .array(KuWithdrawalOut)
+    .describe('Kontrolluppgifter an earlier downloaded KU20 file carried that the register no longer gives: the next file withdraws each with a borttag (field 205), unless an owner or administrator said that file was never filed.'),
   legal_person_interest: z.number(),
   contact: z.object({ name: z.string().nullable(), phone: z.string().nullable(), email: z.string().nullable() }),
   blockers: z.array(z.object({ code: z.string(), message_sv: z.string(), party_id: z.string().optional() })),
@@ -261,7 +287,7 @@ export const k10Get = defineOperation({
   docs: {
     summary: 'Read the K10 underlag per delägare for an inkomstår: gränsbelopp, lönebaserat utrymme, dividend and sparat utdelningsutrymme.',
     description:
-      'For every natural-person holder: shares at the start of the year (aktiebok), the grundbelopp (4 IBB split per share, one per owner in all: split by the holdings when the owner has kvalificerade andelar in other fåmansföretag), the lönebaserat utrymme from the payroll\'s cash pay the year before (50 % of the owner\'s share above 8 IBB, for makar on both their shares together and split per share, at most 50 times their own and närståendes pay), interest on the omkostnadsbelopp above 100 000 kr, the dividend received, and what is carried forward. Each line names its source. The 3:12 rules after SFS 2025:1361; inkomstår 2026 onward.',
+      'For every natural-person holder: shares at the start of the year (aktiebok), the grundbelopp (4 IBB split per share, one per owner in all: split by the holdings when the owner has kvalificerade andelar in other fåmansföretag), the lönebaserat utrymme from the payroll\'s cash pay the year before (50 % of the owner\'s share above 8 IBB, for makar on both their shares together and split per share, at most 50 times the highest cash pay of the owner or a närstående, one person\'s and not the sum), interest on the omkostnadsbelopp above 100 000 kr, the dividend received, and what is carried forward. Each line names its source. The 3:12 rules after SFS 2025:1361; inkomstår 2026 onward.',
     useWhen: 'An owner asks how much dividend is taxed at 20 %, or prepares K10.',
     doNotUseFor: 'Deciding a dividend (POST /dividends) or the company\'s own tax (INK2).',
     pitfalls: [
@@ -270,6 +296,8 @@ export const k10Get = defineOperation({
       'unlinked_dividend_payouts: a dividend booked on 2898 without the dividend register counts 0 kr for every owner until its recipients are entered.',
       'applies false: the aktiebok holds no shares at the start of the year, or the company is not a fåmansföretag (confirmed under KU31, or as the aktiebok suggests): owners is empty.',
       'result null: the owner answered that the shares are not kvalificerade andelar (IL 57:4).',
+      'The takbelopp (90 IBB) is shared by the owner and the närstående in the same närståendekrets, per company and year (IL 57:20 a); each underlag gives its owner the whole of it. K10_SERVICE_CEILING_SHARED: makar who both take dividend in tjänst together pass it.',
+      'K10_REPAYMENT_NOT_INCLUDED: a minskning av aktiekapitalet för återbetalning registered in the year is not in the underlag yet.',
     ],
     example: { response: { data: { income_year: 2026, supported: true, owners: [{ party_id: '9c1e…', name: 'Anna Ek', result: { total_limit: 750000, saved_space_carried_forward: 650000 } }] }, meta: META } },
   },
@@ -329,7 +357,7 @@ export const ku20StatusGet = defineOperation({
     useWhen: 'Before 31 January, to see whether KU20 for last year can be filed.',
     doNotUseFor: 'Getting the file: there is no machine door for it. KU31 (GET /ku31/{year}) for dividends.',
     pitfalls: ['KU20_NO_RECIPIENTS: enter the year\'s interest per loan first (POST /owner-loans/{id}/interest).'],
-    example: { response: { data: { income_year: 2026, deadline: '2027-01-31', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
+    example: { response: { data: { income_year: 2026, deadline: '2027-02-01', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
   },
   input: z.object({ income_year: YEAR.describe('The inkomstår, e.g. 2026.') }),
   output: Ku20StatusOut,
@@ -342,7 +370,13 @@ export const ku20StatusGet = defineOperation({
     visibility: 'search',
     keywords: ['ku20', 'kontrolluppgift ränta', 'ränta aktieägarlån', 'ränteinkomst', 'kontrolluppgifter'],
   },
-  run: (ctx, input) => gated(ctx, async () => ({ ok: true, data: await loadKu20Status(ctx, input.income_year) })),
+  run: (ctx, input) =>
+    gated(ctx, async () => {
+      const full = await loadKu20Status(ctx, input.income_year)
+      // Where a recipient lives goes to an owner or admin only, as on the page.
+      const status = (await requireCompanyAdmin(ctx, '')) ? ku20StatusForMember(full) : full
+      return { ok: true, data: { ...status, withdrawals: kuWithdrawalsForApi(status.withdrawals) } }
+    }),
 })
 
 // ── Writes ───────────────────────────────────────────────────────────
@@ -378,7 +412,7 @@ export const k10InputsSet = defineOperation({
     description: 'Stage an owner\'s K10 figures for an inkomstår that the books do not hold: sparat utdelningsutrymme, omkostnadsbelopp, a löneunderlag or own pay override, holdings in other fåmansföretag (the grundbelopp split), the spouse among the delägare, whether the shares are kvalificerade.',
     visibility: 'search',
     keywords: ['k10', 'sparat utdelningsutrymme', 'omkostnadsbelopp', 'löneunderlag', 'gränsbelopp'],
-    stage: { pendingType: 'set_k10_owner_inputs', title: (input) => `K10-underlag ${typeof input.income_year === 'number' ? input.income_year : ''}`.trim() },
+    stage: { pendingType: 'set_k10_owner_inputs', title: (input) => mapTitleText(stagedTitle('set_k10_owner_inputs')`K10-underlag ${typeof input.income_year === 'number' ? input.income_year : ''}`, (text) => text.trim()) },
   },
   run: (ctx, input, { dryRun }) =>
     gated(ctx, async () => {
@@ -428,7 +462,7 @@ export const ownerLoansCreate = defineOperation({
     keywords: ['aktieägarlån', 'lån från ägare', 'lån till ägare', 'låneförbud', 'närståendelån', 'borgen för ägare'],
     stage: {
       pendingType: 'create_owner_loan',
-      title: (input) => (input.direction === 'borrows' ? 'Lån från ägare eller närstående' : input.kind === 'security' ? 'Säkerhet för ägare eller närstående' : 'Lån till ägare eller närstående'),
+      title: (input) => (input.direction === 'borrows' ? stagedTitle('create_owner_loan_borrows')`Lån från ägare eller närstående` : input.kind === 'security' ? stagedTitle('create_owner_loan_security')`Säkerhet för ägare eller närstående` : stagedTitle('create_owner_loan')`Lån till ägare eller närstående`),
     },
   },
   run: (ctx, input, { dryRun }) =>
@@ -469,7 +503,7 @@ export const ownerLoansUpdate = defineOperation({
     description: 'Stage a change to an owner loan: outstanding after a repayment, terms, exception claimed, or repaid or cancelled. Checked again against the låneförbud. Books nothing.',
     visibility: 'search',
     keywords: ['återbetalt lån', 'aktieägarlån', 'lån ägare ändra', 'låneförbud'],
-    stage: { pendingType: 'update_owner_loan', title: (input) => (input.status === 'repaid' ? 'Ägarlån återbetalt' : input.status === 'cancelled' ? 'Ägarlån makulerat' : 'Ändrat ägarlån') },
+    stage: { pendingType: 'update_owner_loan', title: (input) => (input.status === 'repaid' ? stagedTitle('update_owner_loan_repaid')`Ägarlån återbetalt` : input.status === 'cancelled' ? stagedTitle('update_owner_loan_cancelled')`Ägarlån makulerat` : stagedTitle('update_owner_loan')`Ändrat ägarlån`) },
   },
   run: (ctx, input, { dryRun }) => gated(ctx, () => updateOwnerLoan(ctx, input, { dryRun })),
 })
@@ -499,7 +533,7 @@ export const ownerLoansSetInterest = defineOperation({
     description: 'Stage the interest on an owner loan for an inkomstår and the tax withheld (KU20 fields 503 and 001). Warns when less than 30 % was withheld on interest to a natural person. Books nothing.',
     visibility: 'search',
     keywords: ['ränta aktieägarlån', 'ku20', 'ränta ägare', 'skatteavdrag ränta', 'ränteinkomst'],
-    stage: { pendingType: 'set_owner_loan_interest', title: (input) => `Ränta på ägarlån ${typeof input.income_year === 'number' ? input.income_year : ''}`.trim() },
+    stage: { pendingType: 'set_owner_loan_interest', title: (input) => mapTitleText(stagedTitle('set_owner_loan_interest')`Ränta på ägarlån ${typeof input.income_year === 'number' ? input.income_year : ''}`, (text) => text.trim()) },
   },
   run: (ctx, input, { dryRun }) => gated(ctx, () => setLoanInterest(ctx, input, { dryRun })),
 })

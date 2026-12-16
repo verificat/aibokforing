@@ -31,6 +31,28 @@ export function closableFiscalPeriods(periods: FiscalPeriod[], today = todayIsoS
     .sort((a, b) => a.period_start.localeCompare(b.period_start))
 }
 
+/**
+ * The year the Bokslut page opens on when none is named: the latest ended
+ * year still open, the one whose bokslut is due. Older open years (often
+ * imported ones, closed in another program) are one pick away. Null when
+ * nothing can be closed.
+ */
+export function yearEndPeriodToOpen(periods: FiscalPeriod[], today = todayIsoStockholm()): FiscalPeriod | null {
+  return closableFiscalPeriods(periods, today).at(-1) ?? null
+}
+
+/**
+ * The periods whose bokslut is done, the ones closableFiscalPeriods leaves
+ * out for that reason: closed (here, or klarmarkerad as closed in a previous
+ * program) or holding a closing entry. Newest first: the year a company
+ * reaches for is usually the last one it closed.
+ */
+export function closedFiscalPeriods(periods: readonly FiscalPeriod[]): FiscalPeriod[] {
+  return periods
+    .filter((p) => p.is_closed || Boolean(p.closing_entry_id))
+    .sort((a, b) => b.period_start.localeCompare(a.period_start))
+}
+
 export interface FiscalScopeOptions {
   /** Whether "all years" (null) is a valid selection on this surface. */
   includeAllOption: boolean
@@ -83,10 +105,12 @@ export function resolveInitialFiscalScope(
 }
 
 /**
- * The app-wide fiscal-year choice on its first load (Stil v3: the year is
- * context beside the company name, not a per-page picker). A persisted
- * "all years" or period id wins; otherwise the newest period that has
- * started, so the sidebar opens on the current year. `periods` newest first.
+ * The app-wide fiscal-year choice (Stil v3: the year is context beside the
+ * company name, not a per-page picker). A persisted "all years" or period id
+ * wins; otherwise the newest period that has started, so the sidebar opens
+ * on the current year. Resolved again whenever the periods change, so a year
+ * recorded during the visit becomes the default without a reload. `periods`
+ * newest first.
  */
 export function resolveAppFiscalChoice(
   periods: readonly FiscalPeriod[],
@@ -97,6 +121,62 @@ export function resolveAppFiscalChoice(
   if (stored && periods.some((p) => p.id === stored)) return stored
   const started = periods.find((p) => p.period_start <= today) ?? periods[0] ?? null
   return started?.id ?? null
+}
+
+/**
+ * What a person's pick of the app-wide year persists: nothing (null) when
+ * the pick is the current year, the one a person without a pick opens on,
+ * so the default keeps following the calendar into the next year instead of
+ * pinning this one; otherwise the period id, or ALL_YEARS_VALUE for "all
+ * years". `periods` newest first; `periodId` null means "all years".
+ */
+export function storedAppFiscalChoice(
+  periods: readonly FiscalPeriod[],
+  periodId: string | null,
+  today: string = todayIsoStockholm(),
+): string | null {
+  if (periodId === null) return ALL_YEARS_VALUE
+  return periodId === resolveAppFiscalChoice(periods, null, today) ? null : periodId
+}
+
+/**
+ * The raw value the app-wide choice resolves from: a year followed for this
+ * visit only (a deep link to another year's bokslut or report, an empty
+ * list's "all years") over the person's persisted pick. `followed` is
+ * undefined when nothing is followed; its periodId null means "all years".
+ */
+export function appFiscalChoiceSource(
+  stored: string | null,
+  followed: { periodId: string | null } | undefined,
+): string | null {
+  if (!followed) return stored
+  return followed.periodId ?? ALL_YEARS_VALUE
+}
+
+export interface EmptyYearOffer {
+  /** The year the empty list shows. */
+  shown: FiscalPeriod
+  /** The current year, when the list shows another one; null when it already shows it. */
+  current: FiscalPeriod | null
+}
+
+/**
+ * What an empty list scoped to one year offers: the year it shows (for its
+ * sentence) and the current year one click away when that is another year.
+ * Null when the list shows every year: there is no year to name. `periods`
+ * newest first.
+ */
+export function emptyYearOffer(
+  periods: readonly FiscalPeriod[],
+  shownPeriodId: string | null,
+  today: string = todayIsoStockholm(),
+): EmptyYearOffer | null {
+  if (!shownPeriodId) return null
+  const shown = periods.find((p) => p.id === shownPeriodId)
+  if (!shown) return null
+  const currentId = resolveAppFiscalChoice(periods, null, today)
+  const current = currentId && currentId !== shown.id ? (periods.find((p) => p.id === currentId) ?? null) : null
+  return { shown, current }
 }
 
 export interface EffectiveScopeOptions {

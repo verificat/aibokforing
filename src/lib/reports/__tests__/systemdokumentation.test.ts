@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildSystemdokumentation, loadSystemdokumentationFacts, type SystemdokumentationFacts } from '../systemdokumentation'
-import { CASH_PARTIAL_PAYMENT_RULE, COUNTERPARTY_SETOFF_RULE, EU_GOODS_REGISTRATION_DATE_RULE, KONTANTMETOD_CUTOFF_RULES, KONTANTMETOD_EU_GOODS_RULE, SUPPLIER_INVOICE_ROUNDING_RULES, VOUCHER_SERIES_RULES } from '../system-rules'
+import { CASH_PARTIAL_PAYMENT_RULE, COUNTERPARTY_SETOFF_RULE, EU_GOODS_REGISTRATION_DATE_RULE, KONTANTMETOD_CUTOFF_RULES, KONTANTMETOD_EU_GOODS_RULE, ROUNDED_INVOICE_TOTAL_RULE, SUPPLIER_INVOICE_ROUNDING_RULES, VOUCHER_SERIES_RULES } from '../system-rules'
 
 vi.mock('@/lib/branding/service', () => ({
   getBranding: () => ({ appName: 'Accounted', appUrl: 'https://app.accounted.se' }),
@@ -44,6 +44,7 @@ function facts(overrides: Partial<SystemdokumentationFacts> = {}): Systemdokumen
       { voucher_series: 'B', last_number: 12 },
       { voucher_series: 'A', last_number: 340 },
     ],
+    stripeBalanceLedger: '1686',
     cashAccounts: [
       { name: 'Företagskonto', ledger_account: '1930', voucher_series: null, source: 'enable_banking', enabled: true },
       { name: 'Sparkonto', ledger_account: '1940', voucher_series: 'F', source: 'manual', enabled: true },
@@ -91,6 +92,37 @@ describe('buildSystemdokumentation', () => {
     expect(byType.supplier_invoice_registered.series).toBe('A')
   })
 
+  it('lists every series a webshop store names for a payment method, under the company\'s name for it', () => {
+    const r = buildSystemdokumentation(
+      facts({
+        settings: { ...facts().settings!, voucher_series_labels: { T: 'Butik A Klarna' } },
+        webshopStores: [
+          {
+            platform: 'woocommerce',
+            store_scope: 'shop-b.se',
+            payment_method_account_map: {
+              swish: { mode: 'book', account: '1930' },
+              kco: { mode: 'book', account: '1515', voucher_series: 'O' },
+            },
+          },
+          {
+            platform: 'woocommerce',
+            store_scope: 'shop-a.se',
+            payment_method_account_map: {
+              kco: { mode: 'book', account: '1517', voucher_series: 'T' },
+              cod: { mode: 'invoice' },
+            },
+          },
+        ],
+      }),
+    )
+    expect(r.verifikationsserier.webshop_overrides).toEqual([
+      { store: 'shop-a.se', payment_method: 'kco', series: 'T', series_label: 'Butik A Klarna' },
+      { store: 'shop-b.se', payment_method: 'kco', series: 'O', series_label: 'Egen serie' },
+    ])
+    expect(buildSystemdokumentation(facts()).verifikationsserier.webshop_overrides).toEqual([])
+  })
+
   it('lists cash account series overrides for enabled accounts only, and the sequences of the year in series order', () => {
     const r = buildSystemdokumentation(facts())
     expect(r.verifikationsserier.cash_account_overrides).toEqual([{ account_name: 'Sparkonto', ledger_account: '1940', series: 'F', series_label: 'Kassa' }])
@@ -99,6 +131,14 @@ describe('buildSystemdokumentation', () => {
       { series: 'B', series_label: 'Kundfakturor', last_number: 12 },
     ])
     expect(r.verifikationsserier.ordning).toEqual([...VOUCHER_SERIES_RULES.ordning])
+  })
+
+  it('describes the receipts series when the company has one, and nothing when it is blank', () => {
+    expect(buildSystemdokumentation(facts({ receiptSeries: 'K' })).verifikationsserier.receipts).toEqual({ series: 'K', series_label: 'Löner' })
+    expect(buildSystemdokumentation(facts({ receiptSeries: 'R' })).verifikationsserier.receipts).toEqual({ series: 'R', series_label: 'Egen serie' })
+    expect(buildSystemdokumentation(facts()).verifikationsserier.receipts).toBeNull()
+    // The order the series is decided in names the receipts series between the bank account's own and the per-type map.
+    expect(VOUCHER_SERIES_RULES.ordning[2]).toContain('receipt_voucher_series')
   })
 
   it('marks delsystem and integrations active from connections and settings', () => {
@@ -164,11 +204,20 @@ describe('buildSystemdokumentation', () => {
     expect(automatic.text).not.toContain('Stripe')
   })
 
+  it('states the account the company chose for the Stripe balance, not 1686', () => {
+    const stripe = buildSystemdokumentation(facts({ stripeBalanceLedger: '1943' })).delsystem.find((d) => d.key === 'stripe')!
+    expect(stripe.kontering).toContain('Betalning: debet 1943')
+    expect(stripe.kontering).toContain('Utbetalning: debet 1930, kredit 1943')
+    expect(stripe.kontering).not.toContain('1686')
+  })
+
   it('carries the shared behandlingsregler and the per-company rounding and lock settings', () => {
     const r = buildSystemdokumentation(facts())
     const byTitle = Object.fromEntries(r.behandlingsregler.map((x) => [x.rubrik, x.text]))
     expect(byTitle['Öresavrundning på leverantörsfakturor']).toBe(SUPPLIER_INVOICE_ROUNDING_RULES.val)
     expect(byTitle['Öresavrundning på kundfakturor']).toContain('avstängd')
+    // A total rounded before it came here is booked the same way whatever the setting.
+    expect(byTitle['Öresavrundning på kundfakturor']).toContain(ROUNDED_INVOICE_TOTAL_RULE)
     // #3440: the kontantmetoden year end is årsomföring per invoice, no vändning.
     expect(byTitle['Bokslut enligt kontantmetoden']).toBe(KONTANTMETOD_CUTOFF_RULES)
     expect(byTitle['Bokslut enligt kontantmetoden']).toContain('Ingen vändning bokförs.')
@@ -177,7 +226,8 @@ describe('buildSystemdokumentation', () => {
 
     const withAutoLock = buildSystemdokumentation(facts({ settings: { ...facts().settings!, ore_rounding: true, auto_lock_period_days: 45 } }))
     const t2 = Object.fromEntries(withAutoLock.behandlingsregler.map((x) => [x.rubrik, x.text]))
-    expect(t2['Öresavrundning på kundfakturor']).toContain('3740')
+    expect(t2['Öresavrundning på kundfakturor']).toContain('avrundar fakturabeloppet till hel krona; skillnaden bokförs på 3740')
+    expect(t2['Öresavrundning på kundfakturor']).toContain(ROUNDED_INVOICE_TOTAL_RULE)
     // The nightly job locks calendar months (lib/company/auto-lock.ts), whatever the moms period.
     expect(t2['Automatisk låsning']).toBe('Låsdatumet flyttas fram automatiskt 45 dagar efter varje kalendermånads slut.')
   })

@@ -4,8 +4,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { PlusIcon, SpinnerIcon } from '@/components/icons'
 import { Input } from '@/components/ui/input'
-import { POPOVER_ENTER_CLASS, POPOVER_SURFACE_CLASS } from '@/components/ui/popover-surface'
-import { cn } from '@/lib/utils'
+import { AnchoredDropdownPanel } from '@/components/bookkeeping/AnchoredDropdownPanel'
+import { useAnchoredDropdown } from '@/components/bookkeeping/use-anchored-dropdown'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import {
   DIMENSION_CODE_PATTERN,
@@ -30,6 +30,12 @@ interface DimensionComboboxBaseProps {
    * report filter only reads the registry, so it passes false.
    */
   allowCreate?: boolean
+  /**
+   * Empty the field after a pick instead of showing the picked code: a
+   * picker that adds values to a list elsewhere (the report filter's chips)
+   * passes `value={null}` and this.
+   */
+  clearOnSelect?: boolean
 }
 
 /**
@@ -41,6 +47,9 @@ interface DimensionComboboxBaseProps {
 type ArchivedValues =
   | { includeArchived?: false; archivedLabel?: never }
   | { includeArchived: true; archivedLabel: string }
+
+/** Room for code and name when the field is narrow. */
+const LIST_MIN_WIDTH = 320
 
 type DimensionComboboxProps = DimensionComboboxBaseProps & ArchivedValues
 
@@ -65,6 +74,7 @@ export default function DimensionCombobox({
   includeArchived = false,
   archivedLabel,
   allowCreate = true,
+  clearOnSelect = false,
   value,
   onChange,
   disabled,
@@ -101,7 +111,8 @@ export default function DimensionCombobox({
   const [isCreating, setIsCreating] = useState(false)
   const [createError, setCreateError] = useState<string | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const listRef = useRef<HTMLDivElement>(null)
+  const dropdown = useAnchoredDropdown(containerRef, isOpen, LIST_MIN_WIDTH)
+  const { panelRef } = dropdown
 
   // Refs mirroring the committed `value` prop and the fetched values. The
   // blur timeout below runs 150ms after render, so reading `value`/`values`
@@ -149,10 +160,10 @@ export default function DimensionCombobox({
   const selectValue = useCallback(
     (code: string) => {
       onChange(code)
-      setSearch(code)
+      setSearch(clearOnSelect ? '' : code)
       setIsOpen(false)
     },
-    [onChange],
+    [onChange, clearOnSelect],
   )
 
   const createValue = useCallback(
@@ -201,7 +212,7 @@ export default function DimensionCombobox({
   )
 
   const close = useCallback(() => setIsOpen(false), [])
-  const insideRefs = useMemo(() => [containerRef], [])
+  const insideRefs = useMemo(() => [containerRef, panelRef], [panelRef])
   const { highlightedIndex, setHighlightedIndex, resetHighlight, handleKeyDown } = useComboboxNavigation({
     count: optionCount,
     isOpen,
@@ -210,7 +221,7 @@ export default function DimensionCombobox({
     activate: (index) => {
       if (optionCount > 0) activateOption(index)
     },
-    listRef,
+    listRef: panelRef,
     insideRefs,
   })
 
@@ -227,21 +238,25 @@ export default function DimensionCombobox({
 
   const handleBlur = () => {
     setIsOpen(false)
+    // An emptied field clears the dimension at once, inside the blur: the
+    // click that took the focus (Bokför, another row's delete) then acts on
+    // the cleared line. A clear 150ms later landed after that click, so a
+    // booking could carry the code the field no longer showed.
+    if (!search.trim()) {
+      setSearch('')
+      if (committedRef.current !== null) onChange(null)
+      return
+    }
     // Small delay so a dropdown mousedown fires first (same trick as
     // AccountCombobox: option clicks preventDefault, so they never blur).
-    // An emptied field clears the dimension; anything that isn't a known
-    // code reverts to the committed value. Committed value and values are
-    // read through refs so a selection that lands during the 150ms window
-    // wins over the revert (the closure's render snapshot would be stale).
+    // Anything that isn't a known code reverts to the committed value.
+    // Committed value and values are read through refs so a selection that
+    // lands during the 150ms window wins over the revert (the closure's
+    // render snapshot would be stale).
     const snapshot = search
     setTimeout(() => {
       const committed = committedRef.current
       const trimmed = snapshot.trim()
-      if (!trimmed) {
-        setSearch('')
-        if (committed !== null) onChange(null)
-        return
-      }
       if (trimmed !== committed && !valuesRef.current.some((v) => v.code === trimmed)) {
         setSearch(committed ?? '')
       }
@@ -268,6 +283,8 @@ export default function DimensionCombobox({
         disabled={disabled}
         className={`font-mono ${className ?? ''}`.trim()}
         autoComplete="off"
+        // Enter here picks a value: never a dialog's submit (components/ui/dialog-keyboard.ts).
+        data-combobox=""
         aria-describedby={showSelectedName ? selectedNameId : undefined}
       />
 
@@ -283,14 +300,7 @@ export default function DimensionCombobox({
 
       {/* Dropdown */}
       {isOpen && !disabled && (
-        <div
-          ref={listRef}
-          className={cn(
-            'absolute z-50 top-full left-0 mt-1 min-w-[16rem] w-[max(100%,20rem)] max-h-[300px] overflow-y-auto',
-            POPOVER_SURFACE_CLASS,
-            POPOVER_ENTER_CLASS,
-          )}
-        >
+        <AnchoredDropdownPanel dropdown={dropdown}>
           {loadState === 'loading' && (
             <div className="flex items-center gap-2 px-2 py-2 text-sm text-muted-foreground">
               <SpinnerIcon className="h-3.5 w-3.5 animate-spin" />
@@ -364,7 +374,7 @@ export default function DimensionCombobox({
               {createError}
             </p>
           )}
-        </div>
+        </AnchoredDropdownPanel>
       )}
     </div>
   )

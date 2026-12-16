@@ -18,11 +18,12 @@ import { PHONE_HIDDEN, ROW_ACTIONS_TD } from './register-table'
 import { SettingsSelect } from '@/components/settings/SettingsRows'
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
+import { useCompany } from '@/contexts/CompanyContext'
 import { cn, formatDate } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { COMPANY_ROLE_KINDS } from '@/lib/bolaget/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
-import { PlusIcon } from '@/components/icons'
+import { PlusIcon, TrashIcon } from '@/components/icons'
 
 interface RoleRow {
   company_role_id: string
@@ -37,6 +38,8 @@ interface RoleRow {
   active: boolean
   source: 'registry_tic' | 'person' | 'decision' | 'document'
   registered_at: string | null
+  /** Entered wrong, it is corrected or removed; else it only ends. */
+  correctable: boolean
 }
 
 interface RolesData {
@@ -60,6 +63,8 @@ interface BoData {
   confirmed: Array<{ company_role_id: string; party_id: string; name: string; extent: string | null; valid_from: string | null }>
   assessments: Array<{ beneficial_owner_assessment_id: string; assessed_on: string; conclusion: string; owners: Array<{ name?: string }>; changed: boolean; filed?: boolean; basis: string }>
   differs: boolean
+  /** The aktiebok holds no shares yet (lib/bolaget/beneficial-owners.ts BoView). */
+  register_empty: boolean
   filing_url: string
 }
 
@@ -80,7 +85,12 @@ export function BoardAndSignatories() {
   const tCommon = useTranslations('common')
   const locale = useLocale() as ErrorLocale
   const { toast } = useToast()
-  const { canWrite } = useCanWrite()
+  const { canWrite: canKeepBooks } = useCanWrite()
+  const { role } = useCompany()
+  // Every write here (roles, firmateckning, verkliga huvudmän) needs the owner or an administrator, as the
+  // aktiebok does: a member who keeps the books sees the register without forms the server would refuse.
+  const isAdmin = role === 'owner' || role === 'admin'
+  const canWrite = canKeepBooks && isAdmin
 
   const [asOf, setAsOf] = useState('')
   const [showEnded, setShowEnded] = useState(false)
@@ -94,6 +104,7 @@ export function BoardAndSignatories() {
   const [boFailed, setBoFailed] = useState(false)
   const [roleForm, setRoleForm] = useState<FormState | null>(null)
   const [ending, setEnding] = useState<(RoleRow & { valid_to: string }) | null>(null)
+  const [removing, setRemoving] = useState<RoleRow | null>(null)
   const [ruleForm, setRuleForm] = useState<FormState | null>(null)
   const [boForm, setBoForm] = useState<{ owners: Set<string>; family: boolean; familyNote: string; control: boolean; controlNote: string } | null>(null)
   const [confirmBo, setConfirmBo] = useState(false)
@@ -152,10 +163,10 @@ export function BoardAndSignatories() {
 
   const visibleRoles = (roles?.roles ?? []).filter((r) => r.role !== 'verklig_huvudman' && (showEnded || r.active))
 
-  async function post(url: string, body: unknown, failTitle: string): Promise<boolean> {
+  async function post(url: string, body: unknown, failTitle: string, method: 'POST' | 'DELETE' = 'POST'): Promise<boolean> {
     setBusy(true)
     try {
-      const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const res = await fetch(url, method === 'DELETE' ? { method } : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) {
         fail(failTitle, json)
@@ -167,8 +178,9 @@ export function BoardAndSignatories() {
     }
   }
 
-  async function addRole() {
+  async function saveRole() {
     if (!roleForm) return
+    const editing = roleForm.company_role_id
     const body: Record<string, unknown> = { role: roleForm.role, valid_from: roleForm.valid_from }
     if (roleForm.party && roleForm.party !== NEW_PARTY) body.party_id = roleForm.party
     else {
@@ -176,13 +188,42 @@ export function BoardAndSignatories() {
       body.kind = roleForm.kind
       if (roleForm.kind === 'company' && roleForm.org_number.trim()) body.org_number = roleForm.org_number.trim()
     }
-    if (roleForm.registered_at) body.registered_at = roleForm.registered_at
-    if (await post('/api/bolaget/roles', body, t('role_failed'))) {
-      toast({ title: t('role_added') })
+    if (editing) {
+      // A correction says every date: an emptied field clears it.
+      body.valid_to = roleForm.valid_to || null
+      body.registered_at = roleForm.registered_at || null
+    } else if (roleForm.registered_at) body.registered_at = roleForm.registered_at
+    const url = editing ? `/api/bolaget/roles/${editing}/correct` : '/api/bolaget/roles'
+    if (await post(url, body, t('role_failed'))) {
+      toast({ title: t(editing ? 'role_corrected' : 'role_added') })
       setRoleForm(null)
       await load()
     }
   }
+
+  async function removeRole() {
+    if (!removing) return
+    if (await post(`/api/bolaget/roles/${removing.company_role_id}`, null, t('role_failed'), 'DELETE')) {
+      toast({ title: t('role_removed') })
+      setRemoving(null)
+      setRoleForm(null)
+      await load()
+    }
+  }
+
+  const editRole = (r: RoleRow) =>
+    setRoleForm({
+      company_role_id: r.company_role_id,
+      party: r.party_id,
+      name: '',
+      kind: 'person',
+      org_number: '',
+      role: r.role,
+      valid_from: r.valid_from ?? '',
+      valid_to: r.valid_to ?? '',
+      registered_at: r.registered_at ?? '',
+    })
+  const editedRole = roleForm?.company_role_id ? (roles?.roles ?? []).find((r) => r.company_role_id === roleForm.company_role_id) ?? null : null
 
   async function endRole() {
     if (!ending) return
@@ -238,9 +279,11 @@ export function BoardAndSignatories() {
 
   return (
     <div className="space-y-8">
+      {/* Said once, instead of forms the server refuses (as under Aktiebok). */}
+      {canKeepBooks && !isAdmin && <p className="text-xs text-muted-foreground">{t('member_note')}</p>}
       <BolagetHeader title={tNav('v3_board')} help={t('help')} asOf={asOf} onAsOfChange={setAsOf} asOfLabel={t('as_of')} action={
           canWrite ? (
-            <Button onClick={() => setRoleForm({ party: people[0]?.party_id ?? NEW_PARTY, name: '', kind: 'person', org_number: '', role: 'styrelseledamot', valid_from: todayIsoStockholm(), registered_at: '' })}>
+            <Button onClick={() => setRoleForm({ party: people[0]?.party_id ?? NEW_PARTY, name: '', kind: 'person', org_number: '', role: 'styrelseledamot', valid_from: '', registered_at: '' })}>
               <PlusIcon className="h-4 w-4" />
               {t('add_role')}
             </Button>
@@ -296,6 +339,11 @@ export function BoardAndSignatories() {
                         <td className={cn(TD_CLASS, 'date-figures whitespace-nowrap')}>{r.valid_to ? formatDate(r.valid_to) : ''}</td>
                         <td className={cn(TD_CLASS, PHONE_HIDDEN, 'text-muted-foreground')}>{t(`source_${r.source}`)}</td>
                         <td className={ROW_ACTIONS_TD}>
+                          {canWrite && r.correctable && (
+                            <Button variant="row" onClick={() => editRole(r)}>
+                              {t('edit_role')}
+                            </Button>
+                          )}
                           {canWrite && r.valid_to === null && (
                             <Button variant="row" onClick={() => setEnding({ ...r, valid_to: todayIsoStockholm() })}>
                               {t('end_role')}
@@ -342,7 +390,7 @@ export function BoardAndSignatories() {
               <h2 className="text-[15px] font-medium leading-[22px] text-strong">{t('bo_heading')}</h2>
               <p className="max-w-[760px] text-sm text-muted-foreground">{t('bo_intro')}</p>
               {bo.proposal.owners.length === 0 && bo.confirmed.length === 0 ? (
-                <p className="text-sm">{t('bo_none_proposed')}</p>
+                <p className="text-sm">{t(bo.register_empty ? 'bo_register_empty' : 'bo_none_proposed')}</p>
               ) : (
                 <div className="space-y-2">
                   {[...new Map([...bo.proposal.owners, ...bo.confirmed.map((c) => ({ party_id: c.party_id, name: c.name, kind: 'person' as const, votes_pct: 0, capital_pct: 0, extent: c.extent ?? '' }))].map((o) => [o.party_id, o])).values()].map((o) => (
@@ -386,9 +434,12 @@ export function BoardAndSignatories() {
                   {boForm.control && (
                     <Textarea value={boForm.controlNote} onChange={(e) => setBoForm({ ...boForm, controlNote: e.target.value })} maxLength={2000} rows={2} placeholder={t('bo_note_placeholder')} />
                   )}
-                  <Button variant="outline" onClick={() => setConfirmBo(true)}>
-                    {t('bo_confirm')}
-                  </Button>
+                  {/* "No verklig huvudman" is concluded from the owners: refused (and not offered) while the aktiebok holds no shares. */}
+                  {bo.register_empty && boForm.owners.size === 0 ? null : (
+                    <Button variant="outline" onClick={() => setConfirmBo(true)}>
+                      {t('bo_confirm')}
+                    </Button>
+                  )}
                 </div>
               )}
               {bo.assessments.length > 0 && (
@@ -432,10 +483,20 @@ export function BoardAndSignatories() {
         )}
       </ConfirmDialog>
 
-      {/* A role is a small record: it is added in a drawer over the register (V7 creation forms). */}
+      <ConfirmDialog
+        open={Boolean(removing)}
+        onOpenChange={(open) => (open ? null : setRemoving(null))}
+        title={t('remove_role_title', { name: removing?.name ?? '' })}
+        description={t('remove_role_description')}
+        confirmLabel={t('remove_role')}
+        destructive
+        onConfirm={removeRole}
+      />
+
+      {/* A role is a small record: it is added and corrected in a drawer over the register (V7 creation forms). */}
       <SlideOver open={Boolean(roleForm)} onOpenChange={(open) => (open ? null : setRoleForm(null))}>
         <SlideOverContent aria-describedby={undefined}>
-          <SlideOverHeader title={t('add_role')} />
+          <SlideOverHeader title={roleForm?.company_role_id ? t('edit_role_title') : t('add_role')} />
           <SlideOverBody>
           {roleForm && (
             <div className="grid gap-4 sm:grid-cols-2">
@@ -453,6 +514,14 @@ export function BoardAndSignatories() {
                 <Label htmlFor="br-valid_from">{t('col_from')}</Label>
                 <Input {...field(roleForm, setRoleForm, 'valid_from')} type="date" className="tabular-nums" />
               </div>
+              {roleForm.company_role_id && (
+                <div className="space-y-1 sm:col-start-2">
+                  <Label htmlFor="br-valid_to" optional>
+                    {t('col_to')}
+                  </Label>
+                  <Input {...field(roleForm, setRoleForm, 'valid_to')} type="date" className="tabular-nums" />
+                </div>
+              )}
               <div className="space-y-1 sm:col-span-2">
                 <Label htmlFor="br-party">{t('col_name')}</Label>
                 <SettingsSelect {...field(roleForm, setRoleForm, 'party')}>
@@ -496,11 +565,17 @@ export function BoardAndSignatories() {
           )}
           </SlideOverBody>
           <SlideOverFooter>
+            {editedRole && (
+              <Button variant="ghost" className="mr-auto text-muted-foreground hover:text-destructive" onClick={() => setRemoving(editedRole)} disabled={busy}>
+                <TrashIcon className="h-4 w-4" />
+                {t('remove_role')}
+              </Button>
+            )}
             <Button variant="ghost" onClick={() => setRoleForm(null)} disabled={busy}>
               {t('cancel')}
             </Button>
-            <Button onClick={addRole} loading={busy} disabled={!roleForm?.valid_from}>
-              {t('add_role_submit')}
+            <Button onClick={saveRole} loading={busy} disabled={!roleForm?.valid_from}>
+              {roleForm?.company_role_id ? t('save') : t('add_role_submit')}
             </Button>
           </SlideOverFooter>
         </SlideOverContent>

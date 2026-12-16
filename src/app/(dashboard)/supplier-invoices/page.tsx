@@ -5,7 +5,7 @@ import dynamic from 'next/dynamic'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { groupRows } from '@/lib/lists/group-rows'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Badge } from '@/components/ui/badge'
@@ -19,6 +19,7 @@ import { IntentLink } from '@/components/ui/intent-link'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { DataListEmpty } from '@/components/ui/data-list'
+import { FiscalYearEmpty, useEmptyYearOffer } from '@/components/common/FiscalYearEmpty'
 import {
   TH_CLASS,
   TD_CLASS,
@@ -33,6 +34,7 @@ import { useFiscalScope } from '@/components/providers/FiscalScopeProvider'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { HelpPopover } from '@/components/ui/help-popover'
 import {
+  AdjustmentsHorizontalIcon,
   CheckIcon,
   ChevronDownIcon,
   DocumentArrowUpIcon,
@@ -54,7 +56,7 @@ import { DialogLoadingSkeleton } from '@/components/ui/dialog-loading-skeleton'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
-import { cn, formatDate, formatRowAmount } from '@/lib/utils'
+import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
 import { supplierInvoiceDisplayFigures } from '@/lib/bookkeeping/supplier-invoice-display-figures'
 import {
   canApproveSupplierInvoice,
@@ -66,18 +68,38 @@ import {
   isAwaitingAttestInList,
   isOutstandingInList,
   isToPayInList,
+  DEFAULT_SUPPLIER_INVOICE_LIST_TAB,
   listTabFromParam,
   SUPPLIER_INVOICE_LIST_TABS,
   type SupplierInvoiceListTab as ListTab,
 } from '@/lib/supplier-invoices/list-tabs'
 import { supplierInvoiceMatchesSearch } from '@/lib/supplier-invoices/list-search'
+import { selectionTotals } from '@/lib/supplier-invoices/selection-totals'
 import {
+  SUPPLIER_INVOICE_LIST_SORT_COLUMNS,
   sortSupplierInvoiceList,
   type SupplierInvoiceListSort,
   type SupplierInvoiceListSortColumn,
 } from '@/lib/supplier-invoices/supplier-invoice-list-sort'
+import {
+  SUPPLIER_INVOICE_OPTIONAL_COLUMNS,
+  resolveSupplierInvoiceColumns,
+  toggleSupplierInvoiceColumn,
+  type SupplierInvoiceOptionalColumnId,
+} from '@/lib/supplier-invoices/list-columns'
+import { useUiState } from '@/lib/hooks/use-ui-state'
+import { persistUiState } from '@/lib/ui-state/client'
 import { listContextKey, writeListContext } from '@/lib/navigation/list-context'
-import { useCompanyOptional } from '@/contexts/CompanyContext'
+import { listSortKeys, readListSearch, readListSort } from '@/lib/navigation/list-view-query'
+import { useListViewAddress } from '@/lib/hooks/use-list-view-address'
+import { isRecordPath, lastReadKey } from '@/lib/lists/last-read'
+import {
+  SUPPLIER_INVOICE_RECORD_BASE,
+  supplierInvoiceListLastRead,
+  type SupplierInvoiceListLastRead,
+  type SupplierInvoiceListRow,
+} from '@/lib/supplier-invoices/supplier-invoice-list-last-read'
+import { useCompanyOptional, useInboxHref } from '@/contexts/CompanyContext'
 import type { SupplierInvoice } from '@/types'
 import { useCompanySettings } from '@/components/settings/useSettings'
 import { fetchPaymentsAvailability, type CompanyVerification } from '@/components/payments/payments-client'
@@ -98,12 +120,17 @@ import {
   hasOpenBankPaymentOrder,
   openPaymentMarker,
   OPEN_PAYMENT_MARKER_LABEL_KEYS,
-  type OpenPaymentInstruction,
 } from '@/lib/supplier-invoices/stages'
 
 const NewSupplierInvoiceDialog = dynamic(
   () => import('@/components/supplier-invoices/NewSupplierInvoiceDialog'),
   { loading: DialogLoadingSkeleton },
+)
+
+// Självfakturor att utfärda (#4105): only a company whose billing system
+// saves self-billing drafts has any, so it stays out of the first load.
+const SelfBillingDraftsSection = dynamic(() =>
+  import('@/components/supplier-invoices/SelfBillingDraftsSection').then((m) => m.SelfBillingDraftsSection),
 )
 
 const PaymentFileDialog = dynamic(
@@ -135,12 +162,7 @@ function isBatchSelectable(inv: SupplierInvoice, abroad = false): boolean {
 }
 
 /** A list row: the invoice, its supplier, the payment instruction that already covers it and its attest (GET /api/supplier-invoices?attest=1). */
-type ListInvoice = SupplierInvoice & {
-  supplier?: { id: string; name: string }
-  open_payment?: OpenPaymentInstruction | null
-  /** Who attested it or whom it waits for; absent where the company has no attest step (lib/supplier-invoices/list-attest.ts). */
-  attest?: ListAttest | null
-}
+type ListInvoice = SupplierInvoiceListRow
 
 /**
  * The attest mark: an amber dot, on the Registrerade segment and before a
@@ -220,17 +242,44 @@ const GROUP_LABEL_KEYS: Record<GroupMode, string> = {
   none: 'group_none',
 }
 
+// The list's own width (its @container) from which the extra columns
+// (lib/supplier-invoices/list-columns.ts) have room beside the six: below it
+// neither they nor the chooser show, so a laptop keeps the list it has (the
+// column budget above the table). The list's width, not the window's, so the
+// docked assistant or a hidden area menu count. Measured in Firefox with all
+// three on, a 20-digit OCR and the widest amounts: the six and the three take
+// about 1010px without Leverantör, and 1260px leaves it 250px, a long
+// supplier name in full. At 1536px wide with the area menu shown the list is
+// about 1080px: Leverantör shrank to its header and the row's last cell was
+// cut at the edge.
+const EXTRA_COLUMN_CLASS = 'hidden @min-[1260px]:table-cell'
+const EXTRA_COLUMN_CHOOSER_CLASS = 'hidden @min-[1260px]:inline-flex'
+/** For what an extra column replaces where it shows. */
+const WHERE_EXTRA_COLUMNS_SHOW_HIDDEN_CLASS = '@min-[1260px]:hidden'
+
 export default function SupplierInvoicesPage() {
   const t = useTranslations('supplier_invoices')
   const tCommon = useTranslations('common')
+  const tFiscalYear = useTranslations('fiscal_year')
   const locale = useLocale()
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
   const router = useRouter()
   const searchParams = useSearchParams()
   const company = useCompanyOptional()?.company ?? null
-  const [invoices, setInvoices] = useState<ListInvoice[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  // The company's own inbox address, where an inbox conversion returns to.
+  const inboxPageHref = useInboxHref()
+  // The list as it stood when it was left for one of its invoices, for the
+  // same company, while nothing has changed since
+  // (lib/supplier-invoices/supplier-invoice-list-last-read.ts): its rows and
+  // markers are the state the list opens with, and the first read reconciles
+  // behind them instead of from a skeleton. Used once: the mount clears it.
+  const [lastRead] = useState(() => (company ? supplierInvoiceListLastRead.get(lastReadKey(company.id)) : null))
+  useEffect(() => {
+    supplierInvoiceListLastRead.clear()
+  }, [])
+  const [invoices, setInvoices] = useState<ListInvoice[]>(() => lastRead?.invoices ?? [])
+  const [isLoading, setIsLoading] = useState(lastRead === null)
   // The last read failed. With no rows on screen the list says so in place
   // of them; rows already on screen stay, with one line above them.
   const [loadFailed, setLoadFailed] = useState(false)
@@ -241,8 +290,12 @@ export default function SupplierInvoicesPage() {
   // way, or its read failed with only the open invoices on screen), a search
   // claims nothing about the settled ones: no hidden-hits count, no "no
   // match".
-  const [wholeRegisterLoaded, setWholeRegisterLoaded] = useState(false)
+  const [wholeRegisterLoaded, setWholeRegisterLoaded] = useState(lastRead !== null)
   const loadSeq = useRef(0)
+  // The whole register on screen is a complete read with none on its way:
+  // false from the start of a read until the whole register lands. Only then
+  // is the list kept on the way to one of its invoices (supplierInvoiceListLastRead).
+  const wholeReadOnScreen = useRef(lastRead !== null)
   // ?tab= opens a status tab directly: the Att göra row and the byrå client
   // list link to Att betala (to_pay) and the attest queue (registered).
   // Without one the list opens on Att hantera.
@@ -259,12 +312,16 @@ export default function SupplierInvoicesPage() {
   const attests = companyAttestsSupplierInvoices(companySettings?.accounting_method, attestPolicyOn)
   // The register against 2440, in the top bar: read once the list is on
   // screen, and nothing shows until it has arrived (lib/reports/reskontra-tie.ts).
-  const reskontraTie = useReskontraTie('supplier', {
+  const { tie: reskontraTie, expected: reskontraExpected } = useReskontraTie('supplier', {
     enabled: !isLoading,
     accountingMethod: companySettings ? (companySettings.accounting_method ?? null) : undefined,
   })
   const reskontraLine = reskontraTie ? <ReskontraTieSentence tie={reskontraTie} ledger="supplier" /> : null
-  const [searchTerm, setSearchTerm] = useState('')
+  // The search and the sort open from the address as the tab does
+  // (lib/navigation/list-view-query.ts), so Back from an invoice, its link
+  // back here and a reload show the list as it was. Read once, on mount;
+  // from then on the state is the view and the address follows it (listHref).
+  const [searchTerm, setSearchTerm] = useState(() => readListSearch(searchParams))
   // The list draws its first 100 rows and more on request, as the invoice
   // list does. It drew every row: 8 500 for the largest register in
   // production, each with its links, chips and checkboxes, on every render
@@ -273,16 +330,46 @@ export default function SupplierInvoicesPage() {
   const [visibleCount, setVisibleCount] = useState(SHOW_MORE_STEP)
   const resetPaging = () => setVisibleCount(SHOW_MORE_STEP)
   // null = the API's default order (förfallodatum stigande).
-  const [sort, setSort] = useState<SupplierInvoiceListSort | null>(null)
+  const [sort, setSort] = useState<SupplierInvoiceListSort | null>(() =>
+    readListSort(searchParams, SUPPLIER_INVOICE_LIST_SORT_COLUMNS),
+  )
+  // The extra columns this person switched on, stored on the person
+  // (ui_state.si_columns), so the choice follows them to every company.
+  const { uiState } = useUiState()
+  const [shownColumnIds, setShownColumnIds] = useState<string[] | null>(null)
+  const extraColumns = useMemo(
+    () => resolveSupplierInvoiceColumns({ shown: shownColumnIds ?? uiState?.si_columns?.shown }),
+    [shownColumnIds, uiState?.si_columns?.shown],
+  )
+  const toggleExtraColumn = (id: SupplierInvoiceOptionalColumnId) => {
+    const next = toggleSupplierInvoiceColumn(extraColumns, id)
+    // A column taken away takes its sort with it: the list never stays
+    // ordered by a column nobody can see.
+    if (sort?.column === id && !next.includes(id)) setSort(null)
+    setShownColumnIds(next)
+    persistUiState({ si_columns: { shown: next } })
+  }
   // Grouping sits behind a gear at the right and Betalfiler is in the nav,
   // so the toolbar is the status chip, the search and the year.
   const [groupMode, setGroupMode] = useState<GroupMode>(() => {
     const param = searchParams.get('group')
     return param && GROUP_MODES.includes(param as never) ? (param as GroupMode) : 'none'
   })
+  // The address follows the view with the History API, the way the verifikat
+  // list does it: no navigation and no server render per search, tab or sort.
+  // Each default owns the address without its key; ?new=, ?inbox_item_id=
+  // and ?supplier= (the register dialog) stay as they are, and the view's own
+  // address (listHref) never holds them.
+  const { href: listHref, flush: flushListAddress } = useListViewAddress('/supplier-invoices', {
+    tab: activeTab === DEFAULT_SUPPLIER_INVOICE_LIST_TAB ? null : activeTab,
+    group: groupMode === 'none' ? null : groupMode,
+    q: searchTerm,
+    ...listSortKeys(sort),
+  })
   // Fiscal-year scope (convention 8): null = all years.
   // The year is app-wide context (the sidebar); "all years" lists everything.
-  const { period: fyPeriod } = useFiscalScope()
+  const { period: fyPeriod, followPeriodId } = useFiscalScope()
+  const emptyYear = useEmptyYearOffer(fyPeriod?.id ?? null)
   // A new tab, search or year starts the list from its first rows again.
   const changeTab = (tab: ListTab) => {
     setActiveTab(tab)
@@ -329,6 +416,13 @@ export default function SupplierInvoicesPage() {
   // A viewer registers nothing, so the link opens nothing for one (use-can-write.ts).
   const showNewInvoice = canWrite && searchParams.has('new')
   const inboxItemId = searchParams.get('inbox_item_id')
+  // ?supplier= (a supplier card's Ny faktura) opens the dialog with that
+  // supplier chosen. The form only selects it from the company's own supplier
+  // list; an inbox item's reading decides the supplier itself. Like ?new=,
+  // it is the dialog's and never the list view's: closeNewInvoice drops it
+  // and a registration replaces the dialog's address, so Back never reopens
+  // the dialog with it.
+  const initialSupplierId = inboxItemId ? null : searchParams.get('supplier')
   const closeNewInvoice = () => router.replace('/supplier-invoices', { scroll: false })
   const openNewInvoice = () => router.push('/supplier-invoices?new=1', { scroll: false })
 
@@ -341,6 +435,7 @@ export default function SupplierInvoicesPage() {
     // replaying the entrance animation.
     const firstLoad = invoices.length === 0
     if (firstLoad) setIsLoading(true)
+    wholeReadOnScreen.current = false
     const readList = async (status: 'unsettled' | 'all') => {
       const res = await fetch(`/api/supplier-invoices?status=${status}&attest=1`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -371,6 +466,7 @@ export default function SupplierInvoicesPage() {
       const data = await whole
       wholeLanded = true
       if (!isCurrent()) return
+      wholeReadOnScreen.current = true
       setInvoices(data)
       setWholeRegisterLoaded(true)
       setLoadFailed(false)
@@ -388,7 +484,7 @@ export default function SupplierInvoicesPage() {
 
   // Invoices whose stated bank details hold their payment back: a marker per
   // row (lib/payments/payee-alerts.ts). Marker data only: the list renders without it.
-  const [payeeMarkers, setPayeeMarkers] = useState<Map<string, PayeeAlertMarker>>(new Map())
+  const [payeeMarkers, setPayeeMarkers] = useState<Map<string, PayeeAlertMarker>>(() => lastRead?.payeeMarkers ?? new Map())
   async function fetchPayeeMarkers() {
     try {
       setPayeeMarkers(await fetchPayeeAlertMarkers())
@@ -411,11 +507,17 @@ export default function SupplierInvoicesPage() {
   // refresh the list in place.
   const handleCreated = (invoiceId?: string) => {
     if (inboxItemId) {
-      router.push('/e/general/invoice-inbox')
+      router.push(inboxPageHref)
       return
     }
     if (invoiceId) {
-      router.push(`/supplier-invoices/${invoiceId}`)
+      // The rows on screen do not hold the invoice just registered, so they
+      // are not kept for the way back from it (lib/lists/last-read.ts).
+      wholeReadOnScreen.current = false
+      // In place of the dialog's address (?new=, ?supplier=): Back from the
+      // invoice goes to where the dialog was opened from, never into a
+      // second registration of the same invoice.
+      router.replace(`/supplier-invoices/${invoiceId}`)
       return
     }
     closeNewInvoice()
@@ -525,25 +627,43 @@ export default function SupplierInvoicesPage() {
     return `${meta?.label ?? key} (${count})`
   }
 
+  // The grouping reaches the address (?group=) through useListViewAddress above.
   const updateGroup = (mode: GroupMode) => {
     setGroupMode(mode)
     resetPaging()
-    const params = new URLSearchParams(searchParams.toString())
-    // Flat is the default, so it owns the URL-less state; every other mode
-    // is written out so it round-trips through reload and back-navigation.
-    if (mode === 'none') params.delete('group')
-    else params.set('group', mode)
-    const qs = params.toString()
-    router.replace(qs ? `/supplier-invoices?${qs}` : '/supplier-invoices', { scroll: false })
   }
 
   // Detail-pager context: the list as rendered (filtered + sectioned +
-  // sorted), written when the user navigates into a row.
+  // sorted), written when the user navigates into a row. The list's own
+  // address rides along for the invoice's link back here.
   const rememberListContext = () => {
+    // A search still resting reaches the address before the row's navigation.
+    flushListAddress()
     writeListContext(listContextKey('supplier-invoices', company?.id), {
       ids: orderedInvoices.map((inv) => inv.id),
+      href: listHref,
     })
   }
+
+  // The list as it stands, for the way back (supplierInvoiceListLastRead):
+  // only the whole register with no read on its way. Taken when the list
+  // unmounts, and kept only when the address it left for is one of its
+  // invoices: a row opened in a new tab, or a navigation that never happens,
+  // keeps nothing.
+  const listAsItStands = useRef<() => { key: string; read: SupplierInvoiceListLastRead } | null>(() => null)
+  useEffect(() => {
+    listAsItStands.current = () => {
+      if (!company || !wholeReadOnScreen.current || isLoading || loadFailed || historyPending) return null
+      return { key: lastReadKey(company.id), read: { invoices, payeeMarkers } }
+    }
+  })
+  useEffect(
+    () => () => {
+      const kept = isRecordPath(window.location.pathname, SUPPLIER_INVOICE_RECORD_BASE) ? listAsItStands.current() : null
+      if (kept) supplierInvoiceListLastRead.set(kept.key, kept.read)
+    },
+    [],
+  )
 
   // Each segment's count, over every year (the rows follow the sidebar's year).
   const segmentCounts = Object.fromEntries(
@@ -567,6 +687,11 @@ export default function SupplierInvoicesPage() {
     { rangeIds: visibleInvoices.filter(isRowSelectable).map((inv) => inv.id) },
   )
   const { selectedIds, toggle: toggleSelect } = selection
+  // What the picked invoices come to, per currency: the sum to have in the
+  // bank before paying them.
+  const selectedAmountLabel = selectionTotals(selectableInvoices.filter((inv) => selectedIds.has(inv.id)))
+    .map((total) => formatCurrency(total.amount, total.currency))
+    .join(', ')
 
   // Labels the excluded rows in the payment dialog ("Derome CD3014794407"),
   // so a server-side exclusion never reads as a bare UUID. An invoice without
@@ -697,6 +822,8 @@ export default function SupplierInvoicesPage() {
         return t('attest_blocked')
       case 'below_threshold':
         return t('attest_below_threshold')
+      case 'supplier_never':
+        return t('attest_supplier_never')
       case 'attested': {
         const date = shortDate(attest.at, locale)
         return attest.by ? t('attest_attested_by', { name: attest.by, date }) : t('attest_attested_at', { date })
@@ -758,11 +885,21 @@ export default function SupplierInvoicesPage() {
           )}
         </PageHeaderActions>
       </div>
-      {reskontraLine && (
+      {/* Kept from the first paint, so the list does not move when it lands. */}
+      {(reskontraLine || reskontraExpected) && (
         <PageHeaderBelow>
-          <p>{reskontraLine}</p>
+          <p className="min-h-5">
+            {reskontraLine}
+            <span aria-hidden="true" />
+          </p>
         </PageHeaderBelow>
       )}
+
+      {/* The list holds supplier invoices only. Someone who looks here for a
+          card purchase or an expense is told where those start. */}
+      <p className="max-w-2xl text-[13px] text-muted-foreground">{t('where_receipts')}</p>
+
+      <SelfBillingDraftsSection onIssued={() => void fetchInvoices()} />
 
       {/* Toolbar (V7 list toolbars): the view segments first, the remaining
           status views in the Status picker, then sök and Mer at the right
@@ -786,7 +923,8 @@ export default function SupplierInvoicesPage() {
               ) : (
                 t(TAB_LABEL_KEYS[tab])
               ),
-              count: segmentCounts[tab],
+              // Not known until the list is read: a 0 then would be a claim.
+              count: isLoading || (loadFailed && invoices.length === 0) ? undefined : segmentCounts[tab],
             }))}
           />
         </div>
@@ -804,6 +942,14 @@ export default function SupplierInvoicesPage() {
             label: t(TAB_LABEL_KEYS[tab]),
           }))}
         />
+        {/* The way into paying several at once, in view before anything is
+            ticked: the row boxes show only on hover, and the bulk bar (which
+            also offers it) only once a row is ticked. */}
+        {canWrite && selectedIds.size === 0 && selectableInvoices.length > 1 && (
+          <Button variant="outline" size="toolbar" onClick={selection.selectAll}>
+            {t('bulk_select_all', { count: selectableInvoices.length })}
+          </Button>
+        )}
         <ToolbarSearch
           containerClassName={TOOLBAR_SEARCH_END_CLASS}
           placeholder={t('search_placeholder')}
@@ -843,6 +989,7 @@ export default function SupplierInvoicesPage() {
         selection={selection}
         selectableCount={selectableInvoices.length}
         countLabel={t('bulkbar_selected', { count: selectedIds.size })}
+        amountLabel={selectedAmountLabel}
         selectAllLabel={t('bulk_select_all', { count: selectableInvoices.length })}
         clearLabel={t('bulk_clear')}
       >
@@ -864,17 +1011,16 @@ export default function SupplierInvoicesPage() {
       )}
 
       {isLoading || (historyPending && activeTab === 'paid') ? (
-        <LateReveal>
-          {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-48" />
-              <Skeleton className="ml-auto h-3.5 w-16" />
-              <Skeleton className="hidden h-3.5 w-20 sm:block" />
-              <Skeleton className="h-3.5 w-20" />
-              <Skeleton className="h-3.5 w-16" />
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={6}
+          columns={[
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-16', right: true },
+            { bar: 'w-20', cell: 'hidden sm:table-cell', right: true },
+            { bar: 'w-20', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailed && invoices.length === 0 ? (
         <LoadError title={t('load_failed_title')} onRetry={() => void fetchInvoices()} />
       ) : filteredInvoices.length === 0 && isSearching ? (
@@ -902,12 +1048,28 @@ export default function SupplierInvoicesPage() {
           />
         ) : (
           // Left to handle, all of it dated in another räkenskapsår than the
-          // sidebar's: the view never says nothing is left when something is.
+          // sidebar's: the view never says nothing is left when something is,
+          // and the way to those invoices is one click.
           <DataListEmpty
             icon={<DocumentArrowUpIcon className="h-6 w-6" />}
             title={t('empty_outstanding_other_years', { count: outstandingCount })}
+            action={
+              <Button variant="outline" size="toolbar" onClick={() => followPeriodId(null)}>
+                {tFiscalYear('empty_show_all')}
+              </Button>
+            }
           />
         )
+      ) : filteredInvoices.length === 0 && searchedInvoices.length === 0 && wholeRegisterLoaded && emptyYear ? (
+        // Nothing dated in the chosen räkenskapsår, invoices in others: name
+        // the year and offer the current one instead of the first invoice.
+        <FiscalYearEmpty
+          offer={emptyYear}
+          icon={<DocumentArrowUpIcon className="h-6 w-6" />}
+          title={(year) => t('empty_year_title', { year })}
+          description={t('empty_year_description')}
+          onScopeChange={resetPaging}
+        />
       ) : filteredInvoices.length === 0 ? (
         // No search here: an empty register under Alla or the default view
         // offers the first invoice, another view says it has none.
@@ -929,14 +1091,16 @@ export default function SupplierInvoicesPage() {
            the wrapper scrolls sideways, Leverantör collapses to its header
            width and Status is cut at the edge. That is why the list carries
            one date (förfaller: the payer's date and the default order) and a
-           short Kvar header; fakturadatum lives in the detail view. The
+           short Kvar header. Fakturadatum, OCR and Moms are extra columns a
+           person switches on (EXTRA_COLUMN_CLASS), drawn only from the width
+           where they have room; below it they live in the detail view. The
            trailing column is one slot for the row's next step: Godkänn while
            attest is pending, the I banken bock (#2220) once attested; it is
            sized for the bock plus its label, the wider of the two. On a phone
            (below sm) the row is Leverantör, Förfaller, Belopp and that slot,
            sized to what it holds: Fakturanr and Status are in the detail view
            the row opens. */
-        <div className="-mx-2 overflow-x-auto">
+        <div className="@container -mx-2 overflow-x-auto">
           <table className="w-full border-collapse text-[13px]">
             <thead>
               <tr>
@@ -953,6 +1117,19 @@ export default function SupplierInvoicesPage() {
                   direction={sort?.column === 'number' ? sort.direction : null}
                   onSort={() => updateSort('number')}
                 />
+                {/* OCR does not sort: it is a reference to look up, not an order. */}
+                {extraColumns.has('ocr') && (
+                  <th className={cn(TH_CLASS, EXTRA_COLUMN_CLASS)}>{t('th_ocr')}</th>
+                )}
+                {extraColumns.has('invoice_date') && (
+                  <SortableTh
+                    label={t('th_invoice_date')}
+                    className={cn('text-right', EXTRA_COLUMN_CLASS)}
+                    align="right"
+                    direction={sort?.column === 'invoice_date' ? sort.direction : null}
+                    onSort={() => updateSort('invoice_date')}
+                  />
+                )}
                 <SortableTh
                   label={t('th_due_date')}
                   className="text-right"
@@ -967,6 +1144,15 @@ export default function SupplierInvoicesPage() {
                   direction={sort?.column === 'amount' ? sort.direction : null}
                   onSort={() => updateSort('amount')}
                 />
+                {extraColumns.has('vat') && (
+                  <SortableTh
+                    label={t('th_vat')}
+                    className={cn('text-right', EXTRA_COLUMN_CLASS)}
+                    align="right"
+                    direction={sort?.column === 'vat' ? sort.direction : null}
+                    onSort={() => updateSort('vat')}
+                  />
+                )}
                 <SortableTh
                   label={t('th_remaining')}
                   className="hidden text-right lg:table-cell"
@@ -980,7 +1166,40 @@ export default function SupplierInvoicesPage() {
                   direction={sort?.column === 'status' ? sort.direction : null}
                   onSort={() => updateSort('status')}
                 />
-                <th className={cn(TH_CLASS, 'sm:w-[108px]')} aria-hidden="true"></th>
+                <th className={cn(TH_CLASS, 'text-right sm:w-[108px]')}>
+                  {/* The extra columns, chosen per person. It sits on the
+                      table it changes, as on Transaktioner, and only where
+                      the columns have room. */}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className={cn(
+                          '-my-2 align-middle text-muted-foreground hover:text-foreground',
+                          EXTRA_COLUMN_CHOOSER_CLASS,
+                        )}
+                        aria-label={t('columns_button')}
+                        title={t('columns_button')}
+                      >
+                        <AdjustmentsHorizontalIcon className="h-4 w-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="min-w-[12rem]">
+                      <DropdownMenuLabel>{t('columns_label')}</DropdownMenuLabel>
+                      {SUPPLIER_INVOICE_OPTIONAL_COLUMNS.map((c) => (
+                        <DropdownMenuItem
+                          key={c.id}
+                          onSelect={(e) => e.preventDefault()}
+                          onClick={() => toggleExtraColumn(c.id)}
+                        >
+                          <CheckIcon className={cn('h-4 w-4', extraColumns.has(c.id) ? 'opacity-100' : 'opacity-0')} />
+                          {t(c.labelKey)}
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </th>
               </tr>
             </thead>
             <tbody className="stagger-enter">
@@ -1052,7 +1271,7 @@ export default function SupplierInvoicesPage() {
                     {showHeader && (
                       <tr data-no-stagger>
                         <td
-                          colSpan={canWrite ? 9 : 8}
+                          colSpan={(canWrite ? 9 : 8) + extraColumns.size}
                           className={cn(
                             'border-b-hairline px-1 pb-1.5 text-xs font-medium text-muted-foreground',
                             rowIndex === 0 ? 'pt-4' : 'pt-6',
@@ -1130,9 +1349,27 @@ export default function SupplierInvoicesPage() {
                         </Badge>
                       )}
                       {referenceHit && (
-                        <span className="block text-xs text-muted-foreground">{referenceHit}</span>
+                        <span
+                          className={cn(
+                            'block text-xs text-muted-foreground',
+                            // The OCR column shows it where it has room.
+                            extraColumns.has('ocr') && WHERE_EXTRA_COLUMNS_SHOW_HIDDEN_CLASS,
+                          )}
+                        >
+                          {referenceHit}
+                        </span>
                       )}
                     </td>
+                    {extraColumns.has('ocr') && (
+                      <td className={cn(TD_CLASS, 'whitespace-nowrap tabular-nums text-muted-foreground', EXTRA_COLUMN_CLASS)}>
+                        {inv.payment_reference || '-'}
+                      </td>
+                    )}
+                    {extraColumns.has('invoice_date') && (
+                      <td className={cn(TD_CLASS, 'whitespace-nowrap text-right date-figures text-muted-foreground', EXTRA_COLUMN_CLASS)}>
+                        {formatDate(inv.invoice_date)}
+                      </td>
+                    )}
                     <td className={cn(TD_CLASS, 'whitespace-nowrap text-right date-figures text-muted-foreground')}>
                       {formatDate(inv.due_date)}
                     </td>
@@ -1146,6 +1383,13 @@ export default function SupplierInvoicesPage() {
                         ore_rounding: inv.ore_rounding,
                       }).toPay, inv.currency)}
                     </td>
+                    {/* The stored moms in the invoice's currency, as the
+                        detail page shows it. */}
+                    {extraColumns.has('vat') && (
+                      <td className={cn(TD_CLASS, 'whitespace-nowrap text-right tabular-nums rr-mask', EXTRA_COLUMN_CLASS)}>
+                        {formatRowAmount(inv.vat_amount, inv.currency)}
+                      </td>
+                    )}
                     <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right tabular-nums rr-mask lg:table-cell')}>
                       {formatRowAmount(inv.remaining_amount, inv.currency)}
                     </td>
@@ -1175,10 +1419,20 @@ export default function SupplierInvoicesPage() {
                         )}
                         {/* A standing "I banken" tick is its own mark on the
                             row (the bock in the trailing cell): no second chip. */}
-                        {openPayment && !(openPayment === 'bank_entered' && showBankEntered) && (
-                          <Badge variant="outline" className="font-normal">
-                            {t(OPEN_PAYMENT_MARKER_LABEL_KEYS[openPayment])}
-                          </Badge>
+                        {/* One that waits for a signature leads to where it is signed. */}
+                        {openPayment === 'bank_payment_unsigned' ? (
+                          <IntentLink href="/payments" onClick={(e) => e.stopPropagation()} title={t('bank_payment_unsigned_link_title')}>
+                            <Badge variant="outline" className="font-normal hover:bg-secondary/60">
+                              {t(OPEN_PAYMENT_MARKER_LABEL_KEYS[openPayment])}
+                            </Badge>
+                          </IntentLink>
+                        ) : (
+                          openPayment &&
+                          !(openPayment === 'bank_entered' && showBankEntered) && (
+                            <Badge variant="outline" className="font-normal">
+                              {t(OPEN_PAYMENT_MARKER_LABEL_KEYS[openPayment])}
+                            </Badge>
+                          )
                         )}
                         {awaitsAutoDebit(inv) && (
                           <Badge variant="outline" className="font-normal">
@@ -1267,6 +1521,7 @@ export default function SupplierInvoicesPage() {
             if (!open) closeNewInvoice()
           }}
           inboxItemId={inboxItemId}
+          initialSupplierId={initialSupplierId}
           onCreated={handleCreated}
         />
       )}

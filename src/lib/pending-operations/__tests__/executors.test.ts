@@ -23,6 +23,10 @@ vi.mock('@/lib/import/sie-jobs',async (importOriginal)=>({
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
+// Every plan emails; the month's free emails have their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
+
 // The signed bank payment read: mocked so it takes no slot in the Supabase
 // mock; pinned by lib/payments/orders/__tests__/signed-payment.test.ts.
 vi.mock('@/lib/payments/orders/signed-payment', async (importOriginal) => ({
@@ -548,15 +552,20 @@ describe('commitPendingOperation: credit-note issuance guard', () => {
     expect(result.error).toContain('kreditfakturans sida')
   })
 
-  // crm#2061: an issued credit note cannot be emailed by any door, and the
-  // refusal named a send flow that does not exist.
-  it.each(['send_invoice', 'mark_invoice_sent'] as const)(
-    '%s on an issued credit note says how it reaches the customer',
-    async (type) => {
+  // The refusal once named a send flow that does not exist. Mark-sent
+  // never delivers an issued credit note; the agent's send emails one that
+  // is still at sent (invoice-issue-executors.test.ts) and refuses one past
+  // it, as here.
+  it.each([
+    ['send_invoice', 'paid'],
+    ['mark_invoice_sent', 'sent'],
+  ] as const)(
+    '%s on an issued credit note (%s) says how it reaches the customer',
+    async (type, status) => {
       const { supabase, enqueue } = createQueuedMockSupabase()
       enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
       enqueue({
-        data: makeInvoice({ id: 'credit-1', status: 'sent', credited_invoice_id: 'invoice-1' }),
+        data: makeInvoice({ id: 'credit-1', status, credited_invoice_id: 'invoice-1' }),
         error: null,
       })
       enqueue({ data: null, error: null }) // dispatcher's rejected update
@@ -670,6 +679,30 @@ describe('commitPendingOperation: credit-note issuance guard', () => {
     expect(mockRecordManualInvoiceDelivery).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('commitPendingOperation: the free emails at each send', () => {
+  it('answers a send past the month\'s free emails 409 before anything is read or numbered, and hands the op back', async () => {
+    freeEmailLimitRefusal
+      .mockResolvedValueOnce(null) // the gate before the claim: room when it was asked
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'EMAIL_FREE_LIMIT_REACHED',
+        details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+        messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+      })
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: null, error: null }) // the op handed back to pending
+
+    const op = makePendingOp({ operation_type: 'send_invoice', params: { invoice_id: 'invoice-1' } })
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result).toMatchObject({ status: 'failed', http_status: 409, code: 'EMAIL_FREE_LIMIT_REACHED' })
+    expect(result.error).toBe('Månadens 25 mejl som ingår utan abonnemang är skickade.')
+    expect(freeEmailLimitRefusal).toHaveBeenNthCalledWith(2, 'company-1')
+    expect(ensureInvoiceNumber).not.toHaveBeenCalled()
+  })
 })
 
 describe('commitPendingOperation: invoice send payment account guard', () => {
@@ -1216,7 +1249,7 @@ describe('commitPendingOperation: import_sie', () => {
         operation_status: 'pending',
         data: { remediation: { tool: 'gnubok_sie_import_status' } },
       })
-      expect(result.error).toMatch(/^En annan SIE-import för företaget är inte klar än\./)
+      expect(result.error).toMatch(/^En SIE-import för företaget är inte klar än\./)
     })
 
     it('closes it at any other door, still with the code instead of a server error', async () => {
@@ -2053,6 +2086,28 @@ describe('commitPendingOperation: link_document_to_voucher', () => {
     expect(result.error).toBe('Bilagan är redan kopplad till en verifikation och kopplingen kan inte ändras (BFL 5 kap 6 §).')
   })
 
+  it('stays pending, TRANSIENT_ERROR, while an SIE import holds the verifikat\'s year (55P03): the same approval goes through shortly', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null })                              // CAS claim
+    enqueue({ data: { id: 'doc-1', journal_entry_id: null }, error: null })     // doc fetch
+    enqueue({ data: { id: 'je-1' }, error: null })                              // shared check: the verifikat
+    enqueue({ data: { id: 'je-1' }, error: null })                              // linkToJournalEntry: JE ownership
+    enqueue({
+      data: null,
+      error: { code: '55P03', message: 'could not obtain lock on row in relation "fiscal_periods"' },
+    })                                                                           // linkToJournalEntry: the held year refuses
+    enqueue({ data: null, error: null })                                         // the claim is released
+
+    const result = await commitPendingOperation(
+      supabase as never, 'user-1', 'company-1', makePendingOp(baseOp),
+    )
+    expect(result.status).toBe('failed')
+    expect(result.http_status).toBe(503)
+    expect(result.code).toBe('TRANSIENT_ERROR')
+    expect(result.operation_status).toBe('pending')
+    expect(result.error).toBe(getErrorEntry('TRANSIENT_ERROR')!.message_sv)
+  })
+
   it('happy path: links doc to verifikation with no prior journal_entry_id', async () => {
     const { supabase, enqueue, calls, findCall } = createQueuedMockSupabase()
     enqueue({ data: { id: 'op-1' }, error: null })                              // CAS claim
@@ -2283,6 +2338,28 @@ describe('commitPendingOperation: link_documents_to_vouchers', () => {
       linked_count: 2,
       skipped_count: 0,
     })
+  })
+
+  it('stays pending, TRANSIENT_ERROR, when an SIE import held every row\'s year (55P03): nothing was written', async () => {
+    const HELD = { code: '55P03', message: 'could not obtain lock on row in relation "fiscal_periods"' }
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    for (const row of ['1', '2']) {
+      enqueue({ data: { id: `doc-${row}`, journal_entry_id: null }, error: null }) // doc fetch
+      enqueue({ data: { id: `je-${row}` }, error: null }) // shared check: the verifikat
+      enqueue({ data: { id: `je-${row}` }, error: null }) // linkToJournalEntry: JE ownership
+      enqueue({ data: null, error: HELD }) // linkToJournalEntry: the held year refuses
+    }
+    enqueue({ data: null, error: null }) // the claim is released
+
+    const result = await commitPendingOperation(
+      supabase as never, 'user-1', 'company-1', makePendingOp(baseOp),
+    )
+    expect(result.status).toBe('failed')
+    expect(result.http_status).toBe(503)
+    expect(result.code).toBe('TRANSIENT_ERROR')
+    expect(result.operation_status).toBe('pending')
+    expect(result.error).toBe(getErrorEntry('TRANSIENT_ERROR')!.message_sv)
   })
 
   it('mixed batch: a missing document is skipped without blocking the other rows', async () => {

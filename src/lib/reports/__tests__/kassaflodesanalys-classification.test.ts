@@ -49,6 +49,8 @@ function makeClient(entries: Entry[], opening: Line[], periodStart = '2026-01-01
     for (const method of ['select', 'eq', 'neq', 'in', 'not', 'order']) builder[method] = () => builder
     builder.range = (start: number, end: number) => { bounds = [start, end]; return builder }
     builder.single = async () => result()
+    // k3_transitions: no transition to K3 made.
+    builder.maybeSingle = async () => ({ data: null, error: null })
     builder.then = (resolve: (value: ReturnType<typeof result>) => void) => resolve(result())
     return builder
   })
@@ -192,9 +194,10 @@ describe('kassaflödesanalys classifies every account', () => {
       delta_varulager: 0,
       delta_kortfristiga_skulder: -60_000,
       skatt_betald: 0,
-      koncernbidrag: 30_000,
+      // Koncernbidrag are financing, as in the K3 statement.
+      koncernbidrag: 0,
       ovriga_poster: 0,
-      total: 1_000,
+      total: -29_000,
     })
     expect(report.investerings).toEqual({
       forvarv_anlaggningar: -40_000,
@@ -207,7 +210,9 @@ describe('kassaflödesanalys classifies every account', () => {
       utdelningar: 0, // 8999 against 2099 is not a cash flow
       nyemission: 0,
       erhallna_aktieagartillskott: 0,
-      total: -420_000,
+      // Booked against 1660 and settled within the year: paid.
+      koncernbidrag: 30_000,
+      total: -390_000,
     })
     expect(report.unclassified_accounts).toEqual([])
   })
@@ -290,6 +295,7 @@ describe('kassaflödesanalys classifies every account', () => {
       utdelningar: -40_000,
       nyemission: 25_000,
       erhallna_aktieagartillskott: 0,
+      koncernbidrag: 0,
       total: 5_000,
     })
     expect(report.lopande.total).toBe(0)

@@ -3,7 +3,7 @@ import type { ApiKeyScope } from '@/lib/auth/api-keys'
 // Pure data module (no server imports): the same classifier the settings UI
 // and the v1 REST wrapper use, so "what counts as a write" has one owner.
 import { scopeKind } from '@/lib/auth/scope-catalog'
-import { roleAllowsScope } from '@/lib/auth/invoicer-role'
+import { INVOICER_ROUTE_REFUSAL, roleAllowsMcpTool, roleAllowsScope, roleReadsMcpResources } from '@/lib/auth/invoicer-role'
 import { getMultiUserState, isMembershipDormant } from '@/lib/entitlements/multi-user'
 import { getUserCompanies } from '@/lib/company/context'
 import { readLiveMembership, type LiveMembership } from '@/lib/company/company-access'
@@ -17,6 +17,8 @@ import {
 } from '@/lib/portfolio/scope'
 import type { CompanyRole } from '@/types'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { codedRefusal } from '@/lib/errors/refusal'
+import { toError } from '@/lib/errors/to-error'
 import { createLogger } from '@/lib/logger'
 import { COMPANY_PIN_QUERY_PARAM } from './tool-namespace'
 import { handleAwareInputSchema } from './handle-args'
@@ -142,27 +144,52 @@ export function isOperationScopedTool(toolName: string): boolean {
 }
 
 /**
- * Company of a pending operation, or null when the id is absent, malformed
- * or unknown (the tool itself then answers "not found" for the default
- * company, exactly as before). Never throws: a lookup failure must not turn
- * an approval into a routing error.
+ * Company of a pending operation the caller reaches, or null when the id is
+ * absent, malformed or unknown, or names an operation in a company whose
+ * pending operations the caller does not reach (reachesPendingOperationsOf).
+ * The tool itself then answers "not found" for the default company, so an
+ * operation out of reach is answered exactly as an unknown one: the answer
+ * never tells whether the id exists in a company the caller does not reach.
+ *
+ * An operation this connection staged itself goes to its company whatever
+ * the person's role there (still within the allowlist, a live membership and
+ * an unpaused seat): the caller holds its id already, and the role gate of
+ * that company then explains why approving or withdrawing it is refused,
+ * where "not found" would read as gone and invite staging it again. Staged
+ * by this connection is what the row records and withdraw.ts decides
+ * ownership on: actor_id is the credential that staged it, user_id the
+ * person it acts for.
+ *
+ * A failed read of the operation still routes nothing (the tool then answers
+ * for the default company). A failed read of the membership in its company is
+ * thrown as a retryable TRANSIENT_ERROR: answering "not found" would be wrong
+ * about an operation that exists.
  */
 export async function resolveOperationCompanyId(
   supabase: SupabaseClient,
-  operationId: unknown
+  operationId: unknown,
+  caller: PendingOperationCaller
 ): Promise<string | null> {
   if (typeof operationId !== 'string' || !UUID_PATTERN.test(operationId)) return null
+  let row: { company_id?: unknown; user_id?: unknown; actor_id?: unknown } | null
   try {
     const { data } = await supabase
       .from('pending_operations')
-      .select('company_id')
+      .select('company_id, user_id, actor_id')
       .eq('id', operationId)
       .maybeSingle()
-    const companyId = (data as { company_id?: unknown } | null)?.company_id
-    return typeof companyId === 'string' && UUID_PATTERN.test(companyId) ? companyId : null
+    row = data as typeof row
   } catch {
     return null
   }
+  const companyId = row?.company_id
+  if (typeof companyId !== 'string' || !UUID_PATTERN.test(companyId)) return null
+  const stagedByCaller =
+    typeof caller.apiKeyId === 'string' &&
+    caller.apiKeyId !== '' &&
+    row?.actor_id === caller.apiKeyId &&
+    row?.user_id === caller.userId
+  return (await reachesPendingOperationsOf(supabase, caller, companyId, { anyRole: stagedByCaller })) ? companyId : null
 }
 
 /**
@@ -312,16 +339,30 @@ export function companyEchoPayload(result: unknown, company: CompanyEcho): unkno
 
 /**
  * Companies the caller could have meant, for a NOT_FOUND / FORBIDDEN company
- * answer, and the cross-company pending list: the same set
+ * answer, and (narrowed by role, listPendingOperationCompanies) the
+ * cross-company pending list: the same set
  * gnubok_list_companies returns, reduced to id and name, minus companies the
  * multi-user seat gate pauses for this user (the shared rule,
  * resolveDormantCompanyIds). Best effort: a lookup failure yields an empty
  * list, never an error on top of the error being reported.
+ *
+ * `throwOnFailure` is for a caller that acts on the set, where no companies
+ * would read as an answer (the batch approval took a failed read for "nothing
+ * left to approve"): the failed membership read is thrown instead. Display
+ * names stay best effort either way.
+ *
+ * `roleScope` leaves out the memberships whose role may not use that scope
+ * (roleAllowsScope, lib/auth/invoicer-role.ts), for a caller that reads one
+ * kind of record across companies: the dispatcher's role gate checks only the
+ * company a call runs for, so a read across companies asks the same rule of
+ * every company it names. Without it every membership counts, whatever its
+ * role.
  */
 export async function listAccessibleCompanies(
   supabase: SupabaseClient,
   userId: string,
-  allowedCompanyIds?: CompanyAllowlist
+  allowedCompanyIds?: CompanyAllowlist,
+  options: { throwOnFailure?: boolean; roleScope?: ApiKeyScope } = {}
 ): Promise<Array<{ company_id: string; name: string }>> {
   try {
     type MembershipRow = {
@@ -341,6 +382,7 @@ export async function listAccessibleCompanies(
       return company &&
         company.archived_at === null &&
         isCompanyAllowed(allowedCompanyIds, company.id) &&
+        (options.roleScope === undefined || roleAllowsScope(membership.role, options.roleScope)) &&
         !dormant.has(membership.company_id)
         ? [company]
         : []
@@ -370,9 +412,86 @@ export async function listAccessibleCompanies(
       company_id: company.id,
       name: displayNames.get(company.id) ?? company.name,
     }))
-  } catch {
+  } catch (error) {
+    if (options.throwOnFailure) throw error
     return []
   }
+}
+
+/**
+ * What a membership's role must allow for its company's pending operations
+ * to be in reach across companies: reading them, the scope of
+ * gnubok_list_pending_operations, asked through the role's one rule
+ * (roleAllowsScope). The invoicing-only role has no pending_operations scope;
+ * a viewer reads them and stays in reach (approving there is refused by the
+ * company's own gate, as before).
+ */
+const PENDING_OPERATIONS_REACH_SCOPE: ApiKeyScope = 'pending_operations:read'
+
+/** Whose reach: the person, the key's allowlist or pin, and the key itself. */
+export interface PendingOperationCaller {
+  userId: string
+  allowedCompanyIds?: CompanyAllowlist
+  /** The connection's credential (pending_operations.actor_id of what it staged); none owns nothing. */
+  apiKeyId?: string | null
+}
+
+/**
+ * The companies whose pending operations this connection reaches across
+ * companies: listAccessibleCompanies (the pin or the key's allowlist, live
+ * memberships, no archived or seat-paused company), and of those only where
+ * the person's role may read pending operations. The cross-company list and
+ * the batch approval read this set, so a proposal in any other company is
+ * never read or named.
+ */
+export function listPendingOperationCompanies(
+  supabase: SupabaseClient,
+  userId: string,
+  allowedCompanyIds?: CompanyAllowlist,
+  options: { throwOnFailure?: boolean } = {}
+): Promise<Array<{ company_id: string; name: string }>> {
+  return listAccessibleCompanies(supabase, userId, allowedCompanyIds, {
+    ...options,
+    roleScope: PENDING_OPERATIONS_REACH_SCOPE,
+  })
+}
+
+/**
+ * listPendingOperationCompanies asked of one company, for routing an
+ * operation id by its company: the gate a call to that company passes
+ * (resolveMcpCompanyContext: the allowlist, a live membership, a seat the
+ * multi-user gate does not pause) and, unless `anyRole` (an operation the
+ * caller staged itself), a role that may read pending operations. Only that
+ * company's membership is read, not every membership with its seat state,
+ * which an approval by id would otherwise pay on every call.
+ *
+ * A refusal answers no. A membership read that failed is logged and thrown as
+ * a retryable TRANSIENT_ERROR: "could not check" is not "no".
+ */
+async function reachesPendingOperationsOf(
+  supabase: SupabaseClient,
+  caller: PendingOperationCaller,
+  companyId: string,
+  options: { anyRole?: boolean } = {}
+): Promise<boolean> {
+  let context: McpCompanyContext
+  try {
+    context = await resolveMcpCompanyContext({
+      supabase,
+      userId: caller.userId,
+      defaultCompanyId: null,
+      requestedCompanyId: companyId,
+      allowedCompanyIds: caller.allowedCompanyIds,
+    })
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code !== 'INTERNAL_ERROR') return false
+    log.error('operation routing: the membership in the operation company could not be read', toError(error), { companyId })
+    throw codedRefusal(
+      'TRANSIENT_ERROR',
+      'The company this operation belongs to could not be checked, so nothing was approved or changed. Repeat the call after a short wait.',
+    )
+  }
+  return options.anyRole === true || roleAllowsScope(context.role, PENDING_OPERATIONS_REACH_SCOPE)
 }
 
 /**
@@ -707,15 +826,30 @@ function assertIdList(values: unknown[], field: string): string[] {
   return ids
 }
 
-/** Why the write gate refuses a call: the invoicing-only role, a viewer, or a read-only connection. */
-export type McpWriteRefusal = 'ROLE_SCOPE_LIMITED' | ReadOnlyReason
+/**
+ * Why the write gate refuses a call: the invoicing-only role (outside its
+ * scopes, or at a tool that does what a dashboard route it does not reach
+ * does), a viewer, or a read-only connection.
+ */
+export type McpWriteRefusal = 'ROLE_SCOPE_LIMITED' | typeof INVOICER_ROUTE_REFUSAL.code | ReadOnlyReason
+
+/** The tool a call runs, as the invoicing role's rule reads it (lib/auth/invoicer-role.ts roleAllowsMcpTool). */
+export interface McpToolReach {
+  name: string
+  /** The operation a generated tool runs. */
+  operation?: string
+  /** True for a tool that stages its write instead of running it. */
+  stages: boolean
+}
 
 /** The write gate's verdict, null when the call may proceed (assertMcpCompanyWriteAccess throws on it). */
 export function mcpCompanyWriteRefusal(
   context: McpCompanyContext,
-  scope: ApiKeyScope | undefined
+  scope: ApiKeyScope | undefined,
+  tool?: McpToolReach
 ): McpWriteRefusal | null {
   if (!roleAllowsScope(context.role, scope)) return 'ROLE_SCOPE_LIMITED'
+  if (tool && !roleAllowsMcpTool(context.role, tool)) return INVOICER_ROUTE_REFUSAL.code
   if (!isTenantWriteScope(scope)) return null
   if (context.role === 'viewer') return 'ROLE_READ_ONLY'
   if (context.keyAccess === 'read') return 'CONNECTION_READ_ONLY'
@@ -740,7 +874,10 @@ export function mcpCompanyWriteRefusal(
  *
  * The invoicing-only role (lib/auth/invoicer-role.ts) is refused every tool,
  * read or write, outside the customer, invoice and article scopes, and every
- * company-scoped tool without a scope.
+ * company-scoped tool without a scope. Inside them, given the `tool`, it is
+ * refused one that runs on the call and does what a dashboard route the role
+ * does not reach does, and a staging tool whose preview shows what the role
+ * reads nowhere, with the dashboard's answer (roleAllowsMcpTool).
  *
  * `observe` hears the verdict before it is acted on (the permission shadow,
  * ./permission-shadow.ts); it never changes it, and a throwing observer is
@@ -749,9 +886,10 @@ export function mcpCompanyWriteRefusal(
 export function assertMcpCompanyWriteAccess(
   context: McpCompanyContext,
   scope: ApiKeyScope | undefined,
-  observe?: (refusal: McpWriteRefusal | null) => void
+  observe?: (refusal: McpWriteRefusal | null) => void,
+  tool?: McpToolReach
 ): void {
-  const refusal = mcpCompanyWriteRefusal(context, scope)
+  const refusal = mcpCompanyWriteRefusal(context, scope, tool)
   if (observe) {
     try {
       observe(refusal)
@@ -765,6 +903,7 @@ export function assertMcpCompanyWriteAccess(
       `This company membership has the Invoicing role: only tools for customers, invoices (quotes and orders included) and articles are allowed${scope ? `, and this one requires the "${scope}" scope` : ''}. Ask a company owner or admin to change the role.`
     )
   }
+  if (refusal === INVOICER_ROUTE_REFUSAL.code) throw invoicerRouteError()
   if (refusal === 'ROLE_READ_ONLY') {
     throw readOnlyToolError(
       refusal,
@@ -777,6 +916,23 @@ export function assertMcpCompanyWriteAccess(
       `This connection has read-only access to ${context.companyName}: tools that require the "${scope}" scope change company data and are refused there. Use read tools only, or give the connection write access to this company under Agents > Connect an agent.`
     )
   }
+}
+
+/** The dashboard's answer to the invoicing role outside its routes, as a thrown tool error. */
+function invoicerRouteError(): Error {
+  return Object.assign(codedError('FORBIDDEN', INVOICER_ROUTE_REFUSAL.messageEn), {
+    details: { code: INVOICER_ROUTE_REFUSAL.code },
+  })
+}
+
+/**
+ * Gate of resources/read: the data resources read the books, the bank, the
+ * archive and the company's state, which the invoicing-only role reads
+ * nowhere in the app (lib/auth/invoicer-role.ts roleReadsMcpResources).
+ * Called right after the company is resolved, before the resource reads.
+ */
+export function assertMcpResourceAccess(context: McpCompanyContext): void {
+  if (!roleReadsMcpResources(context.role)) throw invoicerRouteError()
 }
 
 /** readOnlyRefusal as a thrown tool error: the dispatch carries `details` to the agent (tool-result.ts). */

@@ -12,12 +12,17 @@ register flags must adopt the job API to obtain resumable execution.
   and a `resources` array. Company, actor and imported fiscal years come from the
   authenticated context and database. It responds `202` with `data.jobId`.
 - `GET` on that path, optionally with `?jobId=...`, returns persisted progress.
-  Without an ID it returns the latest job for the active company.
+  Without an ID it returns the latest job for the active company, and in
+  `earlier` the finished jobs before it that noted records (id, provider, date,
+  number), which the import page offers under "Tidigare importer".
 - `POST .../run` nudges a job. `POST .../retry` resumes records needing attention.
   Both take `jobId`. Retry can also take a renewed `consentId`; the source account
   must match. These routes use the extension dispatcher’s normal authorization.
-- A finished job whose records did not all succeed stops for review: phase
-  `completed`, state `needs_attention`. The wizard lists each record with its
+- A finished job ends as `completed` when every record it noted was imported
+  (has its `target_id`): an invoice whose verifikat or payment could not be told
+  for certain is listed on the result and holds nothing up
+  (migration 20261216162500). One with a record that was not imported stops for
+  review: phase `completed`, state `needs_attention`. The wizard lists each record with its
   reason, read from the record's own snapshot and receipt. `POST .../accept`
   (`jobId`) finishes it through `accept_provider_migration_job`: the job becomes
   `completed`, `review_accepted_at`/`review_accepted_by` say who accepted it, and
@@ -63,6 +68,18 @@ has run and `credited_invoice_id` is still NULL because the invoice it names is
 not among the imported ones. These warnings do not by themselves put
 every record into `needs_attention` and must be reviewed before later accounting
 actions. The existing mapper is reused without changing its VAT rules.
+
+A sales invoice the company already holds (by its source map, or adopted on
+its number) keeps its stored header, but not a payment state the provider has
+moved past: when the provider now reports it paid or part paid and nothing
+about its payment was decided here (still sent or overdue with nothing paid, no
+payment row, not a credit note and none credits it, no deduction, write-off,
+collection case, live autogiro debit or kontantmetod year-end carry), it takes
+the status, `paid_amount`, `remaining_amount` and `paid_at` the import writes
+for a new row (migration 20261201193000), and its receipt says
+`paymentStateFromProvider`. No voucher is written or linked. Running the
+register import again therefore brings an invoice imported open, and paid at
+the provider since, in line with the provider.
 
 A foreign-currency invoice is converted at import with our own rate index, but
 the source booked its verifikat at its own rate (crm#1039). When the verifikat

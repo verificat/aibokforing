@@ -28,6 +28,7 @@ import { archiveSupplier } from '@/lib/suppliers/archive-supplier'
 import { createSupplier } from '@/lib/suppliers/create-supplier'
 import { SupplierRecordSchema, updateSupplier } from '@/lib/suppliers/update-supplier'
 import { defineOperation } from './types'
+import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
 
 const SUPPLIER_EXAMPLE = {
   id: '0e9c…',
@@ -146,7 +147,13 @@ export const suppliersUpdate = defineOperation({
     archived_at: z.null().optional().describe('null un-archives an archived supplier.'),
   }),
   output: SupplierRecordSchema,
-  errorCodes: ['SUPPLIER_NOT_FOUND', 'SUPPLIER_DUPLICATE_ORG_NUMBER', 'VALIDATION_ERROR', 'DIMENSION_VALIDATION_FAILED'],
+  errorCodes: [
+    'SUPPLIER_NOT_FOUND',
+    'SUPPLIER_DUPLICATE_ORG_NUMBER',
+    'VALIDATION_ERROR',
+    'DIMENSION_VALIDATION_FAILED',
+    'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY',
+  ],
   http: {
     method: 'PATCH',
     path: '/api/v1/companies/:companyId/suppliers/:id',
@@ -173,7 +180,7 @@ export const suppliersUpdate = defineOperation({
       title: (input, preview) => {
         const changes = (preview?.changes ?? {}) as Record<string, { from?: unknown }>
         const name = changes.name?.from ?? preview?.name ?? input.name ?? ''
-        return `Uppdatera leverantör: ${String(name)}`.trim()
+        return mapTitleText(stagedTitle('update_supplier')`Uppdatera leverantör: ${String(name)}`, (text) => text.trim())
       },
     },
   },
@@ -232,7 +239,7 @@ export const suppliersArchive = defineOperation({
     ],
     stage: {
       pendingType: 'archive_supplier',
-      title: (_input, preview) => `Arkivera leverantör: ${String(preview?.name ?? '')}`.trim(),
+      title: (_input, preview) => mapTitleText(stagedTitle('archive_supplier')`Arkivera leverantör: ${String(preview?.name ?? '')}`, (text) => text.trim()),
     },
   },
   // The timestamp is taken when the call runs, at the dry run and again at

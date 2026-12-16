@@ -3,7 +3,7 @@ import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
 import { isLedgerCurrency, sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { findFiscalPeriod, validateBalance } from '@/lib/bookkeeping/engine'
-import { toEntryPreview } from '@/lib/bookkeeping/entry-preview'
+import { toEntryPreviewWithSeries } from '@/lib/bookkeeping/entry-preview'
 import { AccountsNotInChartError, FiscalPeriodNotFoundError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { uploadDocument } from '@/lib/core/documents/document-service'
@@ -24,11 +24,12 @@ import type {
   WebshopPlatform,
   WebshopStoreSettings,
 } from '@/types'
-import { WEBSHOP_PREFILL_ACCOUNTS } from './booking-lines'
+import { WEBSHOP_PREFILL_ACCOUNTS, resolvePaymentAccount } from './booking-lines'
 import { isCancelledWithoutRefund, whereWebshopOrderBooked } from './booking-status'
 import { ensureWebshopPrefillAccounts } from './ensure-accounts'
 import { readCompanyReleasedWebshopBookings, type ReleasedWebshopBooking } from './released-booking'
 import { deriveUnattendedOrderLines } from './unattended-lines'
+import { readSameOrderRefusals, sameOrderSourceOf, type SameOrderRefusal } from './same-order'
 
 /**
  * Book a store's orders and refunds of one day and one payment method as ONE
@@ -119,31 +120,65 @@ function typedFailure(err: unknown): Failure {
  * debits first, each side in account order. Sales and refunds on the same
  * account stay two lines, so the verifikat shows both and never nets to an
  * empty line. Balanced whenever every order's lines are.
+ *
+ * A summed line keeps the amount in the order currency when every order line
+ * behind it states one in the same currency (a store selling in USD): that
+ * currency and the sum of their amount_in_currency. The single-order
+ * verifikat carries the same per line, and it is what lets bank rows in that
+ * currency be measured against the day (ledgerLineAmountIn). No rate is
+ * stated: a sum of orders booked at different rates has no one rate. A line
+ * with any contributor in kronor, in another currency or without a foreign
+ * amount (the öresavrundning) states none, as before. The kronor columns are
+ * untouched.
  */
 export function sumDayLines(
   perOrder: CreateJournalEntryLineInput[][],
   description: string,
 ): CreateJournalEntryLineInput[] {
-  const sums = new Map<string, { debit: number; credit: number }>()
+  const sums = new Map<string, { debit: number; credit: number; debitFx?: DayLineFx; creditFx?: DayLineFx }>()
   for (const lines of perOrder) {
     for (const line of lines) {
       const sum = sums.get(line.account_number) ?? { debit: 0, credit: 0 }
       sum.debit = roundOre(sum.debit + (line.debit_amount || 0))
       sum.credit = roundOre(sum.credit + (line.credit_amount || 0))
+      if ((line.debit_amount || 0) > 0) sum.debitFx = addDayLineFx(sum.debitFx, line)
+      if ((line.credit_amount || 0) > 0) sum.creditFx = addDayLineFx(sum.creditFx, line)
       sums.set(line.account_number, sum)
     }
   }
   const accounts = [...sums.keys()].sort()
   const out: CreateJournalEntryLineInput[] = []
   for (const account of accounts) {
-    const { debit } = sums.get(account)!
-    if (debit > 0) out.push({ account_number: account, debit_amount: debit, credit_amount: 0, line_description: description })
+    const { debit, debitFx } = sums.get(account)!
+    if (debit > 0) {
+      out.push({ account_number: account, debit_amount: debit, credit_amount: 0, line_description: description, ...dayLineFxMeta(debitFx) })
+    }
   }
   for (const account of accounts) {
-    const { credit } = sums.get(account)!
-    if (credit > 0) out.push({ account_number: account, debit_amount: 0, credit_amount: credit, line_description: description })
+    const { credit, creditFx } = sums.get(account)!
+    if (credit > 0) {
+      out.push({ account_number: account, debit_amount: 0, credit_amount: credit, line_description: description, ...dayLineFxMeta(creditFx) })
+    }
   }
   return out
+}
+
+/** The foreign amount behind one summed day line; 'none' once a contributor states none or another currency. */
+type DayLineFx = { currency: string; amount: number } | 'none'
+
+function addDayLineFx(acc: DayLineFx | undefined, line: CreateJournalEntryLineInput): DayLineFx {
+  if (acc === 'none') return 'none'
+  const amount = Number(line.amount_in_currency)
+  if (isLedgerCurrency(line.currency) || line.amount_in_currency == null || !Number.isFinite(amount)) return 'none'
+  const currency = line.currency!
+  if (acc === undefined) return { currency, amount: roundOre(Math.abs(amount)) }
+  if (acc.currency !== currency) return 'none'
+  return { currency, amount: roundOre(acc.amount + Math.abs(amount)) }
+}
+
+function dayLineFxMeta(fx: DayLineFx | undefined): Partial<CreateJournalEntryLineInput> {
+  if (fx === undefined || fx === 'none') return {}
+  return { currency: fx.currency, amount_in_currency: fx.amount }
 }
 
 /**
@@ -179,6 +214,7 @@ type DerivationRow = Pick<
   | 'payment_method'
   | 'is_paid'
   | 'customer_country'
+  | 'customer_country_taxed'
   | 'ships_nothing'
   | 'status'
   | 'refunded_total'
@@ -199,6 +235,7 @@ function derivationFingerprint(row: DerivationRow): string {
     row.payment_method,
     row.is_paid,
     row.customer_country,
+    row.customer_country_taxed ?? false,
     row.ships_nothing ?? false,
     // The store's cancel is a guard input, not a line input: only whether
     // it refuses the order counts, so a status that moves on does not.
@@ -403,6 +440,8 @@ export async function bookWebshopDay(
     return { ok: false, code: 'WEBSHOP_ORDER_READ_FAILED' }
   }
   const settings = (settingsData as WebshopStoreSettings | null) ?? null
+  // The series the store books the day's payment method in, when it names one.
+  const storeSeries = resolvePaymentAccount({ payment_method: input.payment_method }, settings).voucherSeries
 
   // Read here for the released rows' placement; a day without a period is
   // refused below, after its rows are known.
@@ -492,8 +531,13 @@ export async function bookWebshopDay(
     entry_date: input.date,
     description,
     source_type: 'webshop_order',
-    // A released row's series; otherwise the default for webshop orders.
-    ...(releasedSeries ? { voucher_series: releasedSeries } : {}),
+    // A released row's series; otherwise the series the store books this
+    // payment method in, else the default for webshop orders.
+    ...(releasedSeries
+      ? { voucher_series: releasedSeries }
+      : storeSeries
+        ? { voucher_series: storeSeries }
+        : {}),
     notes: `${included.length - refundCount} ordrar och ${refundCount} återbetalningar. Underlag: dagssammanställning med varje order.`,
     lines,
   }
@@ -528,7 +572,7 @@ export async function bookWebshopDay(
         lines_sha256: linesSha256,
         booked,
         skipped,
-        journal_entry: toEntryPreview(entryInput),
+        journal_entry: await toEntryPreviewWithSeries(supabase, companyId, entryInput),
         warnings: skippedWarning.map((w) => w.code),
         will: 'post one verifikat (source_type webshop_order) for these orders, link every order to it, and archive the dagssammanställning on it',
       },
@@ -629,7 +673,7 @@ export async function bookWebshopDay(
   const derivedFrom = new Map(included.map(({ order }) => [order.id, derivationFingerprint(order)]))
   const { data: claimedRows, error: verifyError } = await supabase
     .from('webshop_orders')
-    .select('id, row_type, currency, total, total_tax, total_sek, exchange_rate, vat_breakdown, paid_date, order_date, payment_method, is_paid, customer_country, ships_nothing, status, refunded_total')
+    .select('id, row_type, currency, total, total_tax, total_sek, exchange_rate, vat_breakdown, paid_date, order_date, payment_method, is_paid, customer_country, customer_country_taxed, ships_nothing, status, refunded_total')
     .eq('company_id', companyId)
     .eq('journal_entry_id', draft.id)
   const changed = ((claimedRows ?? []) as unknown as DerivationRow[])
@@ -642,6 +686,28 @@ export async function bookWebshopDay(
     return verifyError
       ? { ok: false, code: 'WEBSHOP_DAY_BOOKING_FAILED' }
       : { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: changed } }
+  }
+
+  // The same order from Kustom and the shop's feed (./same-order.ts), read
+  // again with every row claimed: a row of the other source posted since the
+  // derivation, or claimed at the same moment, loses the day.
+  const sameOrderSource = sameOrderSourceOf(input.platform)
+  if (sameOrderSource) {
+    let refusals: Map<string, SameOrderRefusal>
+    try {
+      refusals = await readSameOrderRefusals(supabase, companyId, sameOrderSource, included.map(({ order }) => order.order_number))
+    } catch (err) {
+      log.error('webshop day same-order check failed', err as Error, { entryId: draft.id })
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_BOOKING_FAILED' }
+    }
+    const bookedElsewhere = included.filter(({ order }) => refusals.has(order.order_number)).map(({ order }) => order.id)
+    if (bookedElsewhere.length > 0) {
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: bookedElsewhere } }
+    }
   }
 
   let committed: JournalEntry | null

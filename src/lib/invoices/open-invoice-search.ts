@@ -4,6 +4,7 @@ import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { chunk } from '@/lib/utils'
 import { MATCHABLE_SUPPLIER_INVOICE_STATUSES } from '@/lib/bookkeeping/matchable-statuses'
 import { filterOwedInvoices } from './overdue'
+import { invoiceNumberOf } from './display'
 import {
   closedLookupNumbers,
   resolvePastedReferences,
@@ -22,8 +23,9 @@ import {
  * The pickers used to load the newest PICKER_LIMIT open invoices and filter
  * them in the browser, so a search could never find an older open invoice: it
  * was simply not in the list. A search term now goes to the database, which
- * matches the invoice number or the counterparty name across every open
- * invoice; without a term the newest PICKER_LIMIT still make the default view.
+ * matches the invoice number (a self-billing invoice's external number too)
+ * or the counterparty name across every open invoice; without a term the
+ * newest PICKER_LIMIT still make the default view.
  *
  * The statuses are the ones the match routes and the batch RPC accept
  * (lib/bookkeeping/matchable-statuses): offering anything else gives a confirm
@@ -94,6 +96,18 @@ export async function searchOpenInvoices<T extends PickerRow>(
   )
   if (!pattern) return byNumber
 
+  // A received self-billing invoice has no number of ours (invoice_number is
+  // null): the number on it is the customer's, in external_invoice_number
+  // (invoiceNumberOf, lib/invoices/display).
+  const byExternalNumber = rowsOf<T>(
+    filterOwedInvoices(
+      supabase.from('invoices').select('*, customer:customers(*)').eq('company_id', companyId),
+    )
+      .ilike('external_invoice_number', pattern)
+      .order('invoice_date', { ascending: false })
+      .order('id', { ascending: true })
+      .limit(PICKER_LIMIT),
+  )
   const byCustomer = rowsOf<T>(
     filterOwedInvoices(
       supabase.from('invoices').select('*, customer:customers!inner(*)').eq('company_id', companyId),
@@ -103,7 +117,7 @@ export async function searchOpenInvoices<T extends PickerRow>(
       .order('id', { ascending: true })
       .limit(PICKER_LIMIT),
   )
-  return mergeNewestFirst(await Promise.all([byNumber, byCustomer]))
+  return mergeNewestFirst(await Promise.all([byNumber, byExternalNumber, byCustomer]))
 }
 
 /**
@@ -260,6 +274,7 @@ export const PASTE_OPEN_INVOICES_MAX = 20_000
 interface CustomerPasteRow {
   id: string
   invoice_number: string | null
+  external_invoice_number: string | null
   status: string
   total: number | null
   remaining_amount: number | null
@@ -294,10 +309,11 @@ function customerPasteInvoice(row: CustomerPasteRow, state: PasteInvoiceState): 
   return {
     id: row.id,
     number: row.invoice_number,
+    externalNumber: row.external_invoice_number,
     state,
     currency: row.currency,
     remaining: Number(row.remaining_amount ?? row.total ?? 0),
-    label: row.invoice_number ?? row.id.slice(0, 8),
+    label: invoiceNumberOf(row) ?? row.id.slice(0, 8),
     counterpartyName: row.customer?.name ?? null,
     status: row.status,
     total: Number(row.total ?? 0),
@@ -355,7 +371,7 @@ export async function loadInvoicesForPaste(
           supabase
             .from('invoices')
             .select(
-              'id, invoice_number, status, total, remaining_amount, currency, exchange_rate, due_date, invoice_date, customer:customers(name)',
+              'id, invoice_number, external_invoice_number, status, total, remaining_amount, currency, exchange_rate, due_date, invoice_date, customer:customers(name)',
             )
             .eq('company_id', companyId),
         )
@@ -371,12 +387,26 @@ export async function loadInvoicesForPaste(
         supabase
           .from('invoices')
           .select(
-            'id, invoice_number, status, total, remaining_amount, currency, exchange_rate, due_date, invoice_date, customer:customers(name)',
+            'id, invoice_number, external_invoice_number, status, total, remaining_amount, currency, exchange_rate, due_date, invoice_date, customer:customers(name)',
           )
           .eq('company_id', companyId)
           .in('invoice_number', slice),
       )
-      closed.push(...rows.filter((row) => !openIds.has(row.id)))
+      // A received self-billing invoice by the customer's number on it.
+      const selfBilled = await rowsOf<CustomerPasteRow>(
+        supabase
+          .from('invoices')
+          .select(
+            'id, invoice_number, external_invoice_number, status, total, remaining_amount, currency, exchange_rate, due_date, invoice_date, customer:customers(name)',
+          )
+          .eq('company_id', companyId)
+          .in('external_invoice_number', slice),
+      )
+      for (const row of [...rows, ...selfBilled]) {
+        if (openIds.has(row.id)) continue
+        openIds.add(row.id)
+        closed.push(row)
+      }
     }
     invoices = [
       ...open.map((row) => customerPasteInvoice(row, 'open')),

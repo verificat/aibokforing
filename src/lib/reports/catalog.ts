@@ -91,6 +91,12 @@ export interface ReportDescriptor {
    * the view owns all of its period controls.
    */
   standalone?: boolean
+  /**
+   * The library row is an account picker: choosing an account opens the
+   * huvudbok narrowed to it (huvudbokDrilldownHref). `route` is where a
+   * direct link to the slug lands.
+   */
+  picksAccount?: boolean
 }
 
 /** All categories shown on the library landing, in order. */
@@ -332,6 +338,20 @@ export const REPORT_CATALOG: ReportDescriptor[] = [
       'verifikat verifikationer per konto kontoanalys kontokort kontohistorik stäm av stämma avstämning ledger account statement vouchers',
   },
   {
+    // Kontoanalys under the name people bring from Fortnox: the huvudbok of
+    // one account, picked in the library row. No report of its own: the
+    // huvudbok already reads one account (?account=, from = to).
+    slug: 'kontoanalys',
+    labelKey: 'name_kontoanalys',
+    descKey: 'desc_kontoanalys',
+    category: 'ledgers',
+    params: 'fiscal-range',
+    exports: ['xlsx'],
+    route: '/reports/huvudbok',
+    picksAccount: true,
+    searchTerms: 'kontoanalys kontokort kontokontroll ett konto verifikat på konto account analysis account statement',
+  },
+  {
     slug: 'grundbok',
     labelKey: 'name_grundbok',
     descKey: 'desc_grundbok',
@@ -418,7 +438,7 @@ export const REPORT_CATALOG: ReportDescriptor[] = [
     descKey: 'desc_sie_export',
     category: 'export',
     params: 'fiscal',
-    route: '/import?view=export#sie-export',
+    route: '/export#sie-export',
     libraryOnly: true,
   },
   {

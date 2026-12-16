@@ -606,7 +606,46 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent', () => {
     expect(updates).toEqual([{ status: 'sent' }, { status: 'draft' }])
   })
 
-  it('fails closed when no open period takes the verifikat', async () => {
+  // No fiscal year covers the invoice date: the person's to fix (create the
+  // year, or change the date), answered as the :book step answers it, not as
+  // a 500. The draft is restored with its number.
+  it('fails closed with 400 INVOICE_BOOK_NO_FISCAL_PERIOD when no fiscal year covers the invoice date', async () => {
+    const { supabase, calls } = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null },
+        { data: DRAFT_INVOICE, error: null },
+        { data: [{ id: INVOICE_ID }], error: null },
+        { data: [{ id: INVOICE_ID }], error: null },
+      ],
+      company_settings: {
+        data: { accounting_method: 'accrual', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
+        error: null,
+      },
+      fiscal_periods: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+    mockCreateJournalEntry.mockResolvedValueOnce(null)
+
+    const res = await markSent(
+      makeMarkSentRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent`,
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2026-05-12' })
+    expect(body.error.message).toContain('fakturadatumet 2026-05-12')
+    expect(body.error.message_en).toContain('the invoice date 2026-05-12')
+    expect(body.error.recovery_hint).toContain('gnubok_create_fiscal_period')
+    const updates = calls.filter((c) => c.table === 'invoices' && c.method === 'update').map((c) => c.args[0])
+    expect(updates).toEqual([{ status: 'sent' }, { status: 'draft' }])
+  })
+
+  it('answers PERIOD_LOCKED when the invoice date is in a closed year', async () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
         company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
@@ -620,6 +659,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent', () => {
           data: { accounting_method: 'accrual', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
           error: null,
         },
+        fiscal_periods: { data: { id: 'fp-2026', is_closed: true, locked_at: null }, error: null },
       }).supabase,
     )
     mockCreateJournalEntry.mockResolvedValueOnce(null)
@@ -631,10 +671,10 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent', () => {
       detailParams(COMPANY_ID, INVOICE_ID),
     )
 
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(400)
     const body = await res.json()
-    expect(body.error.code).toBe('INVOICE_MARK_SENT_BOOK_FAILED')
-    expect(body.error.details.reason).toMatch(/period/i)
+    expect(body.error.code).toBe('PERIOD_LOCKED')
+    expect(body.error.details).toEqual({ reason: 'period_is_closed', fiscal_period_id: 'fp-2026', invoice_date: '2026-05-12' })
   })
 
   it('books from the full row: ROT/RUT items reach the entry builder and periodised lines get their schedule', async () => {
@@ -941,6 +981,55 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent honours defer
     expect(body.data.preview.would_create_journal_entry).toBe(false)
     expect(body.data.preview.accounting_method).toBe('accrual')
   })
+
+  // An EU sale is reported for its invoice's period whatever the method (ML
+  // 7 kap. 29-30 §§), so under kontantmetoden it is the sale that books at issue.
+  const EU_DRAFT_INVOICE = {
+    ...DRAFT_INVOICE,
+    vat_amount: 0,
+    total: 10000,
+    vat_treatment: 'reverse_charge',
+    moms_ruta: '39',
+    customer: {
+      ...DRAFT_INVOICE.customer,
+      name: 'Beispiel GmbH',
+      address_line1: 'Hauptstrasse 1',
+      postal_code: '10115',
+      city: 'Berlin',
+      country: 'DE',
+      vat_number: 'DE123456789',
+    },
+    items: [{ ...DRAFT_INVOICE.items[0], vat_rate: 0, vat_amount: 0 }],
+  }
+
+  it.each([
+    ['a domestic sale books at payment', DRAFT_INVOICE, false],
+    ['an EU sale books at issue', EU_DRAFT_INVOICE, true],
+  ])('dry-run under kontantmetoden: %s', async (_label, invoice, expected) => {
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: invoice, error: null },
+        company_settings: {
+          data: { accounting_method: 'cash', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
+          error: null,
+        },
+      }).supabase,
+    )
+
+    const res = await markSent(
+      makeMarkSentRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent?dry_run=true`,
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.would_create_journal_entry).toBe(expected)
+    expect(body.data.preview.accounting_method).toBe('cash')
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
 })
 
 // crm#1281: the kontantfaktura over the API, the dashboard mark-sent's body
@@ -1239,5 +1328,94 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent with paid_at_
 
     expect(res.status).toBe(401)
     expect(mockSettleInvoicePayment).not.toHaveBeenCalled()
+  })
+})
+
+// The invoicing-only role (lib/auth/invoicer-role.ts) issues an invoice over
+// the API as in the dashboard, but never issues it paid: that also registers
+// the payment. Refused as the dashboard mark-sent refuses it.
+describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent for a key of the invoicing role', () => {
+  const URL = `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent`
+  const SETTINGS = { accounting_method: 'accrual', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER }
+  const PAID_BODY = { paid_at_issue: { account_number: '1930' } }
+
+  function post(body: unknown, url = URL): Request {
+    return new Request(url, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-fixture-not-a-real-key',
+        'Idempotency-Key': 'idem0206-7777-4abc-8def-1234567890ab',
+        'Content-Type': 'application/json',
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    })
+  }
+
+  function asRole(role: string, stored: Record<string, unknown>) {
+    const mock = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null }, // pre-flight
+        { data: { ...DRAFT_INVOICE }, error: null }, // booking row
+        { data: [{ id: INVOICE_ID }], error: null }, // compare-and-set to sent
+        { data: stored, error: null }, // stored
+      ],
+      company_settings: { data: SETTINGS, error: null },
+    })
+    mockServiceClient.mockReturnValue(mock.supabase)
+    return mock
+  }
+
+  const PAID_ROW = { ...SENT_INVOICE, status: 'paid', paid_amount: 12500, remaining_amount: 0 }
+
+  // The payment at issue goes through, so only the role can stop it.
+  beforeEach(() => {
+    mockSettleInvoicePayment.mockResolvedValue({
+      ok: true,
+      newStatus: 'paid',
+      newPaidAmount: 12500,
+      newRemaining: 0,
+      journalEntryId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      paidAt: '2026-05-12T12:00:00.000Z',
+    })
+  })
+
+  it.each([
+    ['the commit', URL],
+    ['the dry run', `${URL}?dry_run=true`],
+  ])('%s refuses paid_at_issue with 403 before the invoice is read', async (_door, url) => {
+    const { calls } = asRole('invoicer', PAID_ROW)
+
+    const res = await markSent(post(PAID_BODY, url), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(403)
+    const body = await res.json()
+    expect(body.error.code).toBe('FORBIDDEN')
+    expect(body.error.details.code).toBe('INVOICER_PAID_AT_ISSUE_NOT_ALLOWED')
+    expect(calls.filter((c) => c.table === 'invoices')).toEqual([])
+    expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+    expect(mockSettleInvoicePayment).not.toHaveBeenCalled()
+  })
+
+  it('still issues the invoice as sent without paid_at_issue', async () => {
+    asRole('invoicer', SENT_INVOICE)
+
+    const res = await markSent(post(undefined), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.status).toBe('sent')
+    expect(mockCreateJournalEntry).toHaveBeenCalledTimes(1)
+    expect(mockSettleInvoicePayment).not.toHaveBeenCalled()
+  })
+
+  it.each(['owner', 'admin', 'member'])('leaves paid_at_issue to a key of the %s role', async (role) => {
+    asRole(role, PAID_ROW)
+
+    const res = await markSent(post(PAID_BODY), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.status).toBe('paid')
+    expect(mockSettleInvoicePayment).toHaveBeenCalledTimes(1)
   })
 })

@@ -183,6 +183,36 @@ describe('createSalaryRunWithEmployees', () => {
     expect(inserts.salary_line_items).toBeUndefined()
   })
 
+  it('marks a run whose pay lines are given and seeds its roster without a Grundlön row', async () => {
+    const { client, inserts } = mockDb({ employees: [monthlyEmployee] })
+
+    const result = await createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+      periodYear: 2026,
+      periodMonth: 6,
+      paymentDate: '2026-06-25',
+      externalPayLines: true,
+    })
+
+    expect(inserts.salary_runs[0]).toMatchObject({ external_pay_lines: true })
+    expect(result.employeeCount).toBe(1)
+    expect(inserts.salary_run_employees).toHaveLength(1)
+    expect(inserts.salary_line_items).toBeUndefined()
+  })
+
+  it('writes no external_pay_lines column for an ordinary run', async () => {
+    const { client, inserts } = mockDb({ employees: [monthlyEmployee] })
+
+    await createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+      periodYear: 2026,
+      periodMonth: 6,
+      paymentDate: '2026-06-25',
+      externalPayLines: false,
+    })
+
+    expect(inserts.salary_runs[0]).not.toHaveProperty('external_pay_lines')
+    expect(inserts.salary_line_items).toHaveLength(1)
+  })
+
   it('emits salary_run.created once, whatever door created the run', async () => {
     const { client } = mockDb({ employees: [monthlyEmployee] })
 
@@ -273,6 +303,27 @@ describe('createSalaryRunWithEmployees', () => {
     })
   })
 
+  it('after a switch to previous_month, the first run reads no deviations: August already read August', async () => {
+    const { client, inserts } = mockDb({
+      employees: [monthlyEmployee],
+      settings: { salary_deviation_period: 'previous_month' },
+      existingRuns: [
+        { id: 'run-aug', period_year: 2026, period_month: 8, deviation_period_start: null, deviation_period_end: null },
+      ],
+    })
+
+    const created = await createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+      periodYear: 2026,
+      periodMonth: 9,
+      paymentDate: '2026-09-25',
+    })
+    expect(created.deviationWindow).toEqual({ start: '2026-09-01', end: '2026-08-31' })
+    expect(inserts.salary_runs[0]).toMatchObject({
+      deviation_period_start: '2026-09-01',
+      deviation_period_end: '2026-08-31',
+    })
+  })
+
   it('refuses a window another live run already reads, before inserting anything', async () => {
     const { client, inserts } = mockDb({
       employees: [monthlyEmployee],
@@ -287,6 +338,8 @@ describe('createSalaryRunWithEmployees', () => {
         periodYear: 2026,
         periodMonth: 9,
         paymentDate: '2026-09-25',
+        deviationPeriodStart: '2026-08-01',
+        deviationPeriodEnd: '2026-08-31',
       }),
     ).rejects.toMatchObject({
       code: 'SALARY_RUN_DEVIATION_PERIOD_OVERLAP',

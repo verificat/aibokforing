@@ -31,8 +31,10 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { invalidateRunCalculation } from './invalidate-calculation'
+import { applyListPage } from '@/lib/api/v1/pagination'
+import { invalidateRunCalculation, invalidateRunCalculationAgain } from './invalidate-calculation'
 import { checkRegisterRangeDelete, planRegisterUpsert } from './register-locks'
+import { namingReportClaim, type ReportClaim } from './report-claim'
 import { defaultDayHours } from './work-schedule'
 
 export type AbsenceResult<T> =
@@ -60,7 +62,8 @@ export const ABSENCE_RANGE_MAX_DAYS = 92
 // tests/schema/no-phantom-columns.test.ts can only check column names it can
 // read statically.
 
-async function assertEmployee(
+/** The employee must belong to the company. Answers the schedule a day without stated hours is written by. */
+export async function assertEmployee(
   supabase: SupabaseClient,
   companyId: string,
   employeeId: string,
@@ -79,6 +82,28 @@ async function assertEmployee(
     return { ok: false, code: 'EMPLOYEE_NOT_FOUND' }
   }
   return { ok: true, data: data as { id: string; hours_per_week: number | null; workdays_per_week: number | null } }
+}
+
+/**
+ * Vacation is whole days (Semesterlagen 3 a §), and the salary run counts
+ * each row as one (register-vacation-days.ts). Hours below the employee's
+ * scheduled day are refused here rather than counted as a day nobody meant.
+ * A hundredth of an hour of room: 40 h over 3 days is 13.333 h a day, 13.34
+ * as a stored day (defaultDayHours) and 13.33 as anybody would type it.
+ */
+function partialVacationRefusal(
+  absenceType: string,
+  hours: number | undefined,
+  employee: { hours_per_week: number | null; workdays_per_week: number | null },
+): { ok: false; code: string; details: Record<string, unknown> } | null {
+  if (absenceType !== 'vacation' || hours === undefined) return null
+  const scheduled = defaultDayHours(employee.hours_per_week, employee.workdays_per_week)
+  if (scheduled - hours < 0.015) return null
+  return {
+    ok: false,
+    code: 'ABSENCE_VACATION_WHOLE_DAYS',
+    details: { hours_per_day: hours, scheduled_hours_per_day: scheduled },
+  }
 }
 
 /** Expand [from, to] (inclusive, ISO dates) to per-day ISO strings.
@@ -106,6 +131,14 @@ export function expandDateRange(
   return dates
 }
 
+/**
+ * The request header an approval of an employee's absence report names its
+ * claim in (./report-claim.ts). The trigger
+ * salary_absence_days_request_claim_held lets the write through only while
+ * that claim is still the report's.
+ */
+export const ABSENCE_CLAIM_HEADER = 'x-accounted-absence-claim'
+
 function mapInsertError(error: { code?: string; message?: string }): {
   code: string
   details?: Record<string, unknown>
@@ -121,6 +154,11 @@ function mapInsertError(error: { code?: string; message?: string }): {
   // worked + absence hours exceed 24h for the same date.
   if (error.message?.includes('Total tid')) {
     return { code: 'ABSENCE_HOURS_CONFLICT', details: { message: error.message } }
+  }
+  // A write that named an absence report's approval claim (reportClaim)
+  // after the claim stopped being the report's.
+  if (error.message?.includes('EMPLOYEE_ABSENCE_REQUEST_CLAIM_LOST')) {
+    return { code: 'ABSENCE_CLAIM_LOST', details: { message: error.message } }
   }
   // Any other CHECK violation (hours range, absence_type enum) is invalid
   // input, not an hours conflict.
@@ -163,6 +201,38 @@ export async function listAbsenceDays(
   return { ok: true, data: (data ?? []) as unknown as AbsenceDayRow[] }
 }
 
+/**
+ * One keyset page of the company's absence days: every employee's unless one
+ * is named, inactive ones included. Answers up to limit + 1 rows; the extra
+ * one says there is a next page.
+ */
+export async function listCompanyAbsenceDays(
+  supabase: SupabaseClient,
+  args: {
+    companyId: string
+    employeeId?: string
+    absenceType?: string
+    from?: string
+    to?: string
+    page: { limit: number; cursor: string | null; updatedSince: string | null }
+  },
+): Promise<{ ok: true; data: Array<AbsenceDayRow & { employee_id: string }> } | { ok: false; cause: unknown }> {
+  let query = supabase
+    .from('salary_absence_days')
+    .select('id, employee_id, absence_date, absence_type, hours, notes, salary_run_employee_id, carried_to_run_id, created_at, updated_at')
+    .eq('company_id', args.companyId)
+    .limit(args.page.limit + 1)
+
+  if (args.employeeId) query = query.eq('employee_id', args.employeeId)
+  if (args.absenceType) query = query.eq('absence_type', args.absenceType)
+  if (args.from) query = query.gte('absence_date', args.from)
+  if (args.to) query = query.lte('absence_date', args.to)
+
+  const { data, error } = await applyListPage(query, { ...args.page, createdAscending: true })
+  if (error) return { ok: false, cause: error }
+  return { ok: true, data: (data ?? []) as unknown as Array<AbsenceDayRow & { employee_id: string }> }
+}
+
 export async function upsertAbsenceDay(
   supabase: SupabaseClient,
   args: {
@@ -182,6 +252,8 @@ export async function upsertAbsenceDay(
 ): Promise<AbsenceResult<AbsenceDayRow>> {
   const emp = await assertEmployee(supabase, args.companyId, args.employeeId)
   if (!emp.ok) return emp
+  const partial = partialVacationRefusal(args.day.absence_type, args.day.hours, emp.data)
+  if (partial) return partial
 
   const planned = await planRegisterUpsert(supabase, args.companyId, {
     kind: 'absence',
@@ -228,6 +300,12 @@ export async function upsertAbsenceDay(
     const mapped = mapInsertError(error)
     return { ok: false, ...mapped }
   }
+  await invalidateRunCalculationAgain(
+    supabase,
+    args.companyId,
+    { employeeId: args.employeeId, absenceDays: { from: args.day.absence_date, to: args.day.absence_date } },
+    { employeeId: args.employeeId, salaryRunIds: plan.carriedReaderRunIds },
+  )
   return { ok: true, data: data as unknown as AbsenceDayRow }
 }
 
@@ -247,6 +325,21 @@ export async function upsertAbsenceRange(
     carriedToRunId?: string | null
     /** Validate + expand only; return the would-be days without writing. */
     dryRun?: boolean
+    /**
+     * Asked right before each write is sent, the run invalidation and then
+     * the days: false sends no more, and the call answers
+     * ABSENCE_WRITE_TOO_LATE. A write already sent is not called back. An
+     * approval of reported absence passes its claim's deadline
+     * (lib/salary/absence-requests.ts).
+     */
+    stillOnTime?: () => boolean
+    /**
+     * The approval claim on an employee's absence report this write
+     * registers the days of. The upsert names it in ABSENCE_CLAIM_HEADER,
+     * and the database refuses the write (ABSENCE_CLAIM_LOST) once the claim
+     * is no longer the report's, however late the write arrives.
+     */
+    reportClaim?: ReportClaim
   },
 ): Promise<
   AbsenceResult<{
@@ -259,6 +352,8 @@ export async function upsertAbsenceRange(
 > {
   const emp = await assertEmployee(supabase, args.companyId, args.employeeId)
   if (!emp.ok) return emp
+  const partial = partialVacationRefusal(args.absenceType, args.hoursPerDay, emp.data)
+  if (partial) return partial
 
   const dates = expandDateRange(args.from, args.to, { includeWeekends: args.includeWeekends })
   if (dates === null) {
@@ -313,6 +408,9 @@ export async function upsertAbsenceRange(
     return { ok: true, data: { count: 0, hours_per_day: hours, days: [] } }
   }
 
+  const tooLate = { ok: false as const, code: 'ABSENCE_WRITE_TOO_LATE' }
+  if (args.stillOnTime && !args.stillOnTime()) return tooLate
+
   const invalidated =
     (await invalidateRunCalculation(supabase, args.companyId, {
       employeeId: args.employeeId,
@@ -324,19 +422,27 @@ export async function upsertAbsenceRange(
     }))
   if (invalidated) return invalidated
 
+  if (args.stillOnTime && !args.stillOnTime()) return tooLate
   // Bulk atomic upsert on the natural-key unique index (employee, date,
   // type). One statement: a retry converges on the same end state, and a
   // rejected write (e.g. the 24h cap on one day) rolls back the whole range
   // without dropping the previously stored rows.
-  const { data, error } = await supabase
+  const write = supabase
     .from('salary_absence_days')
     .upsert(rows, { onConflict: 'employee_id,absence_date,absence_type' })
     .select('id, absence_date, absence_type, hours, notes, salary_run_employee_id, carried_to_run_id, created_at, updated_at')
+  const { data, error } = await namingReportClaim(write, ABSENCE_CLAIM_HEADER, args.reportClaim)
 
   if (error) {
     const mapped = mapInsertError(error)
     return { ok: false, ...mapped }
   }
+  await invalidateRunCalculationAgain(
+    supabase,
+    args.companyId,
+    { employeeId: args.employeeId, absenceDays: { from: args.from, to: args.to } },
+    { employeeId: args.employeeId, salaryRunIds: plan.carriedReaderRunIds },
+  )
 
   const inserted = (data ?? []) as unknown as AbsenceDayRow[]
   return { ok: true, data: { count: inserted.length, hours_per_day: hours, days: inserted } }
@@ -413,5 +519,11 @@ export async function deleteAbsenceRange(
   if (error) {
     return { ok: false, code: 'INTERNAL_ERROR', details: { message: error.message } }
   }
+  await invalidateRunCalculationAgain(
+    supabase,
+    args.companyId,
+    { employeeId: args.employeeId, absenceDays: { from: args.from, to: args.to } },
+    { employeeId: args.employeeId, salaryRunIds: checked.carriedReaderRunIds },
+  )
   return { ok: true, data: { deleted_count: count ?? 0 } }
 }

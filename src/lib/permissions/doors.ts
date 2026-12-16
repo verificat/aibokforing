@@ -167,6 +167,9 @@ export const OUTSIDE = Object.freeze({
  */
 export const SCOPE_DOORS: Readonly<Record<ApiKeyScope, DoorSpec | null>> = Object.freeze({
   'transactions:read': READ,
+  // The signatory link alone, as the write scope it narrows (its operation's
+  // own door is OPERATION_DOORS['bank-feed.invite']).
+  'transactions:bank_invite': BOOK,
   'transactions:write': BOOK,
   'customers:read': INVOICING_READ,
   'customers:write': INVOICING_RECORD,
@@ -234,6 +237,7 @@ export interface OperationLike {
   readonly kind: 'read' | 'write'
   readonly scope: ApiKeyScope
   readonly mcp?: { readonly stage?: unknown } | undefined
+  readonly v1Stage?: unknown
 }
 
 /** Operations whose scope's default door is too coarse. Every key names a live operation. */
@@ -304,14 +308,25 @@ export const OPERATION_DOORS: Readonly<Record<string, DoorSpec>> = Object.freeze
   'employees.recurring-lines.create': PAYROLL_RECORD,
   'employees.recurring-lines.update': PAYROLL_RECORD,
   'employees.recurring-lines.delete': PAYROLL_RECORD,
+  // The company's pay types (löneartsregister): a payroll register, like the premium rules.
+  'salary.pay-types.create': PAYROLL_RECORD,
+  // OB and övertid rules: the v1 routes and the MCP tools share these ids.
+  'salary.premium-rules.create': PAYROLL_RECORD,
+  'salary.premium-rules.update': PAYROLL_RECORD,
+  'salary.premium-rules.delete': PAYROLL_RECORD,
+  'salary.pay-types.update': PAYROLL_RECORD,
   'employees.worked-days.upsert': PAYROLL_RECORD,
+  // The körjournal: logging a trip records underlag, like the session route
+  // and log_mileage_trip.
+  'mileage-trips.create': PAYROLL_RECORD,
   'employees.worked-days.delete': PAYROLL_RECORD,
   // Filings and moms.
   'agi-filings.mark': TAX,
-  // A tick on a reminder, or its removal, changes no books, like the
-  // dashboard's /api/deadlines.
+  // A tick on a reminder, its removal or a new one changes no books, like
+  // the dashboard's /api/deadlines.
   'deadlines.complete': BOOK_HOUSE,
   'deadlines.delete': BOOK_HOUSE,
+  'deadlines.create': BOOK_HOUSE,
   'vat-filings.mark': TAX,
   'vat-filings.unmark': TAX,
   'vat-check-reviews.mark': TAX_RECORD,
@@ -364,17 +379,23 @@ export const OPERATION_DOORS: Readonly<Record<string, DoorSpec>> = Object.freeze
   'bank-feed.disconnect': BOOK_HOUSE,
   'bank-feed.invite': BOOK_HOUSE,
   'pos-sales.fetch': BOOK_HOUSE,
+  // Order and refund rows onto the Orders page; books nothing.
+  'webshop-orders.import': BOOK_HOUSE,
   'skattekonto.sync': BOOK_HOUSE,
   'transactions.refresh-exchange-rate': BOOK_HOUSE,
   'transactions.attach-document': BOOK_HOUSE,
   'transactions.detach-document': BOOK_HOUSE,
 })
 
-/** An operation's door: its entry in OPERATION_DOORS, else its scope's default. Its staging comes from its MCP binding. */
+/**
+ * An operation's door: its entry in OPERATION_DOORS, else its scope's
+ * default. Its staging comes from its stage binding, the MCP tool's or the
+ * v1 door's own (lib/operations/stage.ts operationStageBinding).
+ */
 export function operationDoor(op: OperationLike): DoorClass | null {
   const found = OPERATION_DOORS[op.id] ?? scopeDoorSpec(op.scope, op.kind === 'read')
   if (!found) return null
-  return { ...found, stageable: op.kind === 'write' && op.mcp?.stage !== undefined }
+  return { ...found, stageable: op.kind === 'write' && (op.mcp?.stage !== undefined || op.v1Stage !== undefined) }
 }
 
 // ── Hand-written v1 endpoints (withApiV1, no operation behind them) ────
@@ -416,9 +437,6 @@ export const V1_DOORS: Readonly<Record<string, DoorSpec | OutsideDoor>> = Object
   [`DELETE ${V1}/employees/:id/absence`]: PAYROLL_RECORD,
   [`PUT ${V1}/employees/:id/opening-balances`]: PAYROLL_RECORD,
   [`PUT ${V1}/employees/opening-balances`]: PAYROLL_RECORD,
-  [`POST ${V1}/salary/premium-rules`]: PAYROLL_RECORD,
-  [`PATCH ${V1}/salary/premium-rules/:id`]: PAYROLL_RECORD,
-  [`DELETE ${V1}/salary/premium-rules/:id`]: PAYROLL_RECORD,
   [`PATCH ${V1}/salary/settings`]: SETTINGS,
   [`POST ${V1}/salary-runs/:id/payment-file`]: PAYMENTS,
   [`POST ${V1}/reconciliation/bank/run`]: BOOK_RECORD,
@@ -459,14 +477,14 @@ export const PENDING_TYPE_DOORS: Readonly<Record<string, DoorSpec>> = Object.fre
   transition_sales_order: INVOICING_RECORD,
   register_sales_order_delivery: INVOICING_RECORD,
   create_invoice: INVOICING,
+  create_self_billed_invoice: INVOICING,
   update_invoice: INVOICING,
   create_invoice_from_sales_order: INVOICING,
-  create_recurring_schedule: INVOICING,
-  update_recurring_schedule: INVOICING,
   convert_invoice: INVOICING,
   credit_invoice: INVOICING,
   delete_draft_invoice: INVOICING,
   send_invoice: INVOICING,
+  bulk_send_invoices: INVOICING,
   mark_invoice_paid: INVOICING,
   mark_invoice_sent: INVOICING,
   link_invoice_voucher: INVOICING,
@@ -483,6 +501,7 @@ export const PENDING_TYPE_DOORS: Readonly<Record<string, DoorSpec>> = Object.fre
   delete_asset: BOOK_RECORD,
   dispose_asset: BOOK,
   arkiv_propose_fact: BOOK_HOUSE,
+  remember_fact: BOOK_HOUSE,
   link_document_to_voucher: BOOK_HOUSE,
   link_documents_to_vouchers: BOOK_HOUSE,
   create_transaction: BOOK,
@@ -597,6 +616,8 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/betala': OUTSIDE.link,
     '/api/koppla': OUTSIDE.link,
     '/api/signera': OUTSIDE.link,
+    // A proposal's BankID link: the person decides it in person with BankID.
+    '/api/godkann': OUTSIDE.link,
     // Anyone checks a signed file by its hash; it changes nothing.
     'POST /api/verifiera': OUTSIDE.public,
     '/api/community': OUTSIDE.platform,
@@ -649,6 +670,9 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/settings/registered-office': SETTINGS,
     '/api/settings/collections': SETTINGS,
     '/api/settings/data-sharing': SETTINGS,
+    '/api/settings/agent-memory': SETTINGS,
+    // Whether Accounted's question agent may ask the company (lib/questions/consent.ts).
+    '/api/settings/agent-questions': SETTINGS,
     '/api/settings/skattekonto-account': SETTINGS,
     'POST /api/settings/skattekonto-account/transfer-draft': PAYMENTS,
     '/api/settings/booking-templates': BOOK_RECORD,
@@ -662,8 +686,11 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     // Bank payment packs charge the company's card: a company decision, and
     // the owner's alone (the handler checks the role).
     'POST /api/billing/payment-packs': SETTINGS,
-    // Asking for more of a priced service than the month includes: any member
-    // who records may ask; the operators open the charge by hand.
+    // More of a priced service than the month includes: any member who
+    // records may press. An owner or an admin of a company with a payer
+    // opens the charge with it, at the price the screen states
+    // (lib/usage/requests.ts decides); anyone else asks, and the operators
+    // open it by hand.
     'POST /api/billing/usage/requests': BOOK_RECORD,
     '/api/calendar': BOOK_HOUSE,
     '/api/deadlines': BOOK_HOUSE,
@@ -735,6 +762,10 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'POST /api/import/customers/execute': INVOICING_RECORD,
     'POST /api/import/articles/execute': INVOICING_RECORD,
     'POST /api/import/suppliers/execute': BOOK_RECORD,
+    // The employee register from a file: the parse decrypts the roster to
+    // match personnummer, so both are payroll writes (requireWrite).
+    'POST /api/import/employees/parse': PAYROLL_RECORD,
+    'POST /api/import/employees/execute': PAYROLL_RECORD,
     '/api/import/registers': BOOK_RECORD,
     '/api/bank': BOOK_HOUSE,
     'PATCH /api/bank/connections/:id/ledgers': BOOK_RECORD,
@@ -752,11 +783,27 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     '/api/pos-sales': BOOK_RECORD,
     'POST /api/pos-sales/fetch': BOOK_HOUSE,
     'POST /api/pos-sales/days/:id/book': BOOK,
+    // Kortköp (spend platforms through Accounted Connect), the same doors as
+    // the kassa: connecting, the accounts and disconnecting are records, the
+    // fetch is housekeeping, booking an expense posts its verifikat. Linking
+    // one to a verifikat booked by hand posts nothing, but makes its receipts
+    // that verifikat's underlag for good: the ledger door, as booking.
+    '/api/spend': BOOK_RECORD,
+    'POST /api/spend/fetch': BOOK_HOUSE,
+    'POST /api/spend/items/:id/book': BOOK,
+    'POST /api/spend/items/:id/link-voucher': BOOK,
+    'POST /api/spend/items/book': BOOK,
     '/api/webshop-orders': BOOK,
     'POST /api/webshop-orders/:id/create-invoice': INVOICING,
     // Reads a Kustom settlement file onto the Orders page; books nothing.
     'POST /api/webshop-orders/kustom-settlement': BOOK_HOUSE,
     'PUT /api/webshop-orders/settings': BOOK_RECORD,
+    // Payment feeds (payment providers through Accounted Connect), the same
+    // doors as the kassa: connecting, the choices per balance and
+    // disconnecting are records, the fetch is housekeeping. Nothing here
+    // posts a verifikat.
+    '/api/webshop-orders/payment-feeds': BOOK_RECORD,
+    'POST /api/webshop-orders/payment-feeds/fetch': BOOK_HOUSE,
 
     // ── Bolaget: the company's statutory registers ─────────────────────
     // Ownership and signatories: the aktiebok, the share classes, the roles,
@@ -814,11 +861,30 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'POST /api/supplier-invoices/:id/bank-entered': PAYMENTS,
     'PUT /api/supplier-invoices/attest-policy': SETTINGS,
     '/api/payments': PAYMENTS,
+    // Släpp on an executed utlägg payment lets its claims be paid again:
+    // requireAdmin today, and release_expense_payout_claims asks again.
+    'POST /api/payments/orders/:id/release-claims': SETTINGS_LEDGER,
 
     // ── Payroll ────────────────────────────────────────────────────────
     '/api/salary': PAYROLL,
     '/api/salary/employees': PAYROLL_RECORD,
     '/api/salary/premium-rules': PAYROLL_RECORD,
+    '/api/salary/pay-types': PAYROLL_RECORD,
+    // A pay file read into the payroll registers (lib/salary/pay-import):
+    // register writes like absence and worked hours, its preview included
+    // (only those who may read a file in have one parsed).
+    '/api/salary/pay-import': PAYROLL_RECORD,
+    '/api/salary/pay-inputs': PAYROLL_RECORD,
+    '/api/salary/pay-code-maps': PAYROLL_RECORD,
+    // An employee's reported absence: approving registers payroll days,
+    // like POST /api/salary/employees/:id/absence.
+    '/api/salary/absence-requests': PAYROLL_RECORD,
+    // An employee's reported hours: approving registers a payroll day, like
+    // POST /api/salary/employees/:id/worked-hours.
+    '/api/salary/worked-hours-reports': PAYROLL_RECORD,
+    // An employee's reported tillägg: approving writes a pay input, like
+    // PUT /api/salary/pay-inputs.
+    '/api/salary/pay-input-reports': PAYROLL_RECORD,
     '/api/salary/runs/:id/payment': PAYMENTS,
     // The vacation liability method: requireAdmin today.
     'POST /api/salary/vacation-liability/method': SETTINGS,
@@ -855,6 +921,8 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'DELETE /api/extensions/ext/mail/connections': READER_HOUSE,
     '/api/extensions/ext/shopify': BOOK_HOUSE,
     '/api/extensions/ext/stripe': BOOK_HOUSE,
+    // Where the Stripe balance books: requireAdmin, as the ledger change of any account is owner/admin.
+    'PATCH /api/extensions/ext/stripe/balance-account': SETTINGS_LEDGER,
     '/api/extensions/ext/woocommerce': BOOK_HOUSE,
     '/api/extensions/ext/zettle': BOOK_HOUSE,
     '/api/extensions/ext/skatteverket': TAX,
@@ -867,6 +935,11 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'POST /api/extensions/ext/skatteverket/skattekonto/transaktioner/group-match-candidates': READ,
     'POST /api/extensions/ext/skatteverket/skattekonto/transaktioner/:id/match': BOOK_RECORD,
     'PATCH /api/extensions/ext/skatteverket/skattekonto/transaktioner/:id/ignore': BOOK_RECORD,
+    // Filing the årsredovisning and the revisor's revisionsberättelse with
+    // Bolagsverket: bokslut, like the annual report's versions and signatures.
+    '/api/extensions/ext/bolagsverket': PERIODS,
+    // Refetches Bolagsverket's events for a filed case and files nothing.
+    'POST /api/extensions/ext/bolagsverket/poll-events': BOOK_HOUSE,
     'POST /api/extensions/ext/tic/lookup': OUTSIDE.newCompany,
     '/api/extensions/ext/tic/bankid': OUTSIDE.personal,
     '/api/extensions/ext/whatsapp-inbox': OUTSIDE.personal,

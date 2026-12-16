@@ -6,7 +6,8 @@ import { eventBus } from '@/lib/events/bus'
 import { logMatchEvent } from '@/lib/invoices/match-log'
 import { descriptionMentionsReference, normalizeOcrReference } from '@/lib/invariants/reference-number'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { dbError } from '@/lib/errors/db-error'
+import { isLockNotAvailable, LOCKED_WRITE_RETRY_DELAYS_MS, retryWhileLocked } from '@/lib/supabase/retry-while-locked'
+import { dbError, errorCauseTag } from '@/lib/errors/db-error'
 import {
   hasLiveJournalEntryLink,
   isBankMovementEntry,
@@ -129,7 +130,24 @@ export const DEFAULT_UNATTENDED_CONFIDENCE_THRESHOLD = 0.9
  * for one verifikat reads its window from here, so the window is the reach of
  * the rule and never a second number.
  */
-export const MATCH_DATE_RANGE_DAYS = 3
+export const MATCH_DATE_RANGE_DAYS = 5
+
+/**
+ * Within this many days an amount match is a close one (auto_date_range at 0.85); from here
+ * out to MATCH_DATE_RANGE_DAYS it is still proposed, at the lower WIDE_DATE_RANGE_CONFIDENCE
+ * (a card purchase booked on the voucher's own date some days apart).
+ */
+export const MATCH_CLOSE_DATE_RANGE_DAYS = 3
+const WIDE_DATE_RANGE_CONFIDENCE = 0.7
+
+/**
+ * A wide-range match (exact amount 4-5 days apart) is only ever a suggestion:
+ * runReconciliation links it only when a person ticked it (applyOnly), never
+ * under a caller's floor or the legacy no-floor apply.
+ */
+function isWideDateRangeMatch(match: { method: string; confidence: number }): boolean {
+  return match.method === 'auto_date_range' && match.confidence <= WIDE_DATE_RANGE_CONFIDENCE
+}
 
 export interface ReconciliationStatus {
   /**
@@ -401,7 +419,9 @@ export interface ReconciliationOptions {
    * applied: they stay in `matches` and are counted in skippedBelowThreshold.
    * Ignored on dry runs (the preview always returns every proposal). Omit for
    * the legacy behavior: apply every proposed match, including auto_fuzzy at
-   * 0.75. Unattended callers must pass a floor (see
+   * 0.75, except a wide-range match (exact amount 4-5 days apart), which is
+   * applied only when ticked (applyOnly) and is otherwise skipped like a
+   * below-threshold match. Unattended callers must pass a floor (see
    * DEFAULT_UNATTENDED_CONFIDENCE_THRESHOLD) so fuzzy matches are never
    * committed without human review.
    */
@@ -461,6 +481,13 @@ export interface ReconciliationOptions {
  * The earlier nested `or(cash_account_id.eq.X,and(cash_account_id.is.null,currency.eq.cur))`
  * form is intentionally avoided: it silently returned ZERO rows mid-backfill.
  * A cash account has exactly one currency, so the flat two-term `or` is reliable.
+ *
+ * The reconciliation reads in the database (get_bank_reconciliation_facts,
+ * get_bank_reconciliation_items and get_bank_balance_facts) count one more
+ * set on top of this scope: the booked rows of a reconnect twin whose
+ * verifikat book them on this account (public.bank_account_twin_rows). Those
+ * rows are booked, so the reads of open rows that use this filter never need
+ * them.
  */
 export function scopeTransactionsToAccount<Q extends {
   or(filters: string): Q
@@ -597,7 +624,8 @@ export function tryReconcileTransaction(
     const amountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) < 0.005
     const fuzzyAmountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) <= 0.01
     const exactDateMatch = txDate === line.entry_date
-    const dateWithinRange = isDateWithinRange(txDate, line.entry_date, MATCH_DATE_RANGE_DAYS)
+    const dateWithinRange = isDateWithinRange(txDate, line.entry_date, MATCH_CLOSE_DATE_RANGE_DAYS)
+    const dateWithinWideRange = isDateWithinRange(txDate, line.entry_date, MATCH_DATE_RANGE_DAYS)
     // Reference matches require BOTH a real OCR/reference token AND a bounded
     // date window. Never description-only: that collides on recurring monthly
     // charges (same description, same amount, different year). Never cross-year.
@@ -627,6 +655,11 @@ export function tryReconcileTransaction(
     else if (fuzzyAmountMatches && exactDateMatch) {
       method = 'auto_fuzzy'
       confidence = 0.75
+    }
+    // Pass 5: Exact amount + date 4-5 days off, lower confidence
+    else if (amountMatches && dateWithinWideRange) {
+      method = 'auto_date_range'
+      confidence = WIDE_DATE_RANGE_CONFIDENCE
     }
 
     if (method && confidence > (bestMatch?.confidence ?? 0)) {
@@ -775,14 +808,31 @@ export async function runReconciliation(
     toApply = matches.filter((m) => m.confidence >= floor)
     belowThresholdMatches = matches.filter((m) => m.confidence < floor)
   }
+  if (!applyOnly) {
+    const wide = toApply.filter(isWideDateRangeMatch)
+    if (wide.length > 0) {
+      toApply = toApply.filter((m) => !isWideDateRangeMatch(m))
+      belowThresholdMatches = [...belowThresholdMatches, ...wide]
+    }
+  }
   const skippedBelowThreshold = belowThresholdMatches.length
 
   // Apply matches
   let applied = 0
   let errors = 0
   const appliedLinks: BankLinkToLearn[] = []
+  // A link to an imported verifikat meets guard_sie_held_attachment, which
+  // refuses it for the moment an SIE import of the company holds the year
+  // (55P03). Counted failed, the row stayed open next to the verifikat that
+  // books it: the post-sync sweep never comes back to it. So the write is
+  // tried again once the import lets go (retryWhileLocked), but a run tries
+  // again after at most one round of waits in all, whichever rows they fall
+  // on: about half a minute per run, never half a minute per row. After that
+  // a refused link is counted at once.
+  let lockRetriesLeft = LOCKED_WRITE_RETRY_DELAYS_MS.length
 
   for (const match of toApply) {
+    const journalEntryId = match.glLine.journal_entry_id
     try {
       // .is('journal_entry_id', null) is an optimistic-lock guard: if a
       // concurrent user (or another surface) linked this transaction between
@@ -799,20 +849,51 @@ export async function runReconciliation(
           ? { reference: String(match.transaction.reference).slice(0, 200) }
           : {}),
       }
-      const { data: updatedRows, error } = await supabase
-        .from('transactions')
-        .update({
-          journal_entry_id: match.glLine.journal_entry_id,
-          reconciliation_method: match.method,
-          is_business: true,
-          ...linkBasisColumns(applyOnly ? 'user_confirmed' : linkBasisForReconciliationMethod(match.method), evidence),
+      const link = async () => {
+        const answer = await supabase
+          .from('transactions')
+          .update({
+            journal_entry_id: journalEntryId,
+            reconciliation_method: match.method,
+            is_business: true,
+            ...linkBasisColumns(applyOnly ? 'user_confirmed' : linkBasisForReconciliationMethod(match.method), evidence),
+          })
+          .eq('id', match.transaction.id)
+          .eq('company_id', companyId)
+          .is('journal_entry_id', null)
+          .select('id')
+        if (isLockNotAvailable(answer.error)) throw dbError(answer.error, null)
+        return answer
+      }
+      // After a wait the link is written only while the run has a try left
+      // and the bank link core still takes the pair: the row still open, the
+      // verifikat still posted with room on its bank leg. The import may have
+      // reversed it, and another row may have taken it meanwhile.
+      const stillWanted = async () => {
+        if (lockRetriesLeft === 0) return false
+        lockRetriesLeft--
+        const pair = await prepareBankLink(supabase, companyId, {
+          transactionId: match.transaction.id,
+          journalEntryId,
+          accountNumber,
+          txColumns: '*',
         })
-        .eq('id', match.transaction.id)
-        .eq('company_id', companyId)
-        .is('journal_entry_id', null)
-        .select('id')
+        return pair.ok
+      }
+      const { data: updatedRows, error } = lockRetriesLeft > 0 ? await retryWhileLocked(link, stillWanted, () => lockRetriesLeft > 0) : await link()
 
       if (error || !updatedRows || updatedRows.length === 0) {
+        // Zero rows is a race (the row was linked meanwhile); an error is a
+        // refusal nobody else sees, so it is logged.
+        if (error) {
+          log.warn('auto-reconciliation link refused', {
+            companyId,
+            transactionId: match.transaction.id,
+            journalEntryId,
+            code: error.code ?? null,
+            message: error.message,
+          })
+        }
         errors++
       } else {
         applied++
@@ -844,7 +925,14 @@ export async function runReconciliation(
           // Event emission is non-critical
         }
       }
-    } catch {
+    } catch (error) {
+      log.warn('auto-reconciliation link failed', {
+        companyId,
+        transactionId: match.transaction.id,
+        journalEntryId,
+        code: errorCauseTag(error),
+        message: error instanceof Error ? error.message : String(error),
+      })
       errors++
     }
   }
@@ -1058,6 +1146,10 @@ export async function getReconciliationStatus(
   // Matched/unmatched partition the reconcilable rows: a row is matched by
   // its pointer or through transaction_voucher_links (bulk-booked
   // samlingsverifikat, residual bookings), is_transaction_booked()'s rule.
+  // A reconnect twin's booked row is a row of this account here when its
+  // verifikat book it on this account, book no row of the account's own or
+  // of a second twin, and no open row of the account may be its copy
+  // (bank_account_twin_rows): a booked row cannot move between cash accounts.
   const bankTotal = Number(facts.bank.total)
   const ignoredTotal = Number(facts.bank.ignored_total)
   const bankInflow = Number(facts.bank.inflow)
@@ -1530,7 +1622,22 @@ export async function manualLink(
   })
   if (!written.ok) {
     if (written.race) return refused('LINK_RACE', 'Transaktionen är redan kopplad till en verifikation.')
-    return bankAnchorRefusal(written.error) ?? refused('WRITE_FAILED', 'Kunde inte koppla transaktionen. Försök igen.')
+    const anchorRefusal = bankAnchorRefusal(written.error)
+    if (anchorRefusal) return anchorRefusal
+    // Every other refusal of the write is logged with its code: the auto-link
+    // after an invoice link answers nobody, so it was seen nowhere. A year an
+    // SIE import holds for a moment (55P03) is among them, not waited out
+    // here: a migration links up to 2000 invoices in one loop. The import
+    // sweeps the year's open bank rows itself once it completes
+    // (lib/import/sie-post-import-sweep.ts).
+    log.warn('bank link write refused', {
+      companyId,
+      transactionId,
+      journalEntryId,
+      code: written.error?.code ?? null,
+      message: written.error?.message ?? null,
+    })
+    return refused('WRITE_FAILED', 'Kunde inte koppla transaktionen. Försök igen.')
   }
 
   // On a link someone chose, the row's underlag goes onto the verifikat it
@@ -2623,6 +2730,9 @@ function isUnrivalledMatch(
  * verifikat that books the row as well, leave the row to a person, in every
  * run. So every pair the matcher made before second legs were listed it
  * still makes, and a second leg never guesses which row was the transfer's.
+ * The one exception is a wide-range proposal (an amount 4-5 days off, only
+ * ever a suggestion): it does not hold its row against a stronger second leg,
+ * which then takes the row in its place.
  */
 function matchWithSecondLegs(
   transactions: Transaction[],
@@ -2632,12 +2742,16 @@ function matchWithSecondLegs(
   const matches = greedyMatch(transactions, glLines.filter((line) => !line.linked_elsewhere), expectedCurrency)
   const secondLegs = glLines.filter((line) => line.linked_elsewhere)
   if (secondLegs.length === 0) return matches
-  const taken = new Set(matches.map((m) => m.transaction.id))
+  const wideByRow = new Map(matches.filter(isWideDateRangeMatch).map((m) => [m.transaction.id, m]))
+  const taken = new Set(matches.filter((m) => !wideByRow.has(m.transaction.id)).map((m) => m.transaction.id))
   const leftOpen = transactions.filter((tx) => !taken.has(tx.id))
-  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter((m) =>
-    isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
+  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter(
+    (m) =>
+      m.confidence > (wideByRow.get(m.transaction.id)?.confidence ?? 0) &&
+      isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
   )
-  return [...matches, ...legs]
+  const displaced = new Set(legs.map((m) => m.transaction.id))
+  return [...matches.filter((m) => !(wideByRow.has(m.transaction.id) && displaced.has(m.transaction.id))), ...legs]
 }
 
 /**

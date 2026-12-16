@@ -20,6 +20,7 @@ import { BookingChecksLine, useFigurePointing } from '@/components/bookkeeping/B
 import { useDocumentReadingFigures, useDocumentRecord } from '@/components/bookkeeping/use-document-record'
 import DocumentUploadZone from '@/components/bookkeeping/DocumentUploadZone'
 import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
+import { viewableUnderlag } from '@/components/bookkeeping/underlag-pane'
 import InboxDocumentPicker, { type AvailableInboxDoc } from '@/components/bookkeeping/InboxDocumentPicker'
 import { useHeldUnderlag } from '@/components/transactions/use-held-underlag'
 import { bankRowInitialLines } from '@/components/transactions/bank-row-lines'
@@ -30,7 +31,7 @@ import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { checkFigures, figureRegion, underlagFigures } from '@/lib/documents/extract/booking-figures'
 import { bookingChecks } from '@/lib/documents/extract/booking-checks'
 import { BOOKING_SCREEN_PATH, bookingScreenHref, bookingScreenOrigin } from '@/lib/bookkeeping/booking-screen'
-import { bookingWalk, toBookAmountLabel, toBookFilterOfBack, toBookScreenSubject, type ToBookRow } from '@/lib/bookkeeping/to-book'
+import { bookingWalk, bookingWalkOfBack, bookingWalkRows, toBookAmountLabel, toBookScreenSubject, type ToBookRow } from '@/lib/bookkeeping/to-book'
 import { focusKeyAction, focusPosition, neighbour } from '@/lib/inkorg/focus'
 import { isEditableTarget, isOverlayBlocking } from '@/lib/hooks/detail-pager-guards'
 import { categorizeBodyFor, type BookingProposal } from '@/lib/bookkeeping/proposal'
@@ -101,9 +102,11 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
     ? `${transaction.amount > 0 ? '+' : ''}${formatCurrency(transaction.amount, transaction.currency)}`
     : null
 
-  // Opened from Att bokföra: the screen steps through the list's bank rows
-  // (J, K, Esc) until the person types, and Bokför opens the next one.
-  const [touched, setTouched] = useState(false)
+  // Opened from Att bokföra or Bankrader: the screen steps through Att
+  // bokföra's bank rows (J, K, Esc) until the person types, and Bokför opens
+  // the next one. A row opened with an account or a proposal already picked
+  // (Bankrader's picker) counts as typed in: a key must not drop that pick.
+  const [touched, setTouched] = useState(account !== null || picked)
   const walk = useBookingWalk(transaction && !transaction.journal_entry_id && canWrite ? transaction.id : null, back, backHref)
   const walking = walk.position !== null
   useEffect(() => {
@@ -201,15 +204,28 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
 
 /**
  * Where the screen is in Att bokföra's list, when it was opened from there
- * (the return address names the list and its filter): the position, the rows
- * before and after it, and where Bokför leads (the next row, else the one
- * before, else back to the list). The rows are the list's own read, shared
- * through its cache. Opened from anywhere else, there is nothing to step to.
+ * (the return address names the list and its filter) or from Bankrader (the
+ * list's rows under Alla; the way back stays Bankrader): the position, the
+ * rows before and after it, and where Bokför leads (the next row, else the
+ * one before, else back to the page it was opened from). The rows are the
+ * list's own read, shared through its cache. A row that is not among them
+ * (booked, ignored, one Att bokföra opens elsewhere) has nothing to step to,
+ * and neither has a screen opened from anywhere else (bookingWalkOfBack).
  */
 function useBookingWalk(transactionId: string | null, back: string | null, backHref: string) {
   const router = useRouter()
-  const filter = toBookFilterOfBack(back)
-  const { rows, refreshBankRows } = useToBookRows({ enabled: filter !== null && transactionId !== null, cachedOnly: true })
+  const source = bookingWalkOfBack(back)
+  const fromBankRows = source?.from === 'bank_rows'
+  const read = useToBookRows({ enabled: source !== null && transactionId !== null, cachedOnly: true, walkOnly: fromBankRows })
+  const { refreshBankRows } = read
+  // Opened from Bankrader, the rows are read as the screen opens (its doors
+  // drop the cached read), and the walk is built only from rows read while
+  // every read that decides where a row opens had answered: the last such
+  // rows are kept while the rows are read again after a booking.
+  const [lastSettled, setLastSettled] = useState<readonly ToBookRow[] | null>(null)
+  if (fromBankRows && read.settled && lastSettled !== read.rows) setLastSettled(read.rows)
+  const rows = source ? bookingWalkRows(source.from, read, lastSettled) : read.rows
+  const filter = source?.filter ?? null
   const walk = useMemo(() => (filter ? bookingWalk(rows, filter) : []), [rows, filter])
   const position = focusPosition(walk, transactionId)
   const previousId = position && transactionId ? neighbour(walk, transactionId, -1) : null
@@ -417,6 +433,14 @@ function TransactionBooking({
     }
   }
   const applySuggestion = () => (proposal ? applyProposal(proposal) : undefined)
+  // A payout's lines filled in from its proposal: the booking also books the
+  // payout itself, so it is not offered again and gets its specification
+  // (POST /api/transactions/[id]/book, clearing_ref).
+  const usedClearingRef = used ? categorizeBodyFor(used.proposal).clearing_ref : undefined
+  const clearingBody = useMemo(
+    () => (usedClearingRef ? { clearing_ref: usedClearingRef } : undefined),
+    [usedClearingRef],
+  )
 
   // A template or counterpart picked beside the row in Bankrader: used at
   // once, as a pick in the quick review was. Taken once, so a reload or the
@@ -631,10 +655,12 @@ function TransactionBooking({
                   initialDate={transaction.date}
                   initialDescription={transaction.description}
                   submitUrl={`/api/transactions/${transaction.id}/book`}
+                  extraBody={clearingBody}
                   sourceType="bank_transaction"
                   sourceId={transaction.id}
                   seriesPicker
                   cashAccountId={transaction.cash_account_id ?? null}
+                  underlagDocumentIds={attachments.documentIds}
                   onEntryCreated={(entryId) => void handleBooked(entryId)}
                   duplicateMatchTransaction={{
                     id: transaction.id,
@@ -673,12 +699,13 @@ function TransactionBooking({
 
 function VoucherBooking({ onDone }: { onDone: () => void }) {
   const t = useTranslations('booking_screen')
-  // The form keeps its own upload zone and links the files after posting
-  // (as in NewJournalEntryDialog); the screen shows the first one beside it
-  // and lets a file dropped anywhere on it reach that zone.
+  // The form keeps its own upload zone and inbox picks and links them after
+  // posting (as in NewJournalEntryDialog); the screen shows the first one
+  // beside it and lets a file dropped anywhere on it reach that zone.
   const dropSurfaceRef = useRef<HTMLDivElement>(null)
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
-  const shown = uploadedFiles.find((f) => f.status === 'uploaded' && f.id)
+  const [pickedInboxDocs, setPickedInboxDocs] = useState<AvailableInboxDoc[]>([])
+  const shown = viewableUnderlag(uploadedFiles, pickedInboxDocs)[0]
   const record = useDocumentRecord(shown?.id ?? null)
   const reading = useDocumentReadingFigures(shown?.id ?? null)
   const figures = useMemo(() => checkFigures(reading, underlagFigures(record)), [reading, record])
@@ -698,7 +725,7 @@ function VoucherBooking({ onDone }: { onDone: () => void }) {
           shown?.id ? (
             <DocumentViewerPane
               documentId={shown.id}
-              mime={shown.file.type || null}
+              mime={shown.mime}
               fileName={shown.fileName}
               className={VIEWER_CLASS}
               highlight={figureRegion(record, pointing.figure)}
@@ -712,6 +739,7 @@ function VoucherBooking({ onDone }: { onDone: () => void }) {
               onPage
               onEntryCreated={() => onDone()}
               onUploadedFilesChange={setUploadedFiles}
+              onPickedInboxDocsChange={setPickedInboxDocs}
               uploadDropSurfaceRef={dropSurfaceRef}
               beforeActions={(draft) => <BookingChecksLine checks={bookingChecks(draft, figures)} />}
             />

@@ -17,6 +17,15 @@ vi.mock('../lib/connector-mode', async (importOriginal) => {
   }
 })
 
+// The company's organisationsnummer as stored: the login through the broker
+// names it (as the ten-digit key), so a key that is held to a company list
+// gets a login for that company only.
+const { mockOrgNumber } = vi.hoisted(() => ({ mockOrgNumber: vi.fn() }))
+vi.mock('@/lib/company/org-number', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/company/org-number')>()
+  return { ...actual, readCompanyOrgNumber: mockOrgNumber }
+})
+
 vi.mock('../lib/oauth', () => ({
   buildAuthorizeUrl: vi.fn().mockReturnValue('https://skv.test/authorize?direct=1'),
   generatePkcePair: vi.fn().mockReturnValue({ verifier: 'pkce-v', challenge: 'pkce-c' }),
@@ -56,6 +65,7 @@ vi.mock('@/lib/supabase/server', () => ({
 }))
 
 import { skatteverketExtension } from '../index'
+import { ConnectorAuthorizationRefusedError } from '../lib/connector-mode'
 import { buildAuthorizeUrl } from '../lib/oauth'
 import { storeTokens } from '../lib/token-store'
 import { requireCapability } from '@/lib/entitlements/has-capability'
@@ -84,11 +94,13 @@ const ctx = {
 beforeEach(() => {
   vi.clearAllMocks()
   process.env.NEXT_PUBLIC_APP_URL = 'https://instans.example.se'
+  delete process.env.SKATTEVERKET_OAUTH_STATE_NAMESPACE
   delete process.env.NEXT_PUBLIC_SKV_OAUTH_BASE_URL
   mockNewId.mockReturnValue('state-fixed')
   mockResolveOrigin.mockResolvedValue('https://instans.example.se')
   mockPurge.mockResolvedValue(undefined)
   mockCreateFlow.mockResolvedValue(undefined)
+  mockOrgNumber.mockResolvedValue('556000-0167')
 })
 
 describe('skatteverket /authorize: connector mode', () => {
@@ -119,6 +131,8 @@ describe('skatteverket /authorize: connector mode', () => {
       { baseUrl: 'https://app.hosted.example/api/connect/skv', key: 'gnubok_ck_test' },
       {
         companyRef: 'company-1',
+        // The company the login is for, as the ten-digit key.
+        orgNumber: '5560000167',
         // The instance's own callback: where the hosted SKV callback bounces
         // the browser back to.
         returnUrl: 'https://instans.example.se/api/extensions/ext/skatteverket/callback',
@@ -147,6 +161,65 @@ describe('skatteverket /authorize: connector mode', () => {
     expect(ctx.settings.set).not.toHaveBeenCalled()
   })
 
+  it('names the company\'s number whatever way it is stored, and sends none for a company that has none', async () => {
+    const start = () => authorizeRoute().handler(new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize'), ctx)
+    await start()
+    expect(mockOrgNumber).toHaveBeenCalledWith(ctx.supabase, 'company-1')
+    // A sole trader's personnummer with its century, and Skatteverket's twelve digits: the same ten-digit key.
+    mockOrgNumber.mockResolvedValueOnce('19700101-1234')
+    await start()
+    expect(mockStartAuth.mock.calls[1][1]).toMatchObject({ orgNumber: '7001011234' })
+    mockOrgNumber.mockResolvedValueOnce('165560000167')
+    await start()
+    expect(mockStartAuth.mock.calls[2][1]).toMatchObject({ orgNumber: '5560000167' })
+    // A company without an organisationsnummer, or with something that is
+    // not one: the broker is asked without one and answers for it
+    // (CONNECTOR_ORG_NUMBER_REQUIRED for a key that is held to a company list).
+    for (const stored of [null, '', 'saknas']) {
+      mockStartAuth.mockClear()
+      mockOrgNumber.mockResolvedValueOnce(stored)
+      await start()
+      expect(mockStartAuth.mock.calls[0][1], String(stored)).toMatchObject({ companyRef: 'company-1', orgNumber: null })
+    }
+  })
+
+  it('does not start a login, and does not blame the connector, when the company\'s number cannot be read', async () => {
+    mockOrgNumber.mockRejectedValueOnce(new Error('connection reset'))
+    await expect(
+      authorizeRoute().handler(new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize'), ctx),
+    ).rejects.toThrow(/connection reset/)
+    expect(mockStartAuth).not.toHaveBeenCalled()
+    expect(mockCreateFlow).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['CONNECTOR_COMPANY_NOT_LISTED', 403, 'Bolaget finns inte på connector-nyckelns bolagslista.'],
+    ['CONNECTOR_ORG_NUMBER_REQUIRED', 400, 'Bolaget saknar organisationsnummer.'],
+    ['CONNECTOR_COMPANY_DAILY_LIMIT', 429, 'Bolaget har använt dagens anrop för den här tjänsten.'],
+    ['CONNECTOR_PERIOD_ENDED', 403, 'Connector-nyckelns betalda period har gått ut.'],
+  ])('says why when the broker refuses with %s, as the reason it is and not as a wiring fault, recording no flow', async (code, status, text) => {
+    mockStartAuth.mockRejectedValueOnce(new ConnectorAuthorizationRefusedError(status, JSON.stringify({ error: 'refused', code, retryable: false })))
+    const res = await authorizeRoute().handler(
+      new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize'),
+      ctx,
+    )
+    expect(res.status).toBe(status)
+    const body = JSON.stringify(await (res as Response).json())
+    expect(body).toContain(`"${code}"`)
+    expect(body).toContain(text)
+    expect(body).not.toContain('GNUBOK_CONNECTOR_KEY')
+    expect(mockCreateFlow).not.toHaveBeenCalled()
+
+    // A page that navigated here gets the same sentence where it came from.
+    mockStartAuth.mockRejectedValueOnce(new ConnectorAuthorizationRefusedError(status, JSON.stringify({ error: 'refused', code })))
+    const page = await authorizeRoute().handler(
+      new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize?return_to=%2Fsettings%2Fskatteverket'),
+      ctx,
+    )
+    expect(page.status).toBe(200)
+    expect(await (page as Response).text()).toContain(text)
+  })
+
   it('answers 502 with operator guidance when the broker refuses, recording no flow', async () => {
     mockStartAuth.mockRejectedValueOnce(new Error('Connector authorize-url failed (403): quota'))
     const res = await authorizeRoute().handler(
@@ -157,6 +230,54 @@ describe('skatteverket /authorize: connector mode', () => {
     expect(res.status).toBe(502)
     const body = await (res as Response).json()
     expect(body.error).toMatch(/GNUBOK_CONNECTOR_KEY/)
+    expect(mockCreateFlow).not.toHaveBeenCalled()
+  })
+
+  const companyLimit = () =>
+    new ConnectorAuthorizationRefusedError(
+      403,
+      '{"error":"This connector key covers 21 companies; Accounted adds more on request","code":"CONNECTOR_COMPANY_LIMIT","retryable":false,"limit":21}',
+    )
+
+  it('says the key covers no more companies when the broker refuses a company past its limit, recording no flow', async () => {
+    mockStartAuth.mockRejectedValueOnce(companyLimit())
+    const res = await authorizeRoute().handler(
+      new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize'),
+      ctx,
+    )
+
+    expect(res.status).toBe(403)
+    const body = await (res as Response).json()
+    expect(JSON.stringify(body)).toContain('"CONNECTOR_COMPANY_LIMIT"')
+    expect(JSON.stringify(body)).toContain('Connector-nyckeln räcker inte till fler bolag.')
+    expect(JSON.stringify(body)).not.toContain('GNUBOK_CONNECTOR_KEY')
+    expect(mockCreateFlow).not.toHaveBeenCalled()
+  })
+
+  it('tells the tab opener the reason when the key covers no more companies, else sends the page back with it', async () => {
+    mockStartAuth.mockRejectedValueOnce(companyLimit())
+    const res = await authorizeRoute().handler(
+      new Request('https://instans.example.se/api/extensions/ext/skatteverket/authorize?return_to=%2Fsettings%2Fskatteverket'),
+      ctx,
+    )
+
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-security-policy')).toMatch(/script-src 'nonce-/)
+    const html = await (res as Response).text()
+    // The connect panels wait for this message (or the tab closing) to show
+    // the reason and enable Connect again.
+    expect(html).toContain(
+      `postMessage({ type: 'skatteverket-oauth-error', reason: "Connector-nyckeln räcker inte till fler bolag.`,
+    )
+    expect(html).toContain(`}, "https://instans.example.se");`)
+    // The message reaches its own origin for certain: the tab keeps the reason on screen.
+    expect(html).not.toContain('window.close()')
+    // Without an opener: back to the page it came from, which shows skv_error.
+    const fallback = /window\.location\.replace\("([^"]+)"\)/.exec(html)?.[1] as string
+    const location = new URL(fallback)
+    expect(location.origin).toBe('https://instans.example.se')
+    expect(location.pathname).toBe('/settings/skatteverket')
+    expect(location.searchParams.get('skv_error')).toMatch(/^Connector-nyckeln räcker inte till fler bolag\./)
     expect(mockCreateFlow).not.toHaveBeenCalled()
   })
 })
@@ -209,6 +330,34 @@ describe('skatteverket /authorize: direct mode', () => {
     )
     // Expired rows are swept on the way in, best-effort.
     expect(mockPurge).toHaveBeenCalledTimes(1)
+  })
+
+  it('routes a shared callback by namespace while retaining the local origin and PKCE', async () => {
+    vi.stubEnv('SKATTEVERKET_OAUTH_STATE_NAMESPACE', 'accounted-dev')
+    process.env.NEXT_PUBLIC_SKV_OAUTH_BASE_URL = 'https://registered.example'
+    mockResolveOrigin.mockResolvedValue('https://dev.example')
+
+    const res = await authorizeRoute().handler(
+      new Request('https://dev.example/api/extensions/ext/skatteverket/authorize'),
+      ctx,
+    )
+
+    expect(res.status).toBe(307)
+    expect(buildAuthorizeUrl).toHaveBeenCalledWith(
+      'https://registered.example/api/extensions/ext/skatteverket/callback',
+      'instance.accounted-dev.state-fixed',
+      { codeChallenge: 'pkce-c' },
+    )
+    expect(mockCreateFlow).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        id: 'instance.accounted-dev.state-fixed',
+        origin: 'https://dev.example',
+        redirectUri: 'https://registered.example/api/extensions/ext/skatteverket/callback',
+        codeVerifier: 'pkce-v',
+      }),
+    )
+    expect(storeTokens).not.toHaveBeenCalled()
   })
 
   it('drops a return_to that is not an in-app path', async () => {

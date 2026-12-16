@@ -32,6 +32,44 @@ vi.mock('@/lib/supabase/server', () => ({
   createServiceClient: vi.fn(),
 }))
 
+// This test supplies its own bolagsverket extension, so it does not depend on
+// extensions.config.json or on the services the real one registers for
+// gnubok_file_arsredovisning's staging (lib/bokslut/arsredovisning/bolagsverket-filing.ts). A wired extension
+// whose local checks pass lets it reach its staging insert; the filing itself
+// throws, since staging never files.
+vi.mock('@/lib/extensions/registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/extensions/registry')>()
+  const bolagsverket = {
+    id: 'bolagsverket',
+    services: {
+      previewArsredovisningFiling: async () => ({ ok: true, data: { environment: 'test' } }),
+      fileArsredovisning: async () => {
+        throw new Error('staging never files with Bolagsverket')
+      },
+    },
+  }
+  return {
+    ...actual,
+    extensionRegistry: new Proxy(actual.extensionRegistry, {
+      get(target, prop, receiver) {
+        if (prop === 'get') {
+          return async (id: string) => (id === 'bolagsverket' ? bolagsverket : target.get(id))
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }),
+  }
+})
+
+// gnubok_bulk_send_invoices refuses at staging when no mail provider is
+// configured, which the test environment never is: a configured one lets it
+// reach its staging insert. Nothing is sent: staging never calls the service.
+vi.mock('@/lib/email/service', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/email/service')>()),
+  getEmailService: vi.fn(async () => ({ isConfigured: () => true })),
+}))
+
 // The momsredovisning proposal reads its totals through the STABLE RPC
 // get_vat_declaration_totals, whose jsonb payload this generic client cannot
 // shape (it answers every query with rows). The builder is replaced by a
@@ -230,6 +268,10 @@ const ALLOWED_MUTATION_TABLES = new Set(['pending_operations', 'idempotency_keys
  */
 const READ_ONLY_RPCS = new Set([
   'account_ib_floor',
+  // Whether the company's ledger summaries are built: STABLE SQL, asked by
+  // every account balance read (sumAccountBalance), so the skattekonto
+  // booking and sign-off previews reach it.
+  'ledger_account_days_ready',
   'standing_correction',
   // The trial balance (generateTrialBalance, both STABLE): the dividend
   // previews (gnubok_create_dividend, gnubok_book_dividend) read fritt eget
@@ -288,6 +330,23 @@ const READ_ONLY_RPCS = new Set([
   // save_bank_account_selection runs at approval.
   'read_bank_configuration',
   'cash_account_booked_rows',
+  // The verifikat list's missing-underlag filter: STABLE, the dry run of
+  // gnubok_mark_no_document_required_by_filter counts the set it would mark.
+  'list_verifikat_missing_underlag',
+  // Who a signer removal would take off the årsredovisning roster: STABLE,
+  // the gnubok_remove_arsredovisning_signature preview names the person with
+  // it; remove_annual_report_signer runs at approval.
+  'remove_annual_report_signer_preview',
+  // The ruta drill-down's source lines: STABLE, the gnubok_set_eu_sale_buyer
+  // preview asks it whether the declaration counts the verifikat as an EU sale.
+  'get_vat_ruta_source_lines',
+  // The live bank payments of utlägg (migration 20261213235400): STABLE SQL,
+  // the payout, delete and payslip previews read which claims a payment holds.
+  'expense_claim_bank_payments',
+  // Whether a card expense may be linked to a verifikat booked by hand
+  // (migration 20261214113517): STABLE, the gnubok_link_spend_item_to_voucher
+  // preview reads it; link_spend_item_to_entry runs at approval.
+  'spend_item_link_verdict',
 ])
 
 /**
@@ -740,6 +799,16 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // (the generic trial balance would read as zero fritt eget kapital and refuse).
   gnubok_book_dividend: { args: { source_account: '2098' }, rows: { ...CAPITAL_ROWS, dividends: CAPITAL_DIVIDEND }, empty: ['fiscal_periods'] },
   gnubok_pay_dividend: { rows: { ...CAPITAL_ROWS, dividends: { ...CAPITAL_DIVIDEND, status: 'booked', source_account: '2098' } } },
+  // A payout already booked on 2898 that no dividend in the register names:
+  // the recipients start as the aktiebok's split (Anna, all 1 000 shares).
+  gnubok_record_ledger_dividend: {
+    rows: {
+      ...CAPITAL_ROWS,
+      journal_entries: { entry_date: '2026-05-15', voucher_series: 'A', voucher_number: 7, description: 'Utdelning', status: 'posted' },
+      journal_entry_lines: { journal_entry_id: SOME_UUID, account_number: '2898', debit_amount: 100_000, credit_amount: 0 },
+    },
+    empty: ['dividends'],
+  },
   gnubok_create_shareholder_contribution: {
     args: { holder_name: 'Anna Ek', promised_on: '2026-03-01', amount: 50_000, conditional: true },
     rows: CAPITAL_ROWS,
@@ -811,8 +880,10 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // amount is optional in the schema (a text row has none) but a money row
   // needs one, so the synthesized arguments carry it (crm#1076). The first
   // type in the enum is Grundlön, which a payslip of unknown pay type refuses
-  // (crm#1331): a bonus is the ordinary one-off line.
-  gnubok_add_payslip_line: { args: { amount: 100, item_type: 'bonus' } },
+  // (crm#1331): a bonus is the ordinary one-off line. item_type and
+  // description are optional too (a company pay type gives them), so both
+  // are named here.
+  gnubok_add_payslip_line: { args: { amount: 100, item_type: 'bonus', description: 'Bonus' } },
   // Exactly one id: the outside row's (external_id), or, for verifikat
   // settled against each other, the settlement's (crm#1074). Neither is
   // required by the schema any more, so the synthesized arguments carry
@@ -975,6 +1046,21 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     // A draft with underlag is refused (DRAFT_HAS_DOCUMENTS): this one has none.
     empty: ['document_attachments'],
   },
+  // Post a draft verifikat in an open, unlocked 2026: the preview reads the
+  // draft with its lines, the lock and the booking-time warnings (none).
+  gnubok_post_draft_entry: {
+    rows: {
+      journal_entries: {
+        status: 'draft', description: 'Bankavgift', entry_date: '2026-01-15', source_type: 'manual', voucher_series: 'B', voucher_number: 0, notes: null,
+        lines: [
+          { account_number: '6570', debit_amount: 61.25, credit_amount: 0, sort_order: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 61.25, sort_order: 1 },
+        ],
+      },
+      fiscal_periods: { ...FISCAL_YEAR_2026, locked_at: null },
+      company_settings: { bookkeeping_locked_through: null },
+    },
+  },
   // One 5410 line struck, replaced by a balanced 5420 / 2440 pair; nothing
   // anchored to a bank row or payment, no underlag on the struck line.
   gnubok_correct_entry_lines: {
@@ -1016,11 +1102,47 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   },
   // Every synthesized id "belongs" to the company as a posted verifikat.
   gnubok_mark_no_document_required: { args: { reason: 'Avskrivning enligt plan' } },
+  // The list's Markera alla for an agent: the dry run counts the missing set.
+  gnubok_mark_no_document_required_by_filter: {
+    args: { series: 'C', reason: 'Bokslutsposter' },
+    rows: { 'rpc:list_verifikat_missing_underlag': { ok: true, total_count: 3, ids: [SOME_UUID] } },
+  },
   // Deferred Bokför (#967): a sent/registered, unbooked invoice under
   // faktureringsmetoden in an open, unlocked year. The preview builds the
   // real generator's lines, which reads the fiscal period and writes nothing.
   gnubok_book_invoice: { rows: DEFERRED_BOOKING_ROWS },
   gnubok_bulk_book_invoices: { rows: DEFERRED_BOOKING_ROWS },
+  // A draft with a customer who has an email address and both parties'
+  // names and addresses, as the single send requires.
+  gnubok_bulk_send_invoices: {
+    args: { invoice_ids: [SOME_UUID] },
+    rows: {
+      company_settings: {
+        accounting_method: 'accrual',
+        entity_type: 'aktiebolag',
+        company_name: 'Säljare AB',
+        address_line1: 'Testgatan 1',
+        postal_code: '111 22',
+        city: 'Stockholm',
+      },
+      invoices: {
+        id: SOME_UUID,
+        status: 'draft',
+        document_type: 'invoice',
+        credited_invoice_id: null,
+        journal_entry_id: null,
+        invoice_number: null,
+        invoice_date: '2026-01-15',
+        currency: 'SEK',
+        subtotal: 100,
+        vat_amount: 25,
+        total: 125,
+        vat_treatment: 'standard_25',
+        customer: makeCustomer({ name: 'Kund AB', email: 'faktura@kund.example', org_number: '556677-8899' }),
+      },
+      invoice_items: { deduction_type: null, vat_rate: 25, line_type: 'product' },
+    },
+  },
   // No registration verifikat booked from the supplier invoice stands
   // (lib/supplier-invoices/standing-registration.ts), so it is still to book.
   gnubok_book_supplier_invoice: { rows: DEFERRED_BOOKING_ROWS, empty: ['journal_entries'] },
@@ -1073,7 +1195,14 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // Delete: an unbooked, unpaid invoice with nothing hanging off it.
   gnubok_delete_supplier_invoice: {
     rows: { supplier_invoices: { status: 'registered', registration_journal_entry_id: null, is_credit_note: false } },
-    empty: ['supplier_invoice_payments', 'accrual_schedules', 'supplier_payment_batch_items', 'payment_match_log'],
+    empty: [
+      'supplier_invoice_payments',
+      'accrual_schedules',
+      'kontantmetod_cutoff_entries',
+      'counterparty_setoffs',
+      'supplier_payment_batch_items',
+      'payment_match_log',
+    ],
   },
   // Uncredit: a credited original whose live credit note has a posted
   // verifikat in an open, unlocked 2026; the preview never calls reverseEntry.
@@ -1216,6 +1345,10 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       deadlines: { title: 'Betala preliminärskatt december 2026', due_date: '2026-12-14', source: 'system', is_completed: false, tax_deadline_type: 'f_skatt', tax_period: '2026-12', dismissed_at: null },
     },
   },
+  // A notice period from an agreement, missing from the list, added by hand.
+  gnubok_create_deadline: {
+    args: { title: 'Säg upp lokalhyresavtalet', due_date: '2026-12-31' },
+  },
   // Utlägg (expense claims): an aktiebolag owner's open claim on 2893, nothing
   // on a payslip, both payout accounts in the chart, an unbooked SEK outflow
   // equal to the claim for the bank match.
@@ -1234,6 +1367,22 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       chart_of_accounts: { is_active: true },
     },
     empty: ['salary_line_items'],
+  },
+  // Att bokföra's ready supplier match: one open outgoing row that pays its
+  // suggested supplier invoice to the öre, no other row pointing at it, no
+  // customer invoice suggested and no bank-held payment order.
+  gnubok_match_ready_supplier_payments: {
+    rows: {
+      open_bank_rows: {
+        date: '2026-11-03', description: 'Leverantören AB', merchant_name: null, amount: -125, currency: 'SEK', cash_account_id: null,
+        document_id: null, journal_entry_id: null, is_ignored: false, invoice_id: null, supplier_invoice_id: null,
+        potential_invoice_id: null, potential_supplier_invoice_id: SOME_UUID, potential_journal_entry_id: null, potential_match_confidence: 0.95,
+      },
+      supplier_invoices: {
+        number: 'LF-1', date: '2026-10-20', status: 'registered', remaining_amount: 125, currency: 'SEK', party: { name: 'Leverantören AB' },
+      },
+    },
+    empty: ['invoices', 'payment_orders'],
   },
   gnubok_match_expense_payout: {
     rows: {
@@ -1286,6 +1435,17 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     },
   },
   gnubok_revert_salary_run: { rows: { salary_runs: { status: 'review' } } },
+  // Approval without booking: a calculated run in review that pays out on a
+  // day still ahead, its employee with a payable account.
+  gnubok_approve_salary_run: {
+    rows: {
+      salary_runs: { status: 'review', period_year: 2099, period_month: 11, payment_date: '2099-11-25', total_net: 21500.5, calculation_params: {} },
+      salary_run_employees: {
+        employee_id: SOME_UUID, calculation_breakdown: { steps: [] }, net_salary: 21500.5, tax_withheld: 6000, tax_withheld_override: null,
+        employee: { first_name: 'Anna', last_name: 'Andersson', clearing_number: '6000', bank_account_number: '123456789', email: 'anna@example.se', f_skatt_status: 'a_skatt' },
+      },
+    },
+  },
   gnubok_unapprove_salary_run: {
     rows: { salary_runs: { status: 'approved', agi_submitted_at: null }, agi_declarations: { status: 'generated' } },
   },
@@ -1336,8 +1496,45 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     },
     empty: ['supplier_payment_batch_items', 'payment_orders'],
   },
+  // A salary run's net pay as bank payments: an approved run with one
+  // employee whose card holds a valid account, a payable company account and
+  // no payment of the run yet. The preview stops before
+  // create_salary_payment_orders and asks no bank.
+  gnubok_prepare_salary_payments: {
+    rows: {
+      'rpc:company_capability_grant_rows': { expires_at: null },
+      cash_accounts: { iban: 'SE3550000000054910000003', currency: 'SEK', name: 'Företagskonto', enabled: true, bank_connection: { bank_name: 'SEB' } },
+      salary_runs: { status: 'approved', period_year: 2099, period_month: 11, payment_date: '2099-11-25', payment_file_generated_at: null, corrects_run_id: null },
+      salary_run_employees: {
+        employee_id: SOME_UUID, net_salary: 21500.5, tax_withheld: 6000, tax_withheld_override: null,
+        employee: { first_name: 'Anna', last_name: 'Andersson', clearing_number: '6000', bank_account_number: '123456789' },
+      },
+    },
+    empty: ['payment_orders'],
+  },
   // A draft the bank does not have: cancelled here, so the preview asks no bank.
   gnubok_cancel_payment_order: { rows: { payment_orders: { status: 'draft', provider_payment_id: null, outcome_unknown_at: null } } },
+  // An agent's approval: a draft to a supplier's account paid before; the
+  // preview writes nothing and asks no bank.
+  gnubok_approve_payment_orders: {
+    rows: {
+      payment_orders: {
+        status: 'draft', payee_check: 'known', payee_source: 'supplier', payee_type: 'bankgiro', payee_bankgiro: '50501055',
+        payee_name: 'Derome Bygg AB', amount: 737.5, currency: 'SEK', requested_execution_date: '2099-10-20', cash_account_id: SOME_UUID,
+      },
+    },
+  },
+  // A person's approval: a draft to an account nobody confirmed (new for the
+  // supplier); the preview writes nothing, asks no bank and mints the BankID
+  // link without a write.
+  gnubok_request_payment_approval: {
+    rows: {
+      payment_orders: {
+        status: 'draft', payee_check: 'new', payee_source: 'invoice', payee_type: 'bankgiro', payee_bankgiro: '90200007',
+        payee_name: 'Leverantören AB', amount: 737.5, currency: 'SEK', requested_execution_date: '2099-10-20', cash_account_id: SOME_UUID,
+      },
+    },
+  },
   // The payment signing link: approved orders from one account, an owner
   // asking, no open link over them; the preview mints nothing and asks no bank.
   gnubok_request_payment_signature: {
@@ -1379,6 +1576,13 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   gnubok_update_supplier: { args: { city: 'Göteborg' }, rows: { suppliers: { name: 'Leverantören AB', city: null, archived_at: null } } },
   // No open supplier invoice names the supplier: an open one refuses the archive (crm#1796).
   gnubok_archive_supplier: { rows: { suppliers: { name: 'Leverantören AB', archived_at: null } }, counts: { supplier_invoices: 0 } },
+  // A card an import put into the wrong company: nothing owed, nothing billing it.
+  gnubok_archive_customers: {
+    rows: { customers: { name: 'Kunden AB', customer_number: '120', archived_at: null } },
+    counts: { invoices: 0, recurring_invoice_schedules: 0, autogiro_mandates: 0 },
+  },
+  // An active article of the same import.
+  gnubok_deactivate_articles: { rows: { articles: { name: 'Konsulttimme', article_number: '1001', active: true } } },
   // An empty first year (crm#1450): the STABLE preview answers ok.
   gnubok_delete_fiscal_period: {
     rows: {
@@ -1411,6 +1615,21 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   gnubok_create_dimension_rule: { empty: ['account_dimension_rules'] },
   // An account a budget uses is not deleted as unused (accounted#134).
   gnubok_delete_account: { empty: ['budget_lines'] },
+  // A posted EU service sale booked by hand on 3308 (ruta 39), no invoice
+  // behind it and counted by the declaration; the buyer a customer in
+  // Germany with a VAT number, and no buyer named yet.
+  gnubok_set_eu_sale_buyer: {
+    rows: {
+      journal_entries: {
+        status: 'posted', entry_date: '2026-01-15', description: 'Konsulttjänst', source_type: 'manual', source_id: null,
+        voucher_series: 'A', voucher_number: 1, reverses_id: null, correction_of_id: null,
+        journal_entry_lines: [{ account_number: '3308' }],
+      },
+      'rpc:get_vat_ruta_source_lines': { line_id: SOME_UUID, journal_entry_id: SOME_UUID, voucher_number: 1, entry_date: '2026-01-15' },
+      customers: { name: 'Kunde GmbH', country: 'DE', vat_number: 'DE123456789' },
+    },
+    empty: ['invoices', 'invoice_payments', 'journal_entry_eu_buyers'],
+  },
   // The chart holds the account the call names: a VAT account, which takes a
   // country and no rate.
   gnubok_set_oss_account_countries: {
@@ -1466,6 +1685,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // Bounded integers the generic 100 overshoots.
   gnubok_create_recurring_schedule: { args: { day_of_month: 15, items: [SALES_ORDER_LINE] } },
   gnubok_create_sales_order: { args: { items: [SALES_ORDER_LINE] } },
+  gnubok_create_self_billed_invoice: { rows: { company_settings: { accounting_method: 'cash' } } },
   // A scrapping needs no VAT treatment; a sale does.
   gnubok_dispose_asset: { args: { disposal_type: 'scrap', disposed_proceeds: 0 } },
   // State preconditions on the row the tool pre-reads.
@@ -1502,7 +1722,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       companies: LIMITED_COMPANY,
     },
     // No 1630 verifikat in the window: the ledger-twin guard lets it through.
-    empty: ['journal_entries'],
+    empty: ['journal_entries', 'rpc:get_entries_with_account_lines'],
   },
   gnubok_book_skattekonto_rows: {
     rows: {
@@ -1511,7 +1731,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       companies: LIMITED_COMPANY,
     },
     // No 1630 verifikat in the window: the ledger-twin guard lets it through.
-    empty: ['journal_entries'],
+    empty: ['journal_entries', 'rpc:get_entries_with_account_lines'],
   },
   // The credit side depends on the legal form (enskild firma owner trips
   // credit 2018), so the preview reads companies.entity_type.
@@ -1528,7 +1748,7 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // No registered record holds the document either (lib/documents/deletion.ts reads these pins).
   gnubok_delete_document: {
     rows: { document_attachments: { file_name: 'kvitto.pdf', journal_entry_id: null } },
-    empty: ['supplier_invoices', 'expense_claims', 'transactions', 'invoice_inbox_items', 'signing_requests'],
+    empty: ['supplier_invoices', 'expense_claims', 'transactions', 'invoice_inbox_items', 'signing_requests', 'employee_expense_reports'],
   },
   // An archived document with no type yet (crm#2016): the dry run reads its row only.
   gnubok_set_document_type: {
@@ -1572,6 +1792,18 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     rows: { companies: { entity_type: 'aktiebolag' }, fiscal_periods: { ...FISCAL_YEAR_2026, name: '2026' } },
     empty: ['tax_loss_carryforwards'],
   },
+  // A receipt on the wrong posted verifikat (the holder, OTHER_INVOICE_UUID)
+  // and the verifikat it belongs to (the call's journal_entry_id), both in an
+  // open period: the dry run reads them and stages; no copy and no strike.
+  gnubok_strike_document_link: {
+    args: { reason: 'Kvittot hör till en annan verifikation.' },
+    rows: {
+      document_attachments: { file_name: 'kvitto.pdf', journal_entry_id: OTHER_INVOICE_UUID, is_current_version: true, link_struck_at: null },
+      journal_entries: { status: 'posted', entry_date: '2026-11-02', voucher_series: 'A', voucher_number: 36, fiscal_period_id: SOME_UUID },
+      fiscal_periods: { period_start: '2026-01-01', period_end: '2026-12-31', is_closed: false, locked_at: null, closed_externally: false, closing_entry_id: null },
+    },
+    empty: ['transactions', 'supplier_invoices'],
+  },
   gnubok_detach_document_from_transaction: {
     rows: { transactions: { document_id: SOME_UUID }, document_attachments: { journal_entry_id: null } },
   },
@@ -1603,6 +1835,32 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   gnubok_add_arsredovisning_signature: {
     args: { role: 'Styrelseledamot', signer_name: 'Anna Andersson' },
     empty: ['arsredovisning_signature_requests'],
+  },
+  // A slot on the roster: the read-only preview names who is removed, nothing is deleted.
+  gnubok_remove_arsredovisning_signature: {
+    args: {},
+    rows: {
+      'rpc:remove_annual_report_signer_preview': { role: 'Styrelseledamot', signer_name: 'Anna Andersson' },
+    },
+  },
+  // Filing with Bolagsverket: a signed version whose certificate signer
+  // signed it with BankID in Accounted (the slot, its signer row and the
+  // BankID evidence). The staging reads them and never resolves a
+  // personnummer or files.
+  gnubok_file_arsredovisning: {
+    args: {},
+    rows: {
+      annual_report_versions: {
+        status: 'signed',
+        version_number: 2,
+        ixbrl_data: { faststallelseintyg: { signerFirstName: 'Anna', signerLastName: 'Andersson', signerRole: 'Styrelseledamot' } },
+        validation_summary: { digital_filing_eligible: true },
+      },
+      arsredovisning_signature_requests: { status: 'signed', signing_method: 'bankid', role: 'Styrelseledamot', signer_name: 'Anna Andersson' },
+      signing_request_signers: { status: 'signed', email: 'anna@example.se' },
+      // The evidence row of the signer row (both answer SOME_UUID as their id).
+      signing_signer_private: { signer_id: SOME_UUID, bankid_personnummer_hash: 'a'.repeat(64) },
+    },
   },
   // A locked version with one pending slot and no open signing request, in a
   // plan that holds signing: the preview checks the slots and the signers,
@@ -1688,12 +1946,17 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   // a booked run to correct, an approved run to mark paid. The previews read
   // and never write.
   gnubok_add_salary_run_employee: { empty: ['salary_run_employees'] },
-  gnubok_remove_salary_run_employee: { empty: ['salary_absence_days', 'salary_worked_days'] },
+  gnubok_remove_salary_run_employee: { empty: ['salary_absence_days', 'salary_worked_days', 'salary_pay_inputs'] },
   gnubok_delete_payslip_line: { rows: { salary_line_items: { salary_run_employee: { salary_run_id: SOME_UUID } } } },
   gnubok_correct_salary_run: {
     rows: { salary_runs: { status: 'booked', period_year: 2026, period_month: 5, payment_date: '2026-05-25', salary_entry_id: SOME_UUID } },
   },
   gnubok_mark_salary_run_paid: { rows: { salary_runs: { status: 'approved' } } },
+  // The review step's adjustment: a run in review, a tax adjustment with its reason.
+  gnubok_set_payslip_adjustment: {
+    rows: { salary_runs: { status: 'review' } },
+    args: { tax_withheld_override: 6200, avgifter_amount_override: null, avgifter_basis_override: null, reason: 'Jämkning' },
+  },
   // Payroll over MCP, employee setup: valid hours, a car förmån with its
   // monthly value, a union fee deduction (recurring lines are deductions and
   // carry a negative amount), and one field to patch on each update.
@@ -1706,6 +1969,79 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
     args: { item_type: 'net_deduction_union', description: 'Fackavgift', amount: -350, valid_from: '2026-01-01' },
   },
   gnubok_update_employee_recurring_line: { args: { description: 'Fackavgift Unionen' } },
+  // A company pay type: a code no pay type holds yet, and a stored one renamed.
+  gnubok_create_salary_pay_type: {
+    args: { code: 'OB1', name: 'OB kväll', item_type: 'other' },
+    empty: ['salary_pay_types'],
+  },
+  gnubok_update_salary_pay_type: {
+    args: { name: 'OB kväll Handels' },
+    rows: {
+      salary_pay_types: { code: 'OB1', name: 'OB kväll', item_type: 'other', account_number: null, default_unit_price: null, is_active: true },
+    },
+  },
+  // A pay input: hours on a stored pay type with a default price, for the
+  // employee every generic row is. No run reads the date.
+  gnubok_set_pay_inputs: {
+    args: { rows: [{ employee_id: SOME_UUID, pay_type_code: 'OB1', date: '2026-03-02', quantity: 6.5 }] },
+    rows: {
+      salary_pay_types: { code: 'OB1', name: 'OB kväll', item_type: 'other', account_number: null, default_unit_price: 38.5, is_active: true },
+    },
+    empty: ['salary_runs', 'salary_pay_inputs'],
+  },
+  // A source's pay inputs in a window that no payslip line names.
+  gnubok_delete_pay_inputs: { empty: ['salary_line_items'] },
+  // An OB rule for everyone at kronor per hour: no named employee to check.
+  gnubok_create_premium_rule: {
+    args: {
+      name: 'OB kväll',
+      day_of_week: [1, 2, 3, 4, 5],
+      start_time: '18:00',
+      end_time: '22:00',
+      amount_form: 'sek_per_hour',
+      sek_per_hour: 25,
+      valid_from: '2026-01-01',
+      item_type: 'ob_weekday_evening',
+      applies_to_all_employees: true,
+      applies_to_employee_ids: [],
+    },
+  },
+  // A stored kronor-per-hour rule for everyone, given a new amount.
+  gnubok_update_premium_rule: {
+    args: { changes: { sek_per_hour: 30 } },
+    rows: {
+      shift_premium_rules: {
+        name: 'OB kväll', applies_to_all_employees: true, applies_to_employee_ids: [], day_of_week: [1, 2, 3, 4, 5],
+        start_time: '18:00:00', end_time: '22:00:00', amount_form: 'sek_per_hour', premium_percent: null, monthly_divisor: null,
+        sek_per_hour: 25, hourly_divisor: null, valid_from: '2026-01-01', valid_to: null, item_type: 'ob_weekday_evening',
+        priority: 0, is_active: true,
+      },
+    },
+  },
+  // A company with no employees and nothing booked on 2920/2940: the
+  // remeasurement computes nothing to book, and the preview says so.
+  gnubok_reconcile_vacation_liability: {
+    args: { as_of: '2026-03-31' },
+    rows: { fiscal_periods: FISCAL_YEAR_2026 },
+    empty: ['employees', 'salary_runs', 'salary_run_employees', 'salary_line_items', 'journal_entries', 'journal_entry_lines', 'employee_opening_balances', 'employee_vacation_balances', 'vacation_year_closures', 'vacation_liability_remeasurements', 'salary_absence_days'],
+  },
+  // Absence an employee reported through their own login, still waiting:
+  // the preview reads it and counts the weekdays approval would write.
+  gnubok_decide_absence_request: {
+    args: { decision: 'approve' },
+    rows: {
+      employee_absence_requests: { date_from: '2026-03-02', date_to: '2026-03-04', absence_type: 'vacation', status: 'pending' },
+      employees: { first_name: 'Anna', last_name: 'Andersson' },
+    },
+  },
+  // Hours an employee reported for one day, still waiting.
+  gnubok_decide_worked_hours_report: {
+    args: { decision: 'approve' },
+    rows: {
+      employee_worked_hours_reports: { work_date: '2026-03-02', hours: 7.5, status: 'pending' },
+      employees: { first_name: 'Omar', last_name: 'Haddad' },
+    },
+  },
   // A hand-entered bonus line on a draft run's payslip, given a new amount.
   gnubok_update_payslip_line: {
     args: { amount: 1500 },
@@ -1852,6 +2188,8 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
   gnubok_update_share_class: { rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' } } },
   gnubok_add_company_role: { args: { name: 'Bo Ek', valid_from: '2026-01-15' }, rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' } } },
   gnubok_end_company_role: { args: { valid_to: '2026-06-30' }, rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' }, company_roles: { valid_from: '2026-01-15', valid_to: null } } },
+  gnubok_correct_company_role: { args: { valid_from: '2013-10-27' }, rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' }, company_roles: { role: 'styrelsesuppleant', valid_from: '2026-01-15', valid_to: null, source: 'person', decision_id: null, details: {} } } },
+  gnubok_remove_company_role: { rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' }, company_roles: { role: 'styrelsesuppleant', valid_from: '2026-01-15', valid_to: null, source: 'person', decision_id: null, details: {} } } },
   gnubok_set_signatory_rule: { args: { valid_from: '2026-01-15' }, rows: { companies: { entity_type: 'aktiebolag' }, company_members: { role: 'owner' }, company_signatory_rules: { valid_from: '2025-01-01', valid_to: null } } },
   gnubok_confirm_beneficial_owners: {
     args: { assessed_on: '2026-01-15' },
@@ -1888,6 +2226,85 @@ const BRIDGE_TARGET_FIXTURES: Record<string, Fixture> = {
       },
       fiscal_periods: { ...FISCAL_YEAR_2026, locked_at: null },
       company_settings: { bookkeeping_locked_through: null },
+    },
+  },
+  // Kortköp: a received, ready card purchase with its receipt, its connection
+  // and an open, unlocked 2026; the preview builds the verifikat and never
+  // reaches the engine.
+  gnubok_book_spend_item: {
+    rows: {
+      spend_items: {
+        connection_id: SOME_UUID,
+        provider: 'pleo',
+        external_id: 'exp-1',
+        kind: 'card_purchase',
+        expense_date: '2026-01-15',
+        currency: 'SEK',
+        amount: 625,
+        merchant_name: 'Papper & Penna AB',
+        person_name: 'Anna Exempel',
+        status: 'ready',
+        reasons: [],
+        raw_sha256: 'a'.repeat(64),
+        document_ids: [],
+        received_at: '2026-01-15T12:00:00Z',
+        ack_outcome: 'received',
+        changed_after_booking: false,
+        journal_entry_id: null,
+        booked_at: null,
+        expense: {
+          externalId: 'exp-1',
+          batchRef: 'job-1',
+          kind: 'card_purchase',
+          subKind: null,
+          date: '2026-01-15',
+          currency: 'SEK',
+          amount: 625,
+          original: null,
+          walletAccount: '1940',
+          lines: [{ account: '6110', amount: 625, vat: { code: 'SE25', type: 'standard', rate: 0.25, amount: 125 }, dimensions: {}, description: null }],
+          merchant: { name: 'Papper & Penna AB', country: 'SE', taxId: null, categoryCode: null },
+          person: { name: 'Anna Exempel', ref: null },
+          note: null,
+          attendees: [],
+          reference: 'P-1',
+          settles: [],
+          files: [{
+            fileRef: 'file-1',
+            name: 'kvitto.pdf',
+            contentType: 'application/pdf',
+            size: 1000,
+            sha256: 'b'.repeat(64),
+            downloadUrl: 'https://files.example.test/file-1',
+            downloadExpiresAt: '2026-01-16T12:00:00Z',
+          }],
+          providerUrl: null,
+          issues: [],
+        },
+      },
+      spend_connections: { provider: 'pleo', provider_name: 'Pleo', settings: { wallet_account: '1940' }, status: 'active' },
+      chart_of_accounts: { account_number: '6110', is_active: true, default_vat_treatment: 'standard_25' },
+      fiscal_periods: { ...FISCAL_YEAR_2026, locked_at: null },
+      company_settings: { bookkeeping_locked_through: null, vat_registered: true, dimensions_enabled: false },
+    },
+  },
+  // Kortköp, a verifikat booked by hand: an expense in review with no
+  // receipt, and the rules allow the verifikat; the preview reads them, the
+  // link is written on approval.
+  gnubok_link_spend_item_to_voucher: {
+    rows: {
+      spend_items: { raw_sha256: 'a'.repeat(64), journal_entry_id: null, document_ids: [], amount: 625, currency: 'SEK' },
+      'rpc:spend_item_link_verdict': { verdict: 'ok', current_entry_id: null, storno_entry_id: null, amount_matches: true },
+      journal_entries: { voucher_series: 'A', voucher_number: 43, entry_date: '2026-01-16', description: 'Kundlunch' },
+    },
+  },
+  // Kortköp accounts: the connection exists and the chart answers; the
+  // preview only reads, the write happens on approval.
+  gnubok_update_spend_settings: {
+    args: { settings: { wallet_account: '1940' } },
+    rows: {
+      spend_connections: { settings: {}, provider_name: 'Pleo', status: 'active' },
+      chart_of_accounts: { account_number: '1940', is_active: true },
     },
   },
 }

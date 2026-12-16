@@ -38,9 +38,11 @@
  * a rate); the booking-time duplicate guard per row unless force=true (then
  * each dismissed candidate is recorded in behandlingshistorik); the lines of
  * a new verifikat (manual or from a template) only on accounts active in the
- * company's chart (chartCheck); a template the caller can see (system, the company's own, or a team the user
- * belongs to: the RLS rule, re-applied here because the v1 door runs as the
- * service role); the dimension policy (account rules and registry
+ * company's chart, or, when the call is staged for a person to approve,
+ * standard BAS accounts the approval adds to it (chartCheck); a template the
+ * caller can see (system, the company's own, or a team the user belongs to:
+ * the RLS rule, re-applied here because the v1 door runs as the service
+ * role); the dimension policy (account rules and registry
  * validation). The RPC re-checks tenant scope, date, direction, balance,
  * bank net, periods and not-already-booked.
  *
@@ -96,8 +98,10 @@ import {
   detectBookingDuplicate,
   type BookedDuplicateCandidate,
 } from '@/lib/transactions/booking-duplicate-detection'
+import { bookingTargetOf } from '@/lib/transactions/booking-target'
 import { bankLegConsumedMessage } from '@/lib/transactions/voucher-bank-leg'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
+import { accountsOutsideChart } from '@/lib/bookkeeping/accounts-on-approval'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
 import { finalFromLines, recordDecisions, snapshotSuggestions } from '@/lib/suggestion-log/record'
 import { duplicateCheck, passed, type DecisionCheck, type DuplicateVerdict } from '@/lib/suggestion-log/checks'
@@ -105,6 +109,7 @@ import { eventBus } from '@/lib/events/bus'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { roundOre } from '@/lib/money'
+import { ledgerLineAmountIn, type LedgerLineAmount } from '@/lib/bookkeeping/ledger-line-amount'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { formatCurrency } from '@/lib/utils'
 
@@ -160,6 +165,7 @@ type SelectedTx = Pick<
   | 'bank_connection_id'
   | 'provider_transaction_id'
   | 'bank_file_import_id'
+  | 'balance_after'
 > & { is_ignored?: boolean | null; transaction_voucher_links?: Array<{ journal_entry_id: string }> | null }
 
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
@@ -183,7 +189,7 @@ export async function bulkBookTransactions(
   // the amounts, every branch the currencies.
   const { data: txs, error: txError } = await supabase
     .from('transactions')
-    .select('id, amount, currency, description, merchant_name, original_description, date, amount_sek, exchange_rate, cash_account_id, journal_entry_id, is_ignored, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, transaction_voucher_links(journal_entry_id)')
+    .select('id, amount, currency, description, merchant_name, original_description, date, amount_sek, exchange_rate, cash_account_id, journal_entry_id, is_ignored, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after, transaction_voucher_links(journal_entry_id)')
     .in('id', body.tx_ids)
     .eq('company_id', companyId)
 
@@ -209,10 +215,18 @@ export async function bulkBookTransactions(
     return { ok: false, code: 'BULK_BOOK_MIXED_CURRENCY', details: { currencies: Array.from(currencies).sort() } }
   }
   const currency = txTyped[0]!.currency ?? 'SEK'
-  // A homogeneous foreign batch is refused too: the line columns are always
-  // kronor and neither this path nor the RPC carries a rate. The FX-aware
-  // single-row flows book those.
-  if (currency !== 'SEK') return { ok: false, code: 'BULK_BOOK_FOREIGN_CURRENCY', details: { currency } }
+  // As the RPC reads it: anything but 'SEK' (an empty code too) is foreign.
+  const foreign = currency !== 'SEK'
+  // A new samlingsverifikat over a homogeneous foreign batch is refused too:
+  // the line columns are always kronor and neither this path nor the RPC
+  // carries a rate. The FX-aware single-row flows book those. A link to a
+  // posted verifikat posts nothing: its rows are measured against the
+  // verifikat's lines in their own currency (amount_in_currency,
+  // ledgerLineAmountIn), and a bank line that states none is refused
+  // (BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT).
+  if (foreign && !body.existing_journal_entry_id) {
+    return { ok: false, code: 'BULK_BOOK_FOREIGN_CURRENCY', details: { currency } }
+  }
 
   // An ignored row can carry no verifikat: one row fails on the row's CHECK
   // in the RPC, and several were booked through their links, still ignored.
@@ -281,12 +295,15 @@ export async function bulkBookTransactions(
   const rowLedgers = () => (ledgersRead ??= settlementLedgersByRow(supabase, companyId, txTyped, opLog))
 
   let newEntryPayload: { description: string; lines: ComputedLine[] } | null = null
+  // Standard BAS accounts the chart lacks: named only for a proposal.
+  let addedOnApproval: string[] = []
 
   if (body.manual_lines && body.entry_description) {
     // The schema validated the account format; the RPC checks balance and
     // sides. Here: every account exists and is active in THIS company's chart.
-    const chart = await chartCheck(supabase, companyId, body.manual_lines.map((l) => l.account_number), opLog)
-    if (chart) return chart
+    const chart = await chartCheck(ctx, body.manual_lines.map((l) => l.account_number), opLog)
+    if (!chart.ok) return chart
+    addedOnApproval = chart.addedOnApproval
 
     let isBusinessLine: (account: string) => boolean = () => false
     if (body.default_dimensions) {
@@ -414,8 +431,9 @@ export async function bulkBookTransactions(
     }
     // A template's accounts meet the manual lines' rule, here and not first
     // at approval, where the RPC refused an inactive one.
-    const chart = await chartCheck(supabase, companyId, lines.map((l) => l.account_number), opLog)
-    if (chart) return chart
+    const chart = await chartCheck(ctx, lines.map((l) => l.account_number), opLog)
+    if (!chart.ok) return chart
+    addedOnApproval = chart.addedOnApproval
     newEntryPayload = { description: body.entry_description, lines }
   }
 
@@ -489,16 +507,33 @@ export async function bulkBookTransactions(
   // Hard blocks (accounted#130 step 2): linking rows to a posted verifikat
   // books them on its lines. A key, an agent or cron may not book a row a
   // booking review rule matches that way; a person linking in the app has
-  // the verifikat in front of them.
+  // the verifikat in front of them. The verifikat is read through the
+  // company, its lines with it: another company's is not found (the dry
+  // run's answer) and no rule runs on its lines. The v1 and MCP doors read
+  // as the service role, which RLS does not narrow.
   const linkActor = getActor()
   if (body.existing_journal_entry_id && !newEntryPayload && linkActor && !isPersonReview(linkActor)) {
     const blockRules = await loadActiveBookingReviewRules(supabase, companyId)
     if (blockRules.length > 0) {
-      const { data: entryLines } = await supabase
-        .from('journal_entry_lines')
-        .select('account_number, debit_amount, credit_amount')
-        .eq('journal_entry_id', body.existing_journal_entry_id)
-      const lines = Array.isArray(entryLines) ? (entryLines as Array<{ account_number: string; debit_amount: number; credit_amount: number }>) : []
+      const { data: je, error: jeError } = await supabase
+        .from('journal_entries')
+        .select('id, journal_entry_lines(account_number, debit_amount, credit_amount)')
+        .eq('id', body.existing_journal_entry_id)
+        .eq('company_id', companyId)
+        .maybeSingle()
+      if (jeError) {
+        // A failed read, before anything is booked or linked. The dry run
+        // answers it as its own read of the verifikat does; at approval the
+        // proposal goes back to pending, and the same approval can be given
+        // again.
+        if (options.dryRun) return { ok: false, code: 'UNKNOWN_ERROR', error: jeError }
+        opLog.error('bulk link: the verifikat could not be read for the booking review rules', jeError)
+        return { ok: false, code: 'UNKNOWN_ERROR', returnToPending: true }
+      }
+      if (!je) return { ok: false, code: 'BULK_BOOK_VOUCHER_NOT_FOUND' }
+      const lines =
+        (je as { journal_entry_lines?: Array<{ account_number: string; debit_amount: number; credit_amount: number }> | null })
+          .journal_entry_lines ?? []
       const blocked: string[] = []
       for (const tx of txTyped) {
         if ((await matchBookingOfRows(supabase, companyId, [tx], lines, blockRules)).length > 0) blocked.push(tx.id)
@@ -513,11 +548,11 @@ export async function bulkBookTransactions(
     let existingEntryDate: string | null = null
     // The lines whose bank net the RPC measures: the new verifikat's, or the
     // posted one's the rows link to.
-    let bankNetLines: ReadonlyArray<Parameters<typeof bankNetMismatch>[1][number]> = newEntryPayload?.lines ?? []
+    let bankNetLines: ReadonlyArray<BankNetLine> = newEntryPayload?.lines ?? []
     if (body.existing_journal_entry_id) {
       const { data: je, error: jeError } = await supabase
         .from('journal_entries')
-        .select('id, status, entry_date, source_type, journal_entry_lines(account_number, debit_amount, credit_amount)')
+        .select('id, status, entry_date, source_type, journal_entry_lines(account_number, debit_amount, credit_amount, currency, amount_in_currency)')
         .eq('id', body.existing_journal_entry_id)
         .eq('company_id', companyId)
         .maybeSingle()
@@ -527,7 +562,7 @@ export async function bulkBookTransactions(
         status: string
         entry_date: string
         source_type?: string | null
-        journal_entry_lines?: Parameters<typeof bankNetMismatch>[1] | null
+        journal_entry_lines?: BankNetLine[] | null
       }
       if (entry.status !== 'posted') {
         return { ok: false, code: 'BULK_BOOK_VOUCHER_NOT_POSTED', details: { status: entry.status } }
@@ -547,9 +582,15 @@ export async function bulkBookTransactions(
     } catch (err) {
       return { ok: false, code: 'UNKNOWN_ERROR', error: err }
     }
-    const bankRows = txTyped.map((t) => ({ ledger: ledgerByRow.get(t.id)!, amount: t.amount }))
-    const mismatch = bankNetMismatch(bankRows, bankNetLines)
-    if (mismatch) return bankNetRefusal(mismatch, bankRows.map((r) => r.ledger), !!body.existing_journal_entry_id)
+    const bankRows = txTyped.map((t) => ({ id: t.id, ledger: ledgerByRow.get(t.id)!, amount: t.amount }))
+    if (foreign) {
+      // Only a link gets here: a new verifikat in another currency is refused above.
+      const refusal = foreignBankNetRefusal(bankRows, bankNetLines, currency)
+      if (refusal) return refusal
+    } else {
+      const mismatch = bankNetMismatch(bankRows, bankNetLines)
+      if (mismatch) return bankNetRefusal(mismatch, bankRows.map((r) => r.ledger), !!body.existing_journal_entry_id)
+    }
     const txSum = roundOre(txTyped.reduce((s, t) => s + t.amount, 0))
     const first = txTyped.find((t) => t.id === body.tx_ids[0]) ?? txTyped[0]!
     // Rows of several dates (a link only): the earliest and the latest.
@@ -565,7 +606,8 @@ export async function bulkBookTransactions(
         direction: first.amount > 0 ? 'income' : 'expense',
         // The first row's counterparty text, for a title the approver recognises.
         lead_description: String(first.merchant_name || first.description || '').trim().slice(0, 40),
-        // Signed SEK sum of the selected rows (this path is SEK-only).
+        // Signed sum of the selected rows in `currency`: kronor, unless rows
+        // in another currency are linked to a posted verifikat.
         tx_sum: txSum,
         tx_sum_abs: Math.abs(txSum),
         currency,
@@ -576,6 +618,7 @@ export async function bulkBookTransactions(
           ? {
               entry_description: newEntryPayload.description,
               lines: await withAccountNames(supabase, companyId, newEntryPayload.lines),
+              ...(addedOnApproval.length > 0 ? { will_activate_accounts: addedOnApproval } : {}),
             }
           : {}),
         ...(body.force ? { duplicate_guard: 'bypassed (force=true)' } : {}),
@@ -869,12 +912,18 @@ async function settlementLedgersByRow(
   log: Logger,
 ): Promise<Map<string, string>> {
   const cashAccountIds = Array.from(new Set(txs.map((t) => t.cash_account_id ?? null)))
+  // The rows share one currency (checked first); a row without a cash
+  // account settles on the company's account in it, as the RPC resolves it.
+  const currency = txs[0]?.currency ?? 'SEK'
   const ledgers = await Promise.all(
-    cashAccountIds.map((id) => resolveSettlementAccount(supabase, companyId, id, log)),
+    cashAccountIds.map((id) => resolveSettlementAccount(supabase, companyId, id, log, currency)),
   )
   const byCashAccount = new Map(cashAccountIds.map((id, i) => [id, ledgers[i]!]))
   return new Map(txs.map((t) => [t.id, byCashAccount.get(t.cash_account_id ?? null)!]))
 }
+
+/** A verifikat line as the bank net reads it; the foreign amount only for a link in another currency. */
+type BankNetLine = LedgerLineAmount & { account_number: string; debit_amount: number | string; credit_amount: number | string }
 
 /** A bank net the RPC refuses: the rows' sum against what the lines move on their ledgers. */
 export interface BankNetMismatch {
@@ -903,7 +952,7 @@ export interface BankNetMismatch {
  */
 export function bankNetMismatch(
   rows: ReadonlyArray<{ ledger: string; amount: number }>,
-  lines: ReadonlyArray<{ account_number: string; debit_amount: number | string; credit_amount: number | string }>,
+  lines: ReadonlyArray<BankNetLine>,
 ): BankNetMismatch | null {
   const net = (test: (account: string) => boolean) =>
     roundOre(
@@ -974,18 +1023,97 @@ function bankNetRefusal(mismatch: BankNetMismatch, ledgers: string[], linkExisti
 }
 
 /**
+ * The bank net of a link in another currency than kronor, as
+ * bulk_book_transactions measures it: on each ledger the rows settle on, the
+ * verifikat's lines must move by those rows' sum in the rows' currency
+ * (ledgerLineAmountIn: the amount_in_currency of a line labelled in that
+ * currency, signed by its side; the kronor columns are never compared with
+ * a foreign amount). A line on such a ledger that states no amount in the
+ * currency cannot be measured, so the link is refused
+ * (BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT) instead of guessed at some rate.
+ * Lines on other accounts are not read: the kronor rule's net over all of
+ * 1900-1999 has no one unit to add them in. Each row is stored as its slice
+ * of the verifikat, allocated_amount numeric(15,2), so a row with more than
+ * two decimals (a currency such as KWD) is refused as the RPC refuses it
+ * (BULK_BOOK_TX_AMOUNT_DECIMALS), never stored rounded. Pure; null when the
+ * lines pass.
+ */
+export function foreignBankNetRefusal(
+  rows: ReadonlyArray<{ id?: string; ledger: string; amount: number }>,
+  lines: ReadonlyArray<BankNetLine>,
+  currency: string,
+): Failure | null {
+  const uneven = rows.find((r) => {
+    const amount = Number(r.amount)
+    return Number.isFinite(amount) && roundOre(amount) !== amount
+  })
+  if (uneven) {
+    return {
+      ok: false,
+      code: 'BULK_BOOK_TX_AMOUNT_DECIMALS',
+      messageSv:
+        `Transaktionen på ${uneven.amount} ${currency} har fler än två decimaler, och en samlad koppling sparar varje belopp med två. ` +
+        'Koppla transaktionerna en och en till verifikationen i stället.',
+      details: { ...(uneven.id ? { tx_id: uneven.id } : {}), amount: uneven.amount, currency, link_existing: true },
+    }
+  }
+  const ledgers = Array.from(new Set(rows.map((r) => r.ledger))).sort()
+  const txSum = roundOre(rows.reduce((s, r) => s + r.amount, 0))
+  for (const ledger of ledgers) {
+    const amounts = lines
+      .filter((l) => String(l.account_number) === ledger)
+      .map((l) => ledgerLineAmountIn(l, currency))
+    if (amounts.some((a) => a === null)) {
+      return {
+        ok: false,
+        code: 'BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT',
+        messageSv:
+          `Verifikationens rad på ${ledger} anger inget belopp i ${currency}, så ` +
+          (rows.length === 1
+            ? 'transaktionen kan inte stämmas av mot den här. Koppla den ensam till verifikationen i stället.'
+            : `transaktionerna kan inte stämmas av mot den. Koppla dem till en verifikation som anger beloppet i ${currency}. Bokför dem inte på nytt om verifikationen redan tar upp händelsen: då bokförs den två gånger.`),
+        details: { account: ledger, currency, link_existing: true },
+      }
+    }
+    const net = roundOre(amounts.reduce<number>((s, a) => s + a!, 0))
+    const ledgerSum = roundOre(rows.filter((r) => r.ledger === ledger).reduce((s, r) => s + r.amount, 0))
+    if (Math.abs(net - ledgerSum) > 0.005) {
+      return {
+        ok: false,
+        code: 'BULK_BOOK_AMOUNT_MISMATCH',
+        messageSv:
+          `Verifikationen ska röra bankradernas konto ${ledger} med ${formatCurrency(ledgerSum, currency)}, ` +
+          `men raderna rör det med ${formatCurrency(net, currency)}.`,
+        details: {
+          tx_sum: txSum,
+          account: ledger,
+          account_tx_sum: ledgerSum,
+          account_net: net,
+          currency,
+          bank_accounts: ledgers,
+          link_existing: true,
+        },
+      }
+    }
+  }
+  return null
+}
+
+/**
  * The accounts of a new verifikat's lines (manual or from a template) must
  * be active in the company's chart: the RPC refuses any other with
  * BULK_BOOK_INVALID_ACCOUNT at commit, so staging refuses it first, saying
- * which are deactivated and which are not in the chart at all. One chart
- * read; null when every account is active.
+ * which are deactivated and which are not in the chart at all. A standard
+ * BAS account the chart lacks is let through, and named, only when the call
+ * is staged for a person: the approval adds it before this runs again
+ * (lib/bookkeeping/accounts-on-approval.ts). One chart read.
  */
 async function chartCheck(
-  supabase: SupabaseClient,
-  companyId: string,
+  ctx: OperationContext,
   accounts: string[],
   log: Logger,
-): Promise<Failure | null> {
+): Promise<Failure | { ok: true; addedOnApproval: string[] }> {
+  const { supabase, companyId } = ctx
   const accountNumbers = Array.from(new Set(accounts))
   const { data, error } = await supabase
     .from('chart_of_accounts')
@@ -1002,10 +1130,10 @@ async function chartCheck(
       a.is_active !== false,
     ]),
   )
-  const inactive = accountNumbers.filter((n) => inChart.get(n) === false)
-  const missing = accountNumbers.filter((n) => !inChart.has(n))
+  const { addable, unknown, inactive } = accountsOutsideChart(accountNumbers, inChart)
+  const missing = accountNumbers.filter((n) => unknown.includes(n) || (!ctx.forApproval && addable.includes(n)))
   const invalid = [...inactive, ...missing].sort()
-  if (invalid.length === 0) return null
+  if (invalid.length === 0) return { ok: true, addedOnApproval: addable }
   return {
     ok: false,
     code: 'BULK_BOOK_INVALID_ACCOUNT',
@@ -1087,7 +1215,7 @@ export type BulkBookDuplicateTx = Pick<
   'id' | 'amount' | 'currency' | 'date' | 'amount_sek' | 'exchange_rate' | 'cash_account_id'
 > &
   /** Provider identity: optional, a row without it is compared on content only. */
-  Partial<Pick<Transaction, 'external_id' | 'import_source' | 'bank_connection_id' | 'provider_transaction_id' | 'bank_file_import_id'>>
+  Partial<Pick<Transaction, 'external_id' | 'import_source' | 'bank_connection_id' | 'provider_transaction_id' | 'bank_file_import_id' | 'balance_after'>>
 
 export type BulkBookDuplicateGuardResult =
   /** verdicts: how the guard let each row through, for its decision's checks (empty on a dry-run force). */
@@ -1133,27 +1261,10 @@ export async function runBulkBookDuplicateGuard(
     excludeJournalEntryIds: opts.existingJournalEntryId ? [opts.existingJournalEntryId] : [],
   }
   const detectForTx = (tx: BulkBookDuplicateTx) =>
-    detectBookingDuplicate(
-      supabase,
-      companyId,
-      {
-        id: tx.id,
-        date: tx.date,
-        amount: tx.amount,
-        currency: tx.currency ?? null,
-        amount_sek: tx.amount_sek ?? null,
-        exchange_rate: tx.exchange_rate ?? null,
-        cash_account_id: tx.cash_account_id ?? null,
-        // Two entries of one feed the ids tell apart are never twins
-        // (crm#1271; crm#1312: a second Swish batch of the same price).
-        external_id: tx.external_id ?? null,
-        import_source: tx.import_source ?? null,
-        bank_connection_id: tx.bank_connection_id ?? null,
-        provider_transaction_id: tx.provider_transaction_id ?? null,
-        bank_file_import_id: tx.bank_file_import_id ?? null,
-      },
-      exclusions,
-    )
+    // Two entries of one feed the ids tell apart, or two rows the bank's
+    // balances after them tell apart, are never twins (crm#1271; crm#1312: a
+    // second Swish batch of the same price).
+    detectBookingDuplicate(supabase, companyId, bookingTargetOf(tx), exclusions)
   const verdicts = new Map<string, DuplicateVerdict>()
   if (!opts.force) {
     for (const txId of opts.txIds) {
@@ -1229,7 +1340,10 @@ export async function runBulkBookDuplicateGuard(
   return { ok: true, verdicts }
 }
 
-/** btl_select: system templates, the company's own, and the user's teams'. */
+/**
+ * btl_select: system templates, the company's own, and the templates of the
+ * teams the user is a member of (user_team_ids() reads team_members only).
+ */
 async function templateVisible(
   ctx: OperationContext,
   tpl: { is_system: boolean | null; company_id: string | null; team_id: string | null },
@@ -1243,12 +1357,5 @@ async function templateVisible(
     .eq('team_id', tpl.team_id)
     .eq('user_id', ctx.userId)
     .limit(1)
-  if ((member ?? []).length > 0) return true
-  const { data: owned } = await ctx.supabase
-    .from('teams')
-    .select('id')
-    .eq('id', tpl.team_id)
-    .eq('created_by', ctx.userId)
-    .limit(1)
-  return (owned ?? []).length > 0
+  return (member ?? []).length > 0
 }

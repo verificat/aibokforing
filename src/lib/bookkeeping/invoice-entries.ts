@@ -1,5 +1,6 @@
 import { bankBookingContext } from '@/lib/bookkeeping/bank-booking-context'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
+import { fiscalPeriodForBooking, fiscalPeriodForInvoiceIssue, type FiscalPeriodLookup } from './booking-period'
 import { findFiscalPeriod } from './engine'
 import { coerceDimensionsBag } from './dimension-resolver'
 import { clearedSek, creditNoteIssueOre, fetchOreRoundingAccountOff, statedSettlement } from './ledger-carried-sek'
@@ -99,7 +100,10 @@ export async function createInvoiceJournalEntry(
    */
   options?: InvoiceJournalEntryOptions & { posting?: () => InvoicePostingContext }
 ): Promise<JournalEntry | null> {
-  const input = await buildInvoiceJournalEntryInput(supabase, companyId, invoice, entityType, customerName, options)
+  const input = await buildInvoiceJournalEntryInput(supabase, companyId, invoice, entityType, customerName, {
+    ...options,
+    findPeriod: fiscalPeriodForInvoiceIssue,
+  })
   if (!input) return null
   const userEditedLines = !!options?.customLines && options.customLines.length > 0
   return postingPort.postJournalEntry({
@@ -115,6 +119,8 @@ export interface InvoiceJournalEntryOptions {
   descriptionPrefix?: string
   numberOverride?: string | null
   customLines?: CreateJournalEntryLineInput[]
+  /** How the date's year is found; the booking and its dry run pass the lookups of booking-period.ts. */
+  findPeriod?: FiscalPeriodLookup
 }
 
 /**
@@ -134,8 +140,8 @@ export async function buildInvoiceJournalEntryInput(
   customerName?: string,
   options?: InvoiceJournalEntryOptions
 ): Promise<CreateJournalEntryInput | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, invoice.invoice_date)
-  if (!fiscalPeriodId) {
+  const fiscalPeriodId = await (options?.findPeriod ?? findFiscalPeriod)(supabase, companyId, invoice.invoice_date)
+  if (fiscalPeriodId === null) {
     log.warn('No open fiscal period found for invoice date:', invoice.invoice_date)
     return null
   }
@@ -390,7 +396,7 @@ export async function createInvoicePaymentJournalEntry(
   bankTransaction?: Pick<Transaction, 'id' | 'cash_account_id' | 'date' | 'amount' | 'currency'>,
   posting?: () => InvoicePaymentPostingContext,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -458,7 +464,7 @@ export async function createCreditNoteJournalEntry(
   /** See buildCreditNoteLines' options.deductionBookedSek. */
   options: { deductionBookedSek?: number | null } = {},
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, creditNote.invoice_date)
+  const fiscalPeriodId = await fiscalPeriodForInvoiceIssue(supabase, companyId, creditNote.invoice_date)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for credit note date:', creditNote.invoice_date)
     return null
@@ -533,9 +539,9 @@ export async function createInvoiceCashEntry(
   bankTransaction?: Pick<Transaction, 'id' | 'cash_account_id' | 'date' | 'amount' | 'currency'>,
   overpaymentAccount?: string,
   posting?: () => InvoicePaymentPostingContext,
-  options: { deferDeductionShare?: boolean; feeAccount?: string } = {},
+  options: { deferDeductionShare?: boolean; feeAccount?: string; voucherSeries?: string } = {},
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null
@@ -561,6 +567,8 @@ export async function createInvoiceCashEntry(
     source_type: 'invoice_cash_payment',
     source_id: invoice.id,
     ...(bankTransaction ? { bank_booking_context: [bankBookingContext(bankTransaction, settlementAccountNumber)] } : {}),
+    // A caller's series wins; otherwise the company's series for the source type.
+    ...(options.voucherSeries ? { voucher_series: options.voucherSeries } : {}),
     lines,
   }
 
@@ -610,7 +618,7 @@ export async function createInvoiceCashPartialEntry(
   paymentDate: string,
   posting: () => InvoiceCashInstallmentPosting,
 ): Promise<JournalEntry | null> {
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+  const fiscalPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
   if (!fiscalPeriodId) {
     log.warn('No open fiscal period found for payment date:', paymentDate)
     return null

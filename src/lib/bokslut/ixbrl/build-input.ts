@@ -4,7 +4,8 @@
  * Reuses the PDF builder's report (buildArsredovisningReport): its
  * narrative texts, noter and flerårsöversikt, and the K2 mapping of BOTH
  * years to risbs concepts (jämförelsesiffror: kontrollera 3006/3007) it was
- * built from, so the two documents read one set of trial balances. Adds what
+ * built from, with K3's own posts for a K3 report (toK3Presentation), so the
+ * two documents read one set of trial balances. Adds what
  * iXBRL needs on top: per-signer dates from the signature flow and the
  * fastställelseintyg undertecknare.
  */
@@ -21,7 +22,7 @@ import { buildRevisorspateckning, splitRoster } from './revisorspateckning'
 import { resolveMedelantalAnstallda } from '@/lib/salary/medelantal'
 import { getMedelantalOverride } from '@/lib/bokslut/arsredovisning/narrative-service'
 import { resolveEntryPoint } from './taxonomy/entry-points'
-import { k3IxbrlEnabled } from './k3-release'
+import { k3IxbrlEnabledFor } from './k3-release'
 import {
   k3BalanceSheetSource,
   k3CashFlowInput,
@@ -40,6 +41,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { arsredovisningDatering } from '@/lib/bokslut/arsredovisning/datering'
 import { signatureDate } from '@/lib/bokslut/arsredovisning/signature-pages'
 import { effectiveDisclosureTexts } from '@/lib/bokslut/arsredovisning/register-disclosures'
+import { statementNoteReferences } from '@/lib/bokslut/arsredovisning/note-references'
 import { k2EquityTableInput } from '@/lib/bokslut/arsredovisning/equity-specification'
 import { dispositionText, statedDividend } from '@/lib/bokslut/arsredovisning/disposition-text'
 import {
@@ -114,10 +116,19 @@ export async function buildIxbrlInput(
   const period = periodRow.data
 
   // K2 resolves to K2 AB risbs; K3 to K3 AB risbs only while the K3 iXBRL
-  // document is switched on (k3-release.ts), else a message that says what
-  // is and is not possible.
+  // document is switched on for the company and its form is one the K3
+  // document is built for (k3-release.ts), else a message that says what is
+  // and is not possible.
   const framework = pdfData.accounting_framework
-  const entryPoint = resolveEntryPoint(framework, { k3Enabled: k3IxbrlEnabled() })
+  const entryPoint = resolveEntryPoint(framework, {
+    k3Enabled: k3IxbrlEnabledFor(pdfData.company.entity_type, companyId),
+  })
+  // The statements the document tags: a K3 document the K3 report's, with
+  // K3's own posts and sums (toK3Presentation, k3-presentation.ts), a K2
+  // document the K2 mapping. A K3 report without them keeps the K2 posts,
+  // and preflight refuses to file it (ACC-K3-POSTS-SOURCE).
+  const presented = framework === 'k3' ? (built.statements.k3Presentation ?? mapping) : mapping
+  const noteReferences = statementNoteReferences(pdfData.noter, presented)
 
   // Previous period: jämförelsesiffror, when its trial balances loaded.
   let previousPeriod: { start: string; end: string } | null = null
@@ -133,7 +144,7 @@ export async function buildIxbrlInput(
     }
   }
 
-  warnings.push(...mapping.warnings)
+  warnings.push(...presented.warnings)
 
   // ---- flerårsöversikt (reuse PDF rows; whole SEK) -------------------------
   // PDF rows are oldest-first; iXBRL columns newest-first. Each row needs the
@@ -160,6 +171,7 @@ export async function buildIxbrlInput(
       nettoomsattning: Math.round(row.net_revenue),
       resultatEfterFinansiellaPoster: Math.round(row.result_after_financial),
       soliditetPct: row.soliditet_pct,
+      ...(row.balance_sheet_total !== undefined ? { balansomslutning: row.balance_sheet_total } : {}),
     })
     flerarsPerioder.push({ start: match.period_start, end: match.period_end })
   }
@@ -188,12 +200,15 @@ export async function buildIxbrlInput(
   // the report pins its current and previous year to the very mapping this
   // document tags; the columns are still overridden from that mapping here,
   // so the repeated facts are identical by construction whatever the PDF
-  // rows matched. Older years have no RR facts and keep the PDF values.
+  // rows matched. Older years have no RR facts and keep the PDF values. A
+  // K3 balansomslutning repeats Tillgangar of the balansräkning (balans0 and
+  // balans1) the same way.
   if (flerarsoversikt.length > 0) {
     flerarsoversikt[0] = {
       ...flerarsoversikt[0],
       nettoomsattning: mapping.rr['Nettoomsattning']?.current ?? 0,
       resultatEfterFinansiellaPoster: mapping.totals.resultatEfterFinansiellaPoster.current,
+      ...(flerarsoversikt[0].balansomslutning !== undefined ? { balansomslutning: mapping.totals.tillgangar.current } : {}),
     }
     if (flerarsoversikt.length > 1 && previousPeriod !== null) {
       flerarsoversikt[1] = {
@@ -201,6 +216,9 @@ export async function buildIxbrlInput(
         nettoomsattning: mapping.rr['Nettoomsattning']?.previous ?? 0,
         resultatEfterFinansiellaPoster:
           mapping.totals.resultatEfterFinansiellaPoster.previous ?? 0,
+        ...(flerarsoversikt[1].balansomslutning !== undefined
+          ? { balansomslutning: mapping.totals.tillgangar.previous ?? 0 }
+          : {}),
       }
     }
   }
@@ -368,9 +386,9 @@ export async function buildIxbrlInput(
       period.period_start,
       ((allPeriods ?? []) as Array<{ period_start: string }>).map((p) => p.period_start),
     ),
-    rr: mapping.rr,
-    br: mapping.br,
-    totals: mapping.totals,
+    rr: presented.rr,
+    br: presented.br,
+    totals: presented.totals,
     // Only while the result is not closed: an absent key keeps every closed
     // year's input, and its content hash, unchanged.
     ...(mapping.currentYearDerived ? { yearNotClosed: true as const } : {}),
@@ -395,7 +413,8 @@ export async function buildIxbrlInput(
       kontrollbalansrakningUpprattad: pdfData.forvaltningsberattelse.kontrollbalans_required === true,
     },
     // fixedAssets is spread only when the note has it, so the content hash
-    // of a document without the tables does not move.
+    // of a document without the tables does not move. The same for the K3
+    // concepts: a K2 note never carries them.
     noter: pdfData.noter.map((note) => ({
       number: note.number,
       title: note.title,
@@ -404,7 +423,13 @@ export async function buildIxbrlInput(
       ...(note.depreciationPrinciples && note.depreciationPrinciples.length > 0
         ? { depreciationPrinciples: note.depreciationPrinciples }
         : {}),
+      ...(note.concept ? { concept: note.concept } : {}),
+      ...(note.conceptTexts && note.conceptTexts.length > 0 ? { conceptTexts: note.conceptTexts } : {}),
+      ...(note.figures ? { figures: note.figures } : {}),
     })),
+    // The statements' Not column, read from the same notes and statements as
+    // the PDF's (note-references.ts); spread only when a line has a note.
+    ...(Object.keys(noteReferences).length > 0 ? { noteReferences } : {}),
     disclosures: {
       longTermDebtOverFiveYears:
         pdfData.disclosures.long_term_debt_over_five_years ?? 0,
@@ -444,9 +469,9 @@ export async function buildIxbrlInput(
       ? {
           k3: {
             forvaltningsberattelse: k3ForvaltningsberattelseItems(pdfData),
-            equity: k3EquityInput(pdfData, mapping.br),
+            equity: k3EquityInput(pdfData, presented.br),
             cashFlow: k3CashFlowInput(pdfData),
-            balanceSheetSource: k3BalanceSheetSource(mapping),
+            balanceSheetSource: k3BalanceSheetSource(presented),
           },
         }
       : {}),

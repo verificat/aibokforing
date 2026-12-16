@@ -16,6 +16,7 @@ vi.mock('@/lib/salary/semesterberedning', () => ({
 }))
 
 import { tools } from '../server'
+import { findUnknownArgKeys } from '../arg-guard'
 import { decryptPersonnummer } from '@/lib/salary/personnummer'
 
 const updatePayslipLine = tools.find((t) => t.name === 'gnubok_update_payslip_line')!
@@ -690,6 +691,33 @@ describe('gnubok_book_salary_run', () => {
     ).rejects.toThrow(/already booked/)
   })
 
+  it('refuses a negative net pay with SALARY_RUN_NEGATIVE_NET_PAY before anything is staged, naming the employee', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    enqueue({ data: RUN_ROW })
+    enqueue({
+      data: [
+        {
+          ...ROSTER_ROW,
+          employee_id: 'e1',
+          gross_salary: 1000,
+          tax_withheld: 0,
+          net_salary: -1500,
+          employee: { first_name: 'Anna', last_name: 'Svensson', f_skatt_status: 'a_skatt' },
+        },
+      ],
+    })
+
+    const error = (await bookSalaryRun
+      .execute({ salary_run_id: 'run-1' }, 'company-1', 'user-1', supabase as never, { type: 'user' })
+      .catch((err: unknown) => err)) as Error & { code?: string; remediation?: { tool?: string } }
+
+    expect(error.code).toBe('SALARY_RUN_NEGATIVE_NET_PAY')
+    expect(error.message).toContain('Anna Svensson (-1500 kr)')
+    // The run is in review: the way out starts by sending it back to draft.
+    expect(error.remediation).toMatchObject({ tool: 'gnubok_revert_salary_run', args: { salary_run_id: 'run-1' } })
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
   it('throws when the roster has uncalculated employees', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: RUN_ROW })
@@ -741,6 +769,8 @@ describe('gnubok_book_salary_run', () => {
 
   it('the calculation of a run in review names the same way out', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
+    // The calculation reads the roster first, then the run.
+    enqueue({ data: [] })
     enqueue({ data: RUN_ROW })
 
     const refused = (await calculateSalaryRun
@@ -896,6 +926,22 @@ describe('gnubok_create_employee', () => {
     expect(inserted.title).not.toContain(SAMPLE_PERSONNUMMER)
   })
 
+  it.each([true, undefined])('shows the approver the stödområde tick when it is set (%s)', async (regional_support) => {
+    const supabaseMock = makeCapturingSupabase({
+      company_settings: { data: { entity_type: 'ab' } },
+      fiscal_periods: { data: null },
+      pending_operations: { data: { id: 'op-regional' }, error: null },
+    })
+
+    const result = (await createEmployee.execute(
+      { ...validArgs, regional_support }, 'company-1', 'user-1', supabaseMock as never, { type: 'mcp_oauth' },
+    )) as { preview: Record<string, unknown> }
+
+    expect(result.preview.regional_support).toBe(regional_support)
+    const inserted = supabaseMock.inserts.pending_operations?.[0] as { params: Record<string, unknown> }
+    expect(inserted.params.regional_support).toBe(regional_support)
+  })
+
   it('stages default_dimensions on the employee (free-text passthrough while dims are off)', async () => {
     const supabaseMock = makeCapturingSupabase({
       // Serves BOTH the dimensions resolver (dimensions_enabled undefined →
@@ -962,6 +1008,47 @@ describe('gnubok_create_employee', () => {
         'company-1', 'user-1', supabase as never, { type: 'agent_chat' },
       ),
     ).rejects.toThrow(/Invalid employee/)
+  })
+
+  it('says in its schema exactly when tax_municipality is required, and refuses it missing then', async () => {
+    // The validation refuses a tax table without the kommun; a schema that
+    // left the field plainly optional cost an agent a refused first call.
+    const props = (createEmployee.inputSchema as { properties: Record<string, { description?: string }> }).properties
+    expect(props.tax_municipality.description).toMatch(/required when tax_table_number is set/)
+
+    const { CreateEmployeeSchema } = await import('@/lib/api/schemas')
+    const withTable = CreateEmployeeSchema.safeParse({ ...validArgs, tax_municipality: undefined })
+    expect(withTable.success).toBe(false)
+    expect(withTable.error?.issues.map((issue) => issue.path.join('.'))).toEqual(['tax_municipality'])
+    // Without a tax table (sidoinkomst: flat tax) the kommun is not required.
+    const withoutTable = CreateEmployeeSchema.safeParse({
+      ...validArgs, tax_table_number: undefined, tax_municipality: undefined, is_sidoinkomst: true,
+    })
+    expect(withoutTable.success).toBe(true)
+
+    const { supabase } = createQueuedMockSupabase()
+    await expect(
+      createEmployee.execute(
+        { ...validArgs, tax_municipality: undefined },
+        'company-1', 'user-1', supabase as never, { type: 'user' },
+      ),
+    ).rejects.toThrow(/tax_municipality/)
+  })
+
+  it('says in its schema when monthly_salary is required, as CreateEmployeeSchema applies it', async () => {
+    // salary_type defaults to monthly, and a monthly employee without a
+    // monthly_salary is refused; an hourly one needs hourly_rate instead.
+    const props = (createEmployee.inputSchema as { properties: Record<string, { description?: string }> }).properties
+    expect(props.monthly_salary.description).toMatch(/Required unless salary_type is hourly, which needs hourly_rate/)
+
+    const { CreateEmployeeSchema } = await import('@/lib/api/schemas')
+    const pathsOf = (result: { success: boolean; error?: { issues: { path: PropertyKey[] }[] } }) =>
+      result.error?.issues.map((issue) => issue.path.join('.'))
+    // Default salary type, no salary.
+    expect(pathsOf(CreateEmployeeSchema.safeParse({ ...validArgs, salary_type: undefined, monthly_salary: undefined }))).toEqual(['monthly_salary'])
+    // Hourly: hourly_rate, not monthly_salary.
+    expect(pathsOf(CreateEmployeeSchema.safeParse({ ...validArgs, salary_type: 'hourly', monthly_salary: undefined }))).toEqual(['hourly_rate'])
+    expect(CreateEmployeeSchema.safeParse({ ...validArgs, salary_type: 'hourly', monthly_salary: undefined, hourly_rate: 250 }).success).toBe(true)
   })
 
   it('rejects a jämkning percentage without an end date (#2058)', async () => {
@@ -1045,6 +1132,31 @@ describe('gnubok_create_employee', () => {
     expect(dropped).toEqual([])
     // A new employee is active: the flag is an update-only key.
     expect(advertised).not.toContain('is_active')
+  })
+
+  it('takes every field the create writes (door parity, the other way)', async () => {
+    // A column the app and v1 write and this tool does not know is refused as
+    // an unknown parameter before execute() runs, so an agent has no way to
+    // set what gnubok_get_employee shows it.
+    const { EMPLOYEE_CREATE_COLUMNS } = await import('@/lib/salary/employee-commands')
+    const args = Object.fromEntries([...EMPLOYEE_CREATE_COLUMNS].map((field) => [field, null]))
+    expect(findUnknownArgKeys(createEmployee.inputSchema, args, createEmployee.undeclaredArgs)).toEqual([])
+  })
+
+  it('stages the collective agreement rates of sammalöneregeln', async () => {
+    const supabaseMock = makeCapturingSupabase({
+      company_settings: { data: { entity_type: 'aktiebolag' } },
+      fiscal_periods: { data: null },
+      pending_operations: { data: { id: 'op-cba-rates' }, error: null },
+    })
+
+    const args = { ...validArgs, vacation_rule: 'sammaloneregeln', semestertillagg_rate: 0.008, vacation_pay_rate: 0.128 }
+    // The dispatcher's guard runs before execute(), which alone never saw it.
+    expect(findUnknownArgKeys(createEmployee.inputSchema, args, createEmployee.undeclaredArgs)).toEqual([])
+    await createEmployee.execute(args, 'company-1', 'user-1', supabaseMock as never, { type: 'user' })
+
+    const inserted = supabaseMock.inserts.pending_operations?.[0] as { params: Record<string, unknown> }
+    expect(inserted.params).toMatchObject({ semestertillagg_rate: 0.008, vacation_pay_rate: 0.128 })
   })
 })
 
@@ -1333,6 +1445,46 @@ describe('gnubok_update_employee', () => {
     }
     expect(dropped).toEqual([])
     expect(mismatches).toEqual([])
+  })
+
+  it('takes every field the update writes (door parity, the other way)', async () => {
+    const { EMPLOYEE_UPDATE_COLUMNS } = await import('@/lib/salary/employee-commands')
+    const args = Object.fromEntries([...EMPLOYEE_UPDATE_COLUMNS].map((field) => [field, null]))
+    expect(findUnknownArgKeys(updateEmployee.inputSchema, args, updateEmployee.undeclaredArgs)).toEqual([])
+  })
+
+  it('stages a workplace address as the schema trims it, so the database check passes at approval', async () => {
+    const supabaseMock = makeCapturingSupabase({
+      employees: { data: EXISTING },
+      fiscal_periods: { data: null },
+      company_settings: { data: null },
+      pending_operations: { data: { id: 'op-workplace' }, error: null },
+    })
+
+    const args = { employee_id: 'emp-1', workplace_street: ' Storgatan 1 ', workplace_city: 'Lund ' }
+    expect(findUnknownArgKeys(updateEmployee.inputSchema, args, updateEmployee.undeclaredArgs)).toEqual([])
+    await updateEmployee.execute(args, 'company-1', 'user-1', supabaseMock as never, { type: 'user' })
+
+    const inserted = supabaseMock.inserts.pending_operations?.[0] as { params: { patch: Record<string, unknown> } }
+    expect(inserted.params.patch).toEqual({ workplace_street: 'Storgatan 1', workplace_city: 'Lund' })
+  })
+
+  it('stages the collective agreement semestertillägg with a from/to preview', async () => {
+    const supabaseMock = makeCapturingSupabase({
+      employees: { data: { ...EXISTING, vacation_rule: 'sammaloneregeln', semestertillagg_rate: 0.0043 } },
+      fiscal_periods: { data: null },
+      company_settings: { data: null },
+      pending_operations: { data: { id: 'op-semestertillagg' }, error: null },
+    })
+
+    const args = { employee_id: 'emp-1', semestertillagg_rate: 0.008 }
+    expect(findUnknownArgKeys(updateEmployee.inputSchema, args, updateEmployee.undeclaredArgs)).toEqual([])
+    const result = (await updateEmployee.execute(
+      args, 'company-1', 'user-1', supabaseMock as never, { type: 'user' },
+    )) as { staged: boolean; preview: { changes: Array<{ field: string; from: unknown; to: unknown }> } }
+
+    expect(result.staged).toBe(true)
+    expect(result.preview.changes).toContainEqual({ field: 'semestertillagg_rate', from: 0.0043, to: 0.008 })
   })
 
   // Semesterlagen 16 § andra stycket 3-4 (#31): the executor's rule in dry

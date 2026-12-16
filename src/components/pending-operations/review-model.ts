@@ -16,10 +16,13 @@ import type { PendingOperation } from '@/types'
 import { formatCurrency } from '@/lib/utils'
 import { roundOre } from '@/lib/money'
 import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
+import type { FiscalYearRange } from '@/lib/bookkeeping/suggest-fiscal-period'
 import { isUuid } from '@/lib/invariants/uuid'
 import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-invoice-mode'
-import { isHandledElsewhere } from '@/lib/pending-operations/handled-elsewhere'
+import { handledElsewhereReason, type HandledElsewhereReason } from '@/lib/pending-operations/handled-elsewhere'
 import { closedByRefusalReason } from '@/lib/pending-operations/approval-refusal'
+import { approvalOf, type Approval } from '@/lib/pending-operations/approver'
+import { batchInOneCurrency } from '@/lib/payments/orders/batch-currency'
 import { currencyForField } from './preview-facts'
 import { bankRowDocumentRef, proposalDocumentRef, type DocumentFileRef, type ProposalDocumentRef } from './proposal-document'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
@@ -69,6 +72,39 @@ const row = (id: string, label: FactLabel, value: FactValue, strong?: boolean): 
 
 const str = (value: unknown): string => String(value ?? '')
 
+/**
+ * A waiting proposal's preview without the accounts the chart has by now: an
+ * approval before it, or a person, added them since it was staged, so its
+ * own approval adds nothing. `chart` is the account names the page already
+ * holds; a resolved proposal keeps what its approval said.
+ */
+export function withoutAccountsInChart(
+  op: { preview_data: PendingOperation['preview_data']; status?: string },
+  chart: Readonly<Record<string, string>>,
+): PendingOperation['preview_data'] {
+  const data = op.preview_data
+  const named = record(data).will_activate_accounts
+  if (!Array.isArray(named) || (op.status != null && op.status !== 'pending')) return data
+  return { ...data, will_activate_accounts: named.filter((number) => !Object.hasOwn(chart, String(number))) }
+}
+
+/**
+ * The standard BAS accounts the approval adds to the kontoplan
+ * (will_activate_accounts, lib/bookkeeping/accounts-on-approval.ts), in
+ * words, each with the name the staged lines give it. No row when the chart
+ * has every account.
+ */
+function addedAccountsFact(data: Data): FactRow[] {
+  const numbers = (Array.isArray(data.will_activate_accounts) ? data.will_activate_accounts : []).map(text).filter((n) => n !== null)
+  if (numbers.length === 0) return []
+  const lines = Array.isArray(data.lines) ? data.lines.map(record) : []
+  const accounts = numbers
+    .map((number) => [number, text(lines.find((line) => line.account_number === number)?.account_name)].filter(Boolean).join(' '))
+    .join(', ')
+  const values = { count: numbers.length, accounts }
+  return [row('added_accounts', { key: 'preview_added_accounts' }, { kind: 'message', key: 'preview_added_accounts_value', values })]
+}
+
 /** The momsdeklaration impact a staged create_voucher carries (crm#1447); null when there is nothing to say. */
 export function vatDeclarationSummary(value: unknown): string | null {
   const v = record(value)
@@ -116,11 +152,16 @@ function transactionFacts(data: Data): FactRow[][] {
 export function voucherFacts(data: Data, showSeries = true): FactRow[] {
   const rows: FactRow[] = []
   if (data.entry_date) rows.push(row('entry_date', 'Datum', { kind: 'code', text: str(data.entry_date) }))
+  const opens = data.opens_fiscal_year as FiscalYearRange | undefined
+  if (opens) {
+    const values = { from: opens.start, to: opens.end }
+    rows.push(row('opens_fiscal_year', { key: 'preview_opens_fiscal_year' }, { kind: 'message', key: 'preview_opens_fiscal_year_value', values }))
+  }
   if (data.description) rows.push(row('description', 'Beskrivning', { kind: 'text', text: str(data.description) }))
   if (showSeries) rows.push(row('voucher_series', 'Serie', { kind: 'code', text: str(data.voucher_series ?? 'A') }))
   const vat = vatDeclarationSummary(data.vat_declaration)
   if (vat) rows.push(row('vat_declaration', { key: 'preview_vat_declaration' }, { kind: 'text', text: vat }))
-  return rows
+  return [...rows, ...addedAccountsFact(data)]
 }
 
 function categorizeFacts(data: Data): FactRow[][] {
@@ -135,7 +176,7 @@ function categorizeFacts(data: Data): FactRow[][] {
   if (!isLedgerCurrency(currency) && amount !== null) {
     rows.push(row('amount', 'Banktransaktion', { kind: 'money', amount, currency }))
   }
-  return [rows]
+  return [[...rows, ...addedAccountsFact(data)]]
 }
 
 function bulkBookFacts(data: Data): FactRow[][] {
@@ -165,7 +206,7 @@ function bulkBookFacts(data: Data): FactRow[][] {
   if (data.entry_description) {
     rows.push(row('entry_description', 'Beskrivning', { kind: 'text', text: str(data.entry_description) }))
   }
-  return [rows]
+  return [[...rows, ...addedAccountsFact(data)]]
 }
 
 function invoiceFacts(data: Data): FactRow[][] {
@@ -203,7 +244,7 @@ function supplierInvoiceFacts(data: Data): FactRow[][] {
     head.push(row('payment_reference', field('payment_reference'), { kind: 'code', text: str(data.payment_reference) }))
   }
   if (text(data.invoice_account)) head.push(row('invoice_account', field('invoice_account'), { kind: 'code', text: str(data.invoice_account) }))
-  return [
+  const groups = [
     head,
     [
       row('subtotal', field('subtotal'), { kind: 'money', amount: finite(data.subtotal), currency }),
@@ -211,6 +252,26 @@ function supplierInvoiceFacts(data: Data): FactRow[][] {
       row('total', field('total'), { kind: 'money', amount: finite(data.total), currency }, true),
     ],
   ]
+  // The särskild löneskatt pair the approval books on top of the invoice
+  // (preview.slp): without it the rows read as if the tax were missing. With
+  // no exchange rate yet its amount is null: the approval sets it in kronor.
+  const slp = record(data.slp)
+  const slpAmount = finite(slp.amount)
+  if (text(slp.debit_account) && text(slp.credit_account)) {
+    const accounts = { debit: str(slp.debit_account), credit: str(slp.credit_account) }
+    if (slpAmount !== null) {
+      groups.push([
+        row('slp', field('slp'), {
+          kind: 'message',
+          key: 'preview_slp_value',
+          values: { amount: formatCurrency(slpAmount, 'SEK'), ...accounts },
+        }),
+      ])
+    } else if (slp.amount === null) {
+      groups.push([row('slp', field('slp'), { kind: 'message', key: 'preview_slp_value_at_approval', values: accounts })])
+    }
+  }
+  return groups
 }
 
 /** The invoice a bank row is matched to; the bank row itself is the proposal's underlag. */
@@ -245,6 +306,7 @@ export function proposalFacts(operationType: string, previewData: unknown): Fact
     case 'create_transaction':
       return transactionFacts(data)
     case 'create_voucher':
+    case 'post_draft_entry':
       return [voucherFacts(data)]
     case 'categorize_transaction':
       return categorizeFacts(data)
@@ -252,6 +314,25 @@ export function proposalFacts(operationType: string, previewData: unknown): Fact
       return bulkBookFacts(data)
     case 'create_invoice':
       return isRegisterBookedInvoiceParams(data) ? null : invoiceFacts(data)
+    case 'create_self_billed_invoice': {
+      const [head, totals] = invoiceFacts(data)
+      head.push(
+        row('external_invoice_number', { key: 'preview_external_invoice_number' }, { kind: 'code', text: str(data.external_invoice_number) }),
+        row('received_date', { key: 'preview_received_date' }, { kind: 'code', text: str(data.received_date) }),
+      )
+      if (text(data.self_billing_agreement_ref)) {
+        head.push(row('self_billing_agreement_ref', { key: 'preview_self_billing_agreement_ref' }, {
+          kind: 'code', text: str(data.self_billing_agreement_ref),
+        }))
+      }
+      const currency = text(data.currency)
+      if (currency && !isLedgerCurrency(currency)) {
+        totals.push(row('total_sek', { key: 'preview_self_billed_total_sek' }, {
+          kind: 'money', amount: finite(data.total_sek), currency: 'SEK',
+        }))
+      }
+      return [head, totals]
+    }
     case 'create_supplier_invoice_from_inbox':
       return isRegisterBookedInvoiceParams(data) ? null : supplierInvoiceFacts(data)
     case 'match_transaction_invoice':
@@ -356,17 +437,21 @@ export function postedVerifikat(previewData: unknown): Data[][] {
 // payment, the sum of a batch.
 const HEADLINE_KEYS = ['total', 'amount', 'transaction_amount', 'payment_amount', 'total_amount', 'tx_sum'] as const
 
-// Proposals that move no money and whose preview's `total` is a count: a
-// pairing of documents with verifikat states how many files it links, which
-// read as kronor would be a headline of "2 kr" for two files.
-const NO_AMOUNT_TYPES: ReadonlySet<string> = new Set(['link_documents_to_vouchers'])
+// Proposals that move no money, so a figure in their preview is never their
+// headline: a pairing of documents with verifikat states how many files it
+// links (read as kronor, "2 kr" for two files), and removing an inbox item
+// states the amount read off its document to tell one item from another
+// (as a headline it read as something to book). That amount stays a line of
+// the proposal.
+const NO_AMOUNT_TYPES: ReadonlySet<string> = new Set(['link_documents_to_vouchers', 'delete_inbox_item'])
 
 /**
  * The headline number of a proposal: the amount its preview states, else the
  * debit total of the verifikat it posts (always SEK). Null when it names no
- * amount (a new customer, a pairing of documents). `currency` is null when the
- * preview names some other field's currency only: the figure then shows
- * without a unit.
+ * amount (a new customer, a pairing of documents), and when the sum of a batch
+ * would add up amounts in more than one currency (batchInOneCurrency): each
+ * line states its own. `currency` is null when the preview names some other
+ * field's currency only: the figure then shows without a unit.
  */
 export function headlineAmount(
   op: Pick<PendingOperation, 'preview_data'> & Partial<Pick<PendingOperation, 'operation_type'>>,
@@ -375,7 +460,9 @@ export function headlineAmount(
   const data = record(op.preview_data)
   for (const key of HEADLINE_KEYS) {
     const value = finite(data[key])
-    if (value !== null) return { value, currency: currencyForField(key, data) }
+    if (value === null) continue
+    if (key === 'total_amount' && !batchInOneCurrency(data)) return null
+    return { value, currency: currencyForField(key, data) }
   }
   const stated = finite(data.total_debit)
   if (stated !== null) return { value: stated, currency: 'SEK' }
@@ -741,7 +828,13 @@ const REQUIRED: Record<string, Requirement[]> = {
     { label: 'Kund', present: hasText('customer_name') },
     { label: 'Totalt', present: hasNumber('total') },
   ],
+  create_self_billed_invoice: [
+    { label: 'Kund', present: hasText('customer_name') },
+    { label: { key: 'preview_external_invoice_number' }, present: hasText('external_invoice_number') },
+    { label: { key: 'preview_self_billed_total_sek' }, present: hasNumber('total_sek') },
+  ],
   create_voucher: [{ label: { key: 'preview_account' }, present: hasKontering }],
+  post_draft_entry: [{ label: { key: 'preview_account' }, present: hasKontering }],
   categorize_transaction: [{ label: { key: 'preview_account' }, present: hasKontering }],
 }
 
@@ -766,18 +859,21 @@ export function isAutoExpired(op: Pick<PendingOperation, 'status' | 'result_data
 export type HistoryEvent =
   | { kind: 'staged'; at: string }
   | { kind: 'instructions'; slugs: string[] }
-  | { kind: 'approved'; at: string | null }
+  /** `by`: who approved it, as the commit recorded it (lib/pending-operations/approver.ts); null on one approved before that. */
+  | { kind: 'approved'; at: string | null; by: Approval | null }
   | { kind: 'rejected'; at: string | null; category: PendingOperation['rejection_category']; reason: string | null }
   | { kind: 'expired'; at: string | null }
-  | { kind: 'handled_elsewhere'; at: string | null }
+  /** `reason`: what was done another way (lib/pending-operations/handled-elsewhere.ts). */
+  | { kind: 'handled_elsewhere'; at: string | null; reason: HandledElsewhereReason }
   | { kind: 'closed_by_refusal'; at: string | null; reason: string }
   | { kind: 'failed_partial'; at: string | null }
   | { kind: 'unknown'; at: string | null }
 
 /**
  * Who did what to a proposal, oldest first, from what the row stores: when it
- * was staged, the instructions the agent retrieved, and how it was resolved.
- * A pending operation cannot be edited, so there are no edits to list.
+ * was staged, the instructions the agent retrieved, and how it was resolved
+ * and by whom. A pending operation cannot be edited, so there are no edits to
+ * list.
  */
 export function reviewHistory(
   op: Pick<
@@ -790,12 +886,13 @@ export function reviewHistory(
   if (slugs.length > 0) events.push({ kind: 'instructions', slugs })
   const at = op.resolved_at
   const refusal = closedByRefusalReason(op)
-  if (op.status === 'committed') events.push({ kind: 'approved', at })
+  const handled = handledElsewhereReason(op)
+  if (op.status === 'committed') events.push({ kind: 'approved', at, by: approvalOf(op.result_data) })
   else if (op.status === 'failed_partial') events.push({ kind: 'failed_partial', at })
   else if (op.status === 'unknown') events.push({ kind: 'unknown', at })
   else if (op.status === 'rejected') {
     if (isAutoExpired(op)) events.push({ kind: 'expired', at })
-    else if (isHandledElsewhere(op)) events.push({ kind: 'handled_elsewhere', at })
+    else if (handled) events.push({ kind: 'handled_elsewhere', at, reason: handled })
     else if (refusal) events.push({ kind: 'closed_by_refusal', at, reason: refusal })
     else events.push({ kind: 'rejected', at, category: op.rejection_category, reason: text(op.rejection_reason) })
   }

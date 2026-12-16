@@ -1,12 +1,12 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import Link from 'next/link'
 import { useAccounts, useCashAccounts, useCompanySettings, useFiscalPeriods } from '@/lib/reference-data/hooks'
-import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { foreignPayeeChoiceForDraft } from '@/lib/invoices/editor/payment-summary'
 import { invoicePayeeAccountLabel } from '@/lib/cash-accounts/invoice-payee-rules'
-import { chooseForeignInvoicePayee } from '@/lib/invoices/choose-foreign-payee'
+import { hasRequiredInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
+import { InvoicePaymentDetailsPanel } from '@/components/invoices/InvoicePaymentDetailsPanel'
 import { useLocale, useTranslations } from 'next-intl'
 import {
   Dialog,
@@ -29,6 +29,9 @@ import { ToastAction } from '@/components/ui/toast'
 import { VoucherLinesTable } from '@/components/bookkeeping/VoucherLinesTable'
 import { KonteringLinesEditor } from '@/components/bookkeeping/KonteringLinesEditor'
 import { proposeSendLines } from '@/lib/bookkeeping/propose-send-lines'
+import { fiscalYearOpenedBy } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { todayIsoStockholm } from '@/lib/dates/iso'
+import { fiscalYearLockedToCalendar } from '@/lib/company/entity-type'
 import { creditPreviewIssueOre, fetchOreRoundingAccountOff } from '@/lib/bookkeeping/ledger-carried-sek'
 import { getAmountToPay, hasOreToRound } from '@/lib/bookkeeping/invoice-rounding'
 import { voucherLineViews } from '@/lib/bookkeeping/voucher-line-view'
@@ -36,10 +39,9 @@ import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { lineBalance, storedLineAmount } from '@/lib/bookkeeping/line-balance'
 import { createClient } from '@/lib/supabase/client'
 import { getResponseErrorMessage } from '@/lib/errors/get-error-message'
-import { useCompany, useCapability } from '@/contexts/CompanyContext'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
-import { CAPABILITY } from '@/lib/entitlements/keys'
-import { creditBooksOriginalFirst, creditNoteNeedsJournalEntry, issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
+import { creditBooksOriginalFirst, creditNoteNeedsJournalEntry, invoiceBookingMoment, issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { getDeductionShareBookedByPayout } from '@/lib/invoices/rot-rut-payout-recognition'
 import { itemHasAccrual } from '@/lib/bookkeeping/accruals/account-suggestions'
 import { explainVatTreatment, requiresSwedishVatAcknowledgement } from '@/lib/invoices/vat-rules'
@@ -47,6 +49,8 @@ import { VatTreatmentNotice } from '@/components/invoices/VatTreatmentNotice'
 import { InvoicePartiesNotice } from '@/components/invoices/InvoicePartiesNotice'
 import { invoicePartiesVerdict } from '@/lib/invoices/invoice-parties'
 import { InvoiceAttachmentsSection } from '@/components/invoices/InvoiceAttachmentsSection'
+import { EmailTextRows, type EmailTextOverride } from '@/components/invoices/editor/EmailTextRows'
+import { useNoMailDomains } from '@/components/invoices/use-no-mail-domains'
 import { offersInvoiceAttachments } from '@/lib/invoices/invoice-attachment-limits'
 import { ChevronDownIcon } from '@/components/icons'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
@@ -55,6 +59,9 @@ import type { Customer, EntityType } from '@/types'
 import type { InvoiceWithRelations } from '@/components/invoices/types'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { loadBasCatalog, type CatalogAccount } from '@/lib/bookkeeping/bas-catalog-client'
+import { confirmFailure, createBeforeSend, numberBeforeCreate } from '@/lib/invoices/create-before-send'
+import { preIssueRefusalText, savedDraftPreIssueRefusal } from '@/lib/invoices/editor/pre-issue-refusal'
+import { readNextNumberPreview, type NextNumberPreview } from '@/lib/invoices/next-number-preview'
 import {
   EMAIL_PATTERN,
   exceedsInvoiceEmailRecipientLimit,
@@ -62,6 +69,23 @@ import {
   parseInvoiceRecipientText,
   resolveInvoiceEmailRecipients,
 } from '@/lib/invoices/email-recipients'
+
+/** GET /api/invoices/[id]/preview-email: what the send mails, and what editing starts from. */
+interface SavedEmailText {
+  subject: string
+  message: string
+  editable: EmailTextOverride
+}
+
+function isSavedEmailText(value: unknown): value is SavedEmailText {
+  const text = value as Partial<SavedEmailText> | null | undefined
+  return (
+    typeof text?.subject === 'string' &&
+    typeof text.message === 'string' &&
+    typeof text.editable?.subject === 'string' &&
+    typeof text.editable?.body === 'string'
+  )
+}
 
 interface SendInvoiceDialogProps {
   open: boolean
@@ -78,7 +102,33 @@ interface SendInvoiceDialogProps {
    * mail it themselves. Omitted when the caller already downloads it.
    */
   manualSuccessAction?: { label: string; onClick: () => void }
+  /**
+   * An unnumbered draft of a customer invoice: the confirm creates it first
+   * (lib/invoices/create-before-send.ts), then sends it, on one press. The
+   * dialog says which number it gets and asks the checks the send would
+   * refuse after the create (pre-issue-refusal) before anything is numbered.
+   */
+  createsInvoice?: boolean
+  /**
+   * The confirm may have changed the invoice without sending it (created but
+   * not sent, a series continued): the caller reads the invoice again.
+   */
+  onInvoiceChanged?: () => void
 }
+
+/** The footer's left when the primary cannot go or did not: what, why, and the way to fix it where there is one. */
+interface FooterLine {
+  title: string | null
+  message: string
+  fix?: { label: string; href: string } | null
+}
+
+/** Refusals the dialog's body already states with their fix (the payee panel, the parties notice). */
+const REFUSALS_SHOWN_IN_BODY = new Set([
+  'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING',
+  'INVOICE_SEND_SELLER_ADDRESS_MISSING',
+  'INVOICE_SEND_BUYER_ADDRESS_MISSING',
+])
 
 export default function SendInvoiceDialog({
   open,
@@ -87,16 +137,23 @@ export default function SendInvoiceDialog({
   mode,
   onSuccess,
   manualSuccessAction,
+  createsInvoice = false,
+  onInvoiceChanged,
 }: SendInvoiceDialogProps) {
   const { toast } = useToast()
   const supabase = createClient()
   const { company, role, isSandbox } = useCompany()
   const canCustomizeRecipients = role === 'owner' || role === 'admin'
-  const canEmail = useCapability(CAPABILITY.email_send)
+  const canEmail = useEmailSending()
   const t = useTranslations('invoice_send_dialog')
   const tCommon = useTranslations('common')
   const tVat = useTranslations('vat_treatment_notice')
   const tPay = useTranslations('invoice_editor_pay')
+  // The editor's sentences for the number, the checks before a create and a
+  // send that failed after it, and the invoice page's for a failed create.
+  const tShell = useTranslations('invoice_editor_shell')
+  const tEditor = useTranslations('invoice_editor')
+  const tDetail = useTranslations('invoice_detail')
   const locale = useLocale() as 'sv' | 'en'
   const isCreditNote = !!invoice.credited_invoice_id
   const isCreditRepair = isCreditNote && invoice.status === 'sent'
@@ -121,10 +178,19 @@ export default function SendInvoiceDialog({
     error: settingsError,
     refetch: refetchCompanySettings,
   } = useCompanySettings()
-  // A foreign-currency draft with no account chosen for its currency (PH 181):
-  // the send guard refuses it, so the dialog offers the accounts that can
-  // carry it (a SEK account with an IBAN too) instead of a refusal toast.
+  // A draft with nothing to pay to in its currency: the send guard refuses
+  // it (INVOICE_SEND_PAYMENT_ACCOUNT_MISSING, same rule), so the dialog
+  // shows the payment-details panel in its body instead of a refusal in the
+  // footer. An administrator fixes it there (the bank connection's IBAN in
+  // one click, or the fields); a member is asked to get them added, or on a
+  // foreign-currency draft to pick an account in the editor.
   const isCompanyAdmin = role === 'owner' || role === 'admin'
+  const payeeGap =
+    invoice.status === 'draft' && !!companySettings && !hasRequiredInvoicePaymentAccount(companySettings, invoice)
+  // The server refused a press for want of a payee the cached settings did
+  // not show missing: the panel opens with its fields, and a save retries.
+  const [payeeRefused, setPayeeRefused] = useState(false)
+  const [retryAfterPayee, setRetryAfterPayee] = useState(false)
   const { cashAccounts, isLoading: cashAccountsLoading } = useCashAccounts()
   const foreignPayee = useMemo(
     () =>
@@ -137,7 +203,6 @@ export default function SendInvoiceDialog({
       }),
     [companySettings, invoice, cashAccounts, cashAccountsLoading, isCompanyAdmin],
   )
-  const [choosingPayee, setChoosingPayee] = useState(false)
   const {
     periods: fiscalPeriods,
     isLoading: periodsLoading,
@@ -168,6 +233,13 @@ export default function SendInvoiceDialog({
   const [initAttempt, setInitAttempt] = useState(0)
   // A refused send says so in the footer, where the action is.
   const [submitError, setSubmitError] = useState<string | null>(null)
+  // createsInvoice: the number the invoice gets (null while it is read), the
+  // number this confirm gave it, and whether the failure above was the create.
+  const [numbering, setNumbering] = useState<NextNumberPreview | null>(null)
+  const [createdNumber, setCreatedNumber] = useState<string | null>(null)
+  const [createFailed, setCreateFailed] = useState(false)
+  // One confirm at a time: a second press while one runs does nothing.
+  const confirmingRef = useRef(false)
   // The proposed rows read as a table; "Ändra konteringen" turns them into
   // the editor. Extra copies sit behind "Fler alternativ".
   const [editingLines, setEditingLines] = useState(false)
@@ -189,6 +261,11 @@ export default function SendInvoiceDialog({
   const [fixedBcc, setFixedBcc] = useState<string[]>([])
   const [additionalCcText, setAdditionalCcText] = useState('')
   const [additionalBccText, setAdditionalBccText] = useState('')
+  // The email's subject and message, as on the editor's Mejl tab: read from
+  // the saved document (null while loading), editable for this send only.
+  const [emailText, setEmailText] = useState<SavedEmailText | null>(null)
+  const [emailTextFailed, setEmailTextFailed] = useState(false)
+  const [emailOverride, setEmailOverride] = useState<EmailTextOverride | null>(null)
   const accountNameByNumber = useMemo(() => {
     const names = new Map(catalog.map((account) => [account.account_number, account.account_name]))
     for (const account of accounts) names.set(account.account_number, account.account_name)
@@ -242,6 +319,16 @@ export default function SendInvoiceDialog({
       ? invoicePartiesVerdict(invoice, invoice.customer, companySettings)
       : 'ok'
   const partiesRefused = partiesVerdict === 'seller_missing' || partiesVerdict === 'buyer_missing'
+  // The confirm still creates: an unnumbered draft this dialog has not numbered yet.
+  const createsOnConfirm = createsInvoice && !createdNumber
+  // What the send would refuse after the create had numbered the invoice,
+  // asked first in the editor's order (pre-issue-refusal): the invoice date
+  // where the send books on it, settings that did not load, and the issue
+  // step's own answer for this draft (issuable).
+  const createRefusal =
+    createsOnConfirm && isInitialized
+      ? savedDraftPreIssueRefusal({ invoice, settings: companySettings, periods: fiscalPeriods })
+      : null
 
   useEffect(() => {
     if (!open) {
@@ -254,6 +341,11 @@ export default function SendInvoiceDialog({
       setAdditionalBccText('')
       setSwedishVatAcknowledged(false)
       setValidatedCustomer(null)
+      setPayeeRefused(false)
+      setRetryAfterPayee(false)
+      setNumbering(null)
+      setCreatedNumber(null)
+      setCreateFailed(false)
       return
     }
 
@@ -310,7 +402,7 @@ export default function SendInvoiceDialog({
                 supabase,
                 company.id,
                 originalResult.data,
-                invoice.total,
+                invoice,
                 creditBooksOriginalFirst(companySettings, originalResult.data),
                 companySettings ?? null,
               )
@@ -353,6 +445,49 @@ export default function SendInvoiceDialog({
   // revalidation of the settings row must not re-run init() mid-dialog.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, invoice.id, invoice.invoice_date, company?.id, canCustomizeRecipients, settingsLoading, periodsLoading, settingsError, periodsError, initAttempt])
+
+  // What the email says, from the rows the send reads. A failed read leaves
+  // the send as it is: it goes with the document's usual texts.
+  useEffect(() => {
+    if (!open || mode !== 'email') {
+      setEmailText(null)
+      setEmailTextFailed(false)
+      setEmailOverride(null)
+      return
+    }
+    let cancelled = false
+    fetch(`/api/invoices/${invoice.id}/preview-email`)
+      .then(async (response) => {
+        const body = (await response.json().catch(() => null)) as { data?: unknown } | null
+        if (cancelled) return
+        if (response.ok && isSavedEmailText(body?.data)) setEmailText(body.data)
+        else setEmailTextFailed(true)
+      })
+      .catch(() => {
+        if (!cancelled) setEmailTextFailed(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, mode, invoice.id])
+
+  // The number an unnumbered draft gets on this confirm, or where the series
+  // continues, read as the finalize dialog and the editor read it. Bounded:
+  // the confirm waits for the read, and one that fails leaves "Nästa lediga
+  // nummer" with the create itself as the source of truth.
+  useEffect(() => {
+    if (!open || !createsInvoice) return
+    let cancelled = false
+    fetch('/api/invoices/next-number?document_type=invoice', { signal: AbortSignal.timeout(5000) })
+      .then(async (response) => (response.ok ? readNextNumberPreview(await response.json()) : null))
+      .catch(() => null) // A preview only: the row says "Nästa lediga nummer" and the create gives the number.
+      .then((read) => {
+        if (!cancelled) setNumbering(read ?? { preview: null, continuation: null })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, createsInvoice])
 
   const proposedLines = useMemo(() => {
     if (!isInitialized || !shouldBookOnIssue) return []
@@ -399,6 +534,19 @@ export default function SendInvoiceDialog({
     : exceedsInvoiceEmailRecipientLimit(resolvedRecipients)
       ? t('recipient_too_many', { count: MAX_INVOICE_EMAIL_RECIPIENTS })
       : null
+  // The domains this send goes to that DNS says take no mail: a mistyped
+  // domain is said before the send, never refused. By hand, the customer's
+  // address is the one the person will have used. Bcc only where it shows.
+  const noMailDomains = useNoMailDomains(
+    mode === 'email'
+      ? [
+          ...resolvedRecipients.to,
+          ...resolvedRecipients.cc,
+          ...(canCustomizeRecipients ? resolvedRecipients.bcc : []),
+        ]
+      : [invoice.customer?.email ?? ''],
+    open,
+  )
 
   // Seed the editable grid from the proposal, and follow the proposal while
   // the user has not edited it (a refreshed company setting can change the
@@ -460,10 +608,45 @@ export default function SendInvoiceDialog({
     if (editable && (!isBalanced || hasOrphanAmounts)) return
     if (mode === 'email' && recipientError) return
     if (mode === 'email' && attachmentsBusy) return
-    if (foreignPayee) return
+    if (payeeGap) return
     if (needsSwedishVatAcknowledgement && !swedishVatAcknowledged) return
+    if (createsOnConfirm && (numbering === null || createRefusal !== null)) return
+    if (confirmingRef.current) return
+    confirmingRef.current = true
     setIsSubmitting(true)
     setSubmitError(null)
+    setCreateFailed(false)
+
+    // createsInvoice: the create first, then the send below on the number it
+    // got. A press after a create whose send failed goes straight to the
+    // send (the number is known), so nothing is numbered twice.
+    let numbered: string | null = null
+    if (createsInvoice) {
+      const created = await createBeforeSend({
+        invoiceId: invoice.id,
+        invoiceNumber: numberBeforeCreate(createdNumber, invoice.invoice_number),
+        continuation: numbering?.continuation ?? null,
+        reread: readInvoiceNumber,
+      })
+      if (!created.ok) {
+        setCreateFailed(true)
+        setSubmitError(
+          getUserErrorMessage(created.error ?? new Error(`HTTP ${created.status}`), {
+            locale,
+            context: 'invoice',
+            statusCode: created.status || undefined,
+          }),
+        )
+        setIsSubmitting(false)
+        confirmingRef.current = false
+        // The series may have been saved, or another tab created it: the
+        // page shows the invoice as it stands.
+        onInvoiceChanged?.()
+        return
+      }
+      numbered = created.invoiceNumber
+      setCreatedNumber(created.invoiceNumber)
+    }
 
     try {
       const url = mode === 'email'
@@ -496,6 +679,10 @@ export default function SendInvoiceDialog({
         ...(mode === 'email' && canCustomizeRecipients && additionalBcc.length > 0
           ? { additional_bcc: additionalBcc }
           : {}),
+        // This send's own subject and message; not stored on the invoice.
+        ...(mode === 'email' && emailOverride
+          ? { email_subject: emailOverride.subject, email_body: emailOverride.body }
+          : {}),
       }
       const hasPayload = Object.keys(payload).length > 0
 
@@ -510,6 +697,16 @@ export default function SendInvoiceDialog({
       })
 
       if (!response.ok) {
+        // Nothing to pay to: the panel in the body says so and fixes it, so
+        // the footer stays free of the long refusal.
+        const refusal = (await response.clone().json().catch(() => null)) as { error?: { code?: string } } | null
+        if (refusal?.error?.code === 'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING') {
+          setPayeeRefused(true)
+          setIsSubmitting(false)
+          confirmingRef.current = false
+          if (numbered) onInvoiceChanged?.()
+          return
+        }
         throw new Error(await getResponseErrorMessage(response, 'invoice', locale))
       }
       const data = await response.json()
@@ -583,37 +780,44 @@ export default function SendInvoiceDialog({
       }
     } catch (error) {
       setSubmitError(error instanceof Error ? getUserErrorMessage(error) : t('try_again'))
+      // Created but not sent: the invoice holds its number and the page shows it so.
+      if (numbered) onInvoiceChanged?.()
     }
 
     setIsSubmitting(false)
+    confirmingRef.current = false
   }
 
-  // An administrator makes the picked account the currency's default, as in
-  // the editor's Betalning section (crm#1273): later invoices in the currency
-  // print it too, and this draft prints it when issued. The send stays
-  // blocked until the refetched settings show the choice.
-  const choosePayee = async (option: { id: string; label: string; bankIban: string | null }) => {
-    if (!foreignPayee) return
-    const { currency } = foreignPayee
-    setChoosingPayee(true)
-    try {
-      await chooseForeignInvoicePayee({ currency, cashAccountId: option.id, bankIban: option.bankIban, locale })
-      await refetchCompanySettings()
-      await invalidateReferenceData(['ref:cash-accounts', 'company_settings'])
-      toast({
-        title: tPay('foreign_chosen_title', { currency }),
-        description: tPay('foreign_chosen_description', { account: option.label, currency }),
-      })
-    } catch (err) {
-      toast({
-        title: tPay('foreign_choose_failed'),
-        description: getUserErrorMessage(err, { locale }),
-        variant: 'destructive',
-      })
-    } finally {
-      setChoosingPayee(false)
+  // The invoice as it stands, for a create refused because it already holds
+  // a number (another tab, a double press): RLS and the company scope it.
+  const readInvoiceNumber = async () => {
+    if (!company?.id) return null
+    const { data } = await supabase
+      .from('invoices')
+      .select('status, invoice_number')
+      .eq('id', invoice.id)
+      .eq('company_id', company.id)
+      .maybeSingle()
+    return (data as { status: string; invoice_number: string | null } | null) ?? null
+  }
+
+  // The panel saved the payment details (the settings cache is refetched):
+  // the send stays blocked until the settings show them. A press the server
+  // refused is retried, since the person already confirmed it.
+  const handlePayeeSaved = async () => {
+    await refetchCompanySettings()
+    if (payeeRefused) {
+      setPayeeRefused(false)
+      setRetryAfterPayee(true)
     }
   }
+  useEffect(() => {
+    if (!retryAfterPayee || payeeGap || isSubmitting) return
+    setRetryAfterPayee(false)
+    void handleConfirm()
+  // handleConfirm is this render's: it reads the refetched settings.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryAfterPayee, payeeGap, isSubmitting])
 
   const handleClose = () => {
     onOpenChange(false)
@@ -636,7 +840,12 @@ export default function SendInvoiceDialog({
   const shownLines = activeLines.filter(
     (line) => (parseFloat(line.debit_amount) || 0) !== 0 || (parseFloat(line.credit_amount) || 0) !== 0,
   )
-  const journalLabel = periodName
+  // The invoice of a year not recorded yet opens it when it books, for every
+  // role that issues invoices (fiscalYearOpenedBy, next-fiscal-year.ts).
+  const opensYear = periodName
+    ? null
+    : fiscalYearOpenedBy(invoice.invoice_date, fiscalPeriods, todayIsoStockholm(), fiscalYearLockedToCalendar(entityType))
+  const journalLabel = periodName || opensYear
     ? t('journal_label_dated', { date: formatDate(invoice.invoice_date) })
     : t('journal_label')
   // Why nothing books now (an offert, kontantmetoden, a deferred booking):
@@ -648,23 +857,104 @@ export default function SendInvoiceDialog({
     : !shouldBookOnIssue && isRealInvoice
       ? t(isCreditNote ? 'explain_credit_cash' : deferBooking ? 'explain_deferred' : 'explain_cash')
       : null
+  // Why a kontantmetod company's invoice books now: an EU sale is booked at
+  // issue (customerInvoiceBookingMoment), so the preview needs a word.
+  const booksBeforePayment =
+    !isCreditNote &&
+    invoiceBookingMoment(companySettings) === 'payment' &&
+    issueBooksDocument(invoice, companySettings)
 
-  // The footer's left (Stil v3): what the primary does, or why it failed.
-  const footerError = submitError
-    ? { title: t(isCreditNote ? 'credit_send_failed_title' : isQuote ? 'send_quote_failed_title' : 'send_failed_title'), message: submitError }
+  // createsInvoice: why the confirm cannot create, in the editor's
+  // sentences. The payee panel and the parties notice in the body already
+  // say theirs, with the fix.
+  const createRefusalLine =
+    !createRefusal || (createRefusal.kind === 'refused' && REFUSALS_SHOWN_IN_BODY.has(createRefusal.code))
+      ? null
+      : preIssueRefusalText(
+          createRefusal,
+          {
+            shell: (key) => tShell(key),
+            editor: (key) => tEditor(key),
+            code: (code) => getUserErrorMessage({ error: { code } }, { locale, context: 'invoice' }),
+          },
+          { withFix: true },
+        )
+  // The way forward beside it, as the editor's status line offers it: the
+  // date is changed in the invoice's editor, the VAT number under Moms och
+  // skatt by an owner or administrator (anyone else is asked to get it added).
+  const createRefusalFix =
+    createRefusalLine?.fix === 'date'
+      ? { label: tShell('status_date_fix'), href: `/invoices/${invoice.id}/edit` }
+      : createRefusalLine?.fix === 'seller_vat' && isCompanyAdmin
+        ? { label: tShell('status_seller_vat_add'), href: '/settings/tax' }
+        : null
+  const createRefusalFooter = createRefusalLine
+    ? {
+        title: createRefusalLine.title,
+        message:
+          createRefusalLine.fix === 'seller_vat' && !isCompanyAdmin
+            ? `${createRefusalLine.message} ${tShell('status_seller_vat_ask_admin')}`
+            : createRefusalLine.message,
+        fix: createRefusalFix,
+      }
+    : null
+
+  // The footer's left (Stil v3): what the primary does, or why it failed. A
+  // send that failed after this confirm created the invoice says so in the
+  // editor's words: it is saved with its number and can be sent from here.
+  const failure = submitError ? confirmFailure(createFailed ? 'create' : 'send', createdNumber) : null
+  const footerError: FooterLine | null = submitError
+    ? failure === 'create_failed'
+      ? { title: tDetail('finalize_failed_title'), message: submitError }
+      : failure === 'saved_not_sent'
+        ? { title: tShell('toast_saved_not_sent_title'), message: tShell('toast_saved_not_sent', { error: submitError }) }
+        : { title: t(isCreditNote ? 'credit_send_failed_title' : isQuote ? 'send_quote_failed_title' : 'send_failed_title'), message: submitError }
     : mode === 'email' && recipientError
       ? { title: null, message: recipientError }
-      : null
-  const consequence = !isInitialized
+      : createRefusalFooter
+  const sendConsequence = !isInitialized
     ? null
     : mode === 'email'
       ? customerEmail
         ? t(shouldBookOnIssue ? 'consequence_email_book' : 'consequence_email', { email: customerEmail })
         : null
       : t(shouldBookOnIssue ? 'consequence_manual_book' : 'consequence_manual')
+  // createsInvoice: the number it gets, as the Nummer row states it.
+  const createNumber = numbering?.continuation?.number ?? numbering?.preview ?? null
+  // Convention 10, the whole outcome up front: created with its number, then
+  // where it goes, then what books. Where nothing books at the send, the
+  // editor's sentence for kontantmetoden or a deferred booking.
+  const consequence =
+    sendConsequence && createsOnConfirm
+      ? [
+          createNumber ? t('consequence_create', { number: createNumber }) : t('consequence_create_next'),
+          sendConsequence,
+          ...(shouldBookOnIssue
+            ? []
+            : [tShell(companySettings?.accounting_method === 'cash' ? 'confirm_voucher_cash' : 'confirm_voucher_deferred')]),
+        ].join(' ')
+      : sendConsequence
 
   const labelClass = 'text-[12px] font-medium leading-4 text-muted-foreground'
   const recipientRowClass = 'grid min-h-9 grid-cols-[7rem_minmax(0,1fr)_auto] items-center gap-x-4 border-b-hairline py-1.5'
+  const emailTextRowClass = 'grid min-h-9 grid-cols-[7rem_minmax(0,1fr)] items-baseline gap-x-4 border-b-hairline py-2'
+  // The Nummer row of a confirm that creates: the number, or where the series
+  // continues, as the editor's confirm and the finalize dialog state it.
+  const numberRow = createsOnConfirm ? (
+    <div className={recipientRowClass}>
+      <dt className="text-muted-foreground">{tShell('confirm_row_number')}</dt>
+      <dd className="col-span-2 min-w-0 tabular-nums">
+        {numbering?.continuation
+          ? tShell('confirm_number_continues', {
+              number: numbering.continuation.number,
+              highest: numbering.continuation.highest,
+            })
+          : numbering?.preview
+            ? tShell('confirm_number_locks', { number: numbering.preview })
+            : tShell('confirm_number_next')}
+      </dd>
+    </div>
+  ) : null
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -730,94 +1020,118 @@ export default function SendInvoiceDialog({
             )}
             {!isSandbox && !canEmail && mode === 'email' && (
               <AttnLine tone="info">
-                E-postutskick kräver ett abonnemang.{' '}
+                Månadens mejl som ingår utan abonnemang är skickade.{' '}
                 <a href="/settings/billing" className="font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60">
                   Uppgradera
                 </a>{' '}
                 eller använd &laquo;Markera som skickad&raquo;.
               </AttnLine>
             )}
-            {foreignPayee && !cashAccountsLoading && (
-              <AttnLine>
-                <p>
-                  {tPay(foreignPayee.options.length > 0 ? 'foreign_missing' : 'foreign_missing_no_iban', {
-                    currency: foreignPayee.currency,
-                  })}
-                </p>
-                {foreignPayee.options.length > 0 ? (
-                  isCompanyAdmin ? (
-                    <div className="mt-1 flex flex-col items-start gap-1">
-                      {foreignPayee.options.map((option) => (
-                        <button
-                          key={option.id}
-                          type="button"
-                          disabled={choosingPayee || isSubmitting}
-                          onClick={() => void choosePayee(option)}
-                          className="text-left font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60 disabled:opacity-50"
-                          data-ph-mask=""
-                        >
-                          {tPay('foreign_use_account', {
-                            account: option.label,
-                            printed: option.printed,
-                            currency: foreignPayee.currency,
-                          })}
-                        </button>
-                      ))}
-                    </div>
-                  ) : (
-                    // A member may pick an account for this invoice alone,
-                    // which the editor saves with the draft.
-                    <Link
-                      href={`/invoices/${invoice.id}/edit`}
-                      className="mt-1 inline-block font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60"
-                    >
-                      {t('foreign_payee_choose_in_editor')}
-                    </Link>
-                  )
-                ) : isCompanyAdmin ? (
+            {(payeeGap || payeeRefused) && (
+              !isCompanyAdmin && foreignPayee && cashAccountsLoading ? null
+              : !isCompanyAdmin && foreignPayee && foreignPayee.options.length > 0 ? (
+                <AttnLine>
+                  <p>{tPay('foreign_missing', { currency: foreignPayee.currency })}</p>
+                  {/* A member may pick an account for this invoice alone,
+                      which the editor saves with the draft. */}
                   <Link
-                    href="/settings/invoicing"
+                    href={`/invoices/${invoice.id}/edit`}
                     className="mt-1 inline-block font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60"
                   >
-                    {tPay('foreign_open_settings')}
+                    {t('foreign_payee_choose_in_editor')}
                   </Link>
-                ) : (
-                  <p className="text-muted-foreground">{tPay('ask_admin')}</p>
-                )}
-              </AttnLine>
+                </AttnLine>
+              ) : (
+                <InvoicePaymentDetailsPanel
+                  currency={invoice.currency}
+                  canEditCompany={isCompanyAdmin}
+                  formOpen={payeeRefused}
+                  onSaved={handlePayeeSaved}
+                />
+              )
+            )}
+
+            {/* A confirm that creates names the number first; by hand it is
+                the only row. data-ph-mask: the number is user data. */}
+            {mode !== 'email' && numberRow && (
+              <dl className="border-t-hairline text-[13px]" data-ph-mask="">
+                {numberRow}
+              </dl>
             )}
 
             {/* Who gets it: the customer, then the fixed copies from the
                 settings and the customer card. Convention 7: why they are
-                fixed lives behind the "?". */}
+                fixed lives behind the "?". Under them what the email says,
+                editable for this send as on the editor's Mejl tab. */}
             {mode === 'email' && (
-              <dl className="border-t-hairline text-[13px]" data-ph-mask="">
-                <div className={recipientRowClass}>
-                  <dt className="text-muted-foreground">{t('recipient_to_label')}</dt>
-                  {/* break-all, not truncate: the whole address shows before the send. */}
-                  <dd className="min-w-0 break-all">{customerEmail}</dd>
-                  <dd>
-                    <HelpPopover>
-                      <p>{t('recipient_help_fixed')}</p>
-                      {canCustomizeRecipients && <p className="mt-2">{t('recipient_help_additional')}</p>}
-                    </HelpPopover>
-                  </dd>
-                </div>
-                <div className={recipientRowClass}>
-                  <dt className="text-muted-foreground">{t('recipient_fixed_cc_label')}</dt>
-                  <dd className="col-span-2 min-w-0">
-                    {fixedRecipients.cc.length > 0 ? fixedRecipients.cc.join(', ') : t('recipient_none')}
-                  </dd>
-                </div>
-                {canCustomizeRecipients && (
+              <div className="text-[13px]" data-ph-mask="">
+                <dl className="border-t-hairline">
+                  {numberRow}
                   <div className={recipientRowClass}>
-                    <dt className="text-muted-foreground">{t('recipient_fixed_bcc_label')}</dt>
-                    <dd className="col-span-2 min-w-0">
-                      {fixedRecipients.bcc.length > 0 ? fixedRecipients.bcc.join(', ') : t('recipient_none')}
+                    <dt className="text-muted-foreground">{t('recipient_to_label')}</dt>
+                    {/* break-all, not truncate: the whole address shows before the send. */}
+                    <dd className="min-w-0 break-all">{customerEmail}</dd>
+                    <dd>
+                      <HelpPopover>
+                        <p>{t('recipient_help_fixed')}</p>
+                        {canCustomizeRecipients && <p className="mt-2">{t('recipient_help_additional')}</p>}
+                      </HelpPopover>
                     </dd>
                   </div>
+                  <div className={recipientRowClass}>
+                    <dt className="text-muted-foreground">{t('recipient_fixed_cc_label')}</dt>
+                    <dd className="col-span-2 min-w-0">
+                      {fixedRecipients.cc.length > 0 ? fixedRecipients.cc.join(', ') : t('recipient_none')}
+                    </dd>
+                  </div>
+                  {canCustomizeRecipients && (
+                    <div className={recipientRowClass}>
+                      <dt className="text-muted-foreground">{t('recipient_fixed_bcc_label')}</dt>
+                      <dd className="col-span-2 min-w-0">
+                        {fixedRecipients.bcc.length > 0 ? fixedRecipients.bcc.join(', ') : t('recipient_none')}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+                {emailText ? (
+                  <EmailTextRows
+                    subject={emailText.subject}
+                    message={emailText.message}
+                    editable={emailText.editable}
+                    override={emailOverride}
+                    onOverrideChange={setEmailOverride}
+                    rowClassName={emailTextRowClass}
+                    labelClassName="text-muted-foreground"
+                    disabled={isSubmitting}
+                  />
+                ) : emailTextFailed ? (
+                  <p className="pt-2 text-[12px] leading-4 text-muted-foreground">{t('email_text_failed')}</p>
+                ) : (
+                  <div className={emailTextRowClass} aria-busy="true">
+                    <Skeleton className="h-4 w-12" />
+                    <Skeleton className="h-4 w-2/3" />
+                  </div>
                 )}
-              </dl>
+              </div>
+            )}
+
+            {/* A recipient domain that takes no mail (DNS): said here, under
+                who gets it; the send still goes. data-ph-mask: the domain
+                is the customer's. */}
+            {noMailDomains.length > 0 && (
+              <AttnLine
+                action={
+                  invoice.customer?.id
+                    ? { label: t('recipient_domain_open_customer'), href: `/customers/${invoice.customer.id}` }
+                    : undefined
+                }
+              >
+                <span data-ph-mask="">
+                  {noMailDomains.length === 1
+                    ? t('recipient_domain_no_mail', { domain: noMailDomains[0] })
+                    : t('recipient_domains_no_mail', { domains: noMailDomains.join(', ') })}
+                </span>
+              </AttnLine>
             )}
 
             {showAttachments && (
@@ -894,8 +1208,18 @@ export default function SendInvoiceDialog({
                 )}
               </section>
             )}
-            {!showJournalPreview && explainText && (
+            {/* A confirm that creates says it in its consequence, in the
+                editor's sentence (convention 10), so not here as well. */}
+            {!showJournalPreview && explainText && !createsOnConfirm && (
               <p className="text-[13px] text-muted-foreground">{explainText}</p>
+            )}
+            {showJournalPreview && opensYear && (
+              <p className="text-[13px] text-muted-foreground">
+                {t('explain_opens_fiscal_year', { from: opensYear.start, to: opensYear.end })}
+              </p>
+            )}
+            {showJournalPreview && booksBeforePayment && (
+              <p className="text-[13px] text-muted-foreground">{t('explain_eu_sale_cash')}</p>
             )}
 
             <InvoicePartiesNotice
@@ -957,11 +1281,19 @@ export default function SendInvoiceDialog({
                 </Button>
                 {(moreOpen || !!recipientError) && (
                   <div id="send-invoice-more-options" className="space-y-3">
+                    {/* Own names, an email type and no autofill on each: a
+                        browser that fills one address field from a saved
+                        suggestion fills every field it takes for email, and a
+                        Bcc address must never show up as a visible copy. */}
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <Label htmlFor="invoice-additional-cc">{t('recipient_additional_cc_label')}</Label>
                         <Input
                           id="invoice-additional-cc"
+                          name="invoice_additional_cc"
+                          type="email"
+                          multiple
+                          autoComplete="off"
                           value={additionalCcText}
                           onChange={(event) => setAdditionalCcText(event.target.value)}
                           placeholder={t('recipient_additional_placeholder')}
@@ -972,6 +1304,10 @@ export default function SendInvoiceDialog({
                         <Label htmlFor="invoice-additional-bcc">{t('recipient_additional_bcc_label')}</Label>
                         <Input
                           id="invoice-additional-bcc"
+                          name="invoice_additional_bcc"
+                          type="email"
+                          multiple
+                          autoComplete="off"
                           value={additionalBccText}
                           onChange={(event) => setAdditionalBccText(event.target.value)}
                           placeholder={t('recipient_additional_placeholder')}
@@ -995,6 +1331,17 @@ export default function SendInvoiceDialog({
           {footerError ? (
             <DialogConsequence role="alert" className="text-destructive">
               {footerError.title && <span className="font-medium">{footerError.title}.</span>} {footerError.message}
+              {footerError.fix && (
+                <>
+                  {' '}
+                  <Link
+                    href={footerError.fix.href}
+                    className="font-medium text-strong underline decoration-foreground/25 underline-offset-[3px] hover:decoration-foreground/60"
+                  >
+                    {footerError.fix.label}
+                  </Link>
+                </>
+              )}
             </DialogConsequence>
           ) : (
             consequence && (
@@ -1018,15 +1365,17 @@ export default function SendInvoiceDialog({
               !isInitialized ||
               (editable && (!isBalanced || hasOrphanAmounts)) ||
               (mode === 'email' && (isSandbox || !canEmail || !!recipientError || attachmentsBusy)) ||
-              !!foreignPayee ||
+              payeeGap ||
+              payeeRefused ||
               partiesRefused ||
-              (needsSwedishVatAcknowledgement && !swedishVatAcknowledged)
+              (needsSwedishVatAcknowledgement && !swedishVatAcknowledged) ||
+              (createsOnConfirm && (numbering === null || createRefusal !== null))
             }
             title={
               mode === 'email' && isSandbox
                 ? 'E-postutskick är avstängt i sandlådan'
                 : mode === 'email' && !canEmail
-                  ? 'E-postutskick kräver ett abonnemang'
+                  ? 'Månadens mejl som ingår utan abonnemang är skickade'
                   : undefined
             }
           >

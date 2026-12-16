@@ -3,10 +3,15 @@ import { withRouteContext } from '@/lib/api/with-route-context'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { UpdateRecurringScheduleSchema } from '@/lib/api/schemas'
 import { periodPlaceholderProblem } from '@/lib/invoices/recurring-placeholders'
+import { accrualPeriodProblem } from '@/lib/invoices/recurring-accrual'
 import { applyRecurringScheduleUpdate } from '@/lib/invoices/apply-recurring-schedule-update'
 import {
+  DRAFT_LINE_NEEDS_PERIOD_MESSAGE,
   RECURRING_ARTICLE_INVALID_MESSAGE,
+  draftLineNeedsPeriod,
   findForeignRecurringArticleIds,
+  splitScheduleLines,
+  withTemplateItems,
 } from '@/lib/invoices/recurring-schedule-items'
 import {
   computeInitialRunDate,
@@ -14,7 +19,7 @@ import {
   rollNextRunDateForward,
   getStockholmDateHour,
 } from '@/lib/invoices/recurring-schedule-service'
-import { runDateMatchesDayOfMonth } from '@/lib/invoices/recurring-run-date'
+import { runDateAfterEnd, runDateMatchesDayOfMonth } from '@/lib/invoices/recurring-run-date'
 
 export const GET = withRouteContext(
   'recurring_invoice.get',
@@ -35,7 +40,7 @@ export const GET = withRouteContext(
         { status: 404 },
       )
     }
-    return NextResponse.json({ data })
+    return NextResponse.json({ data: withTemplateItems(data) })
   },
 )
 
@@ -119,6 +124,10 @@ export const PATCH = withRouteContext(
       }
     }
 
+    // The stored status, run date and end date, when this request read them:
+    // the end-date rule below needs them.
+    let stored: { status: string; next_run_date: string; end_date: string | null } | null = null
+
     // Recompute next_run_date when either the schedule is being reactivated
     // (from a stale date) or its day-of-month actually changed via an edit,
     // unless the caller re-phases the schedule with an explicit date.
@@ -129,7 +138,7 @@ export const PATCH = withRouteContext(
     ) {
       const { data: existing } = await supabase
         .from('recurring_invoice_schedules')
-        .select('next_run_date, day_of_month, interval_months')
+        .select('next_run_date, day_of_month, interval_months, status, end_date')
         .eq('id', id)
         .eq('company_id', companyId)
         .single()
@@ -140,6 +149,7 @@ export const PATCH = withRouteContext(
           { status: 404 },
         )
       }
+      stored = existing
 
       const reactivating = input.status === 'active'
       const dayChanged =
@@ -210,13 +220,48 @@ export const PATCH = withRouteContext(
       }
     }
 
-    // Period placeholders ({periodstart} ...) need a period_start in effect
-    // after this update. A partial update may only touch notes, so merge
-    // with the stored row before deciding.
+    // An active schedule runs up to its end date and no further: a change
+    // that leaves it active with its next run past the end (a new end date, a
+    // reactivation, a moved run date) is refused, as the machine doors refuse
+    // it (recurring-schedule-actions.ts).
+    if (!stored && input.end_date !== undefined) {
+      const { data } = await supabase
+        .from('recurring_invoice_schedules')
+        .select('status, next_run_date, end_date')
+        .eq('id', id)
+        .eq('company_id', companyId)
+        .maybeSingle()
+      if (!data) {
+        return NextResponse.json(
+          { error: 'Schedule not found', type: 'not_found' },
+          { status: 404 },
+        )
+      }
+      stored = data
+    }
+    if (stored) {
+      const status = input.status ?? stored.status
+      const nextRunDate = (updateRow.next_run_date as string | undefined) ?? stored.next_run_date
+      const endDate = input.end_date !== undefined ? input.end_date : stored.end_date
+      if (status === 'active' && runDateAfterEnd(nextRunDate, endDate)) {
+        return NextResponse.json(
+          {
+            error: 'end_date cannot be before the next run date of an active schedule: pick a later end date, remove it, or pause the schedule',
+            type: 'validation_error',
+          },
+          { status: 400 },
+        )
+      }
+    }
+
+    // Period placeholders ({periodstart} ...) and lines with
+    // accrue_to_period need a period_start in effect after this update. A
+    // partial update may only touch notes, so merge with the stored row
+    // before deciding.
     if (items !== undefined || input.notes !== undefined || input.period_start !== undefined) {
       const { data: stored } = await supabase
         .from('recurring_invoice_schedules')
-        .select('notes, period_start, items:recurring_invoice_schedule_items(description)')
+        .select('notes, period_start, items:recurring_invoice_schedule_items(*)')
         .eq('id', id)
         .eq('company_id', companyId)
         .maybeSingle()
@@ -226,12 +271,24 @@ export const PATCH = withRouteContext(
           { status: 404 },
         )
       }
-      const storedItems = (stored.items as Array<{ description: string }> | null) ?? []
-      const problem = periodPlaceholderProblem({
-        notes: input.notes !== undefined ? input.notes : stored.notes,
-        itemDescriptions: (items ?? storedItems).map((item) => item.description),
-        periodStart: input.period_start !== undefined ? input.period_start : stored.period_start,
-      })
+      const storedItems = stored.items as Array<{ description: string; accrue_to_period?: boolean }> | null
+      const { template, oneOff } = splitScheduleLines(storedItems)
+      const effectiveItems = [...(items ?? template), ...oneOff]
+      const periodStart = input.period_start !== undefined ? input.period_start : stored.period_start
+      let problem =
+        periodPlaceholderProblem({
+          notes: input.notes !== undefined ? input.notes : stored.notes,
+          itemDescriptions: effectiveItems.map((item) => item.description),
+          periodStart,
+        }) ?? accrualPeriodProblem({ items: effectiveItems, periodStart })
+      if (!problem && stored.period_start && !periodStart) {
+        const draftLine = await draftLineNeedsPeriod(supabase, companyId, storedItems)
+        if (draftLine.error) {
+          log.error('failed to read the drafts of the schedule', draftLine.error)
+          return errorResponse(draftLine.error, log, { requestId })
+        }
+        if (draftLine.needed) problem = DRAFT_LINE_NEEDS_PERIOD_MESSAGE
+      }
       if (problem) {
         return NextResponse.json(
           {
@@ -326,7 +383,7 @@ export const PATCH = withRouteContext(
       .eq('company_id', companyId)
       .single()
 
-    return NextResponse.json({ data: complete })
+    return NextResponse.json({ data: complete ? withTemplateItems(complete) : complete })
   },
   { requireWrite: true },
 )

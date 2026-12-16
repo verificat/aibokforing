@@ -20,6 +20,7 @@ vi.mock('@/lib/pending-operations/filed-vat-note', () => ({
 }))
 
 import { stageOperation } from '../stage'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const NOTE =
   'Momsdeklarationen för 2026-Q3 är redan inlämnad (2026-11-11), och rättelsen ändrar underlaget för den. ' +
@@ -50,7 +51,7 @@ const strikeLines = defineOperation({
     title: 'Test',
     stage: {
       pendingType: 'correct_entry_lines_inline',
-      title: () => 'Rättelse av rader i verifikat',
+      title: () => stagedTitle('correct_entry_lines_inline')`Rättelse av rader i verifikat`,
       extras: () => ({ complianceNote: 'Verifikatet är kopplat till en banktransaktion.' }),
     },
   },
@@ -72,6 +73,14 @@ beforeEach(() => {
   note.text = null
   note.asked.length = 0
   run.mockResolvedValue({ ok: true, dryRun: true, preview: PREVIEW })
+})
+
+describe('stageOperation: the dry run a person approves', () => {
+  it('says so to the operation, which may preview what only the approval does', async () => {
+    const { ctx: c } = ctx()
+    await stageOperation(strikeLines, c, { journal_entry_id: 'e-1' }, ACTOR, { dryRun: true })
+    expect(run).toHaveBeenCalledWith(expect.objectContaining({ forApproval: true, companyId: 'company-1' }), { journal_entry_id: 'e-1' }, { dryRun: true })
+  })
 })
 
 describe('stageOperation: a proposal that changes a filed momsdeklaration', () => {

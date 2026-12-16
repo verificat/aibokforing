@@ -27,6 +27,10 @@ import { operationNumberOf } from '@/lib/pending-operations/operation-number'
 import { foldReason } from '@/lib/pending-operations/reason-fold'
 import { resolveWalkKey, walkKeyLegend, type WalkLegendAction } from '@/lib/pending-operations/review-walk-keys'
 import { SECOND_PRESS_IDLE, SECOND_PRESS_WINDOW_MS, pressSecond, type SecondPressState } from '@/lib/pending-operations/second-press'
+import { approvalLine } from '@/lib/pending-operations/approver'
+import { HANDLED_ELSEWHERE_TEXT } from '@/lib/pending-operations/handled-elsewhere'
+import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
+import { useAttribution } from '@/lib/attribution/use-attribution'
 import type { PendingOperation, PendingOperationRejectionCategory } from '@/types'
 import { OperationPreview, useComplianceWarningText } from './OperationPreview'
 import { ProposalDocument } from './ProposalDocument'
@@ -51,6 +55,7 @@ import {
 } from './review-model'
 import { useRowsUnderlag } from './use-rows-underlag'
 import { REJECTION_CATEGORY_LABELS, rejectionCategoryLabel } from './vocabulary'
+import { useProposalTitle } from './proposal-title'
 
 const SECTION_TITLE_CLASS = 'text-[15px] font-medium text-strong'
 const SLOT_LABEL_CLASS = 'mb-1 text-xs font-medium text-muted-foreground'
@@ -68,16 +73,17 @@ export function ReviewAmount({ op, className }: { op: PendingOperation; classNam
   )
 }
 
-/** The risk chip, an exception only: low risk is the normal case and says nothing. */
-export function ReviewRisk({ op, quiet = false }: { op: PendingOperation; quiet?: boolean }) {
+/**
+ * The one chip of what approving does, an exception only: "Kan inte ångras"
+ * on a proposal that cannot be taken back (cannotBeUndone). Every other
+ * proposal says what it does in its sentence, never in a risk word (convention 5).
+ */
+export function ReviewFinalChip({ op }: { op: PendingOperation }) {
   const t = useTranslations('pending')
-  if (op.risk_level === 'low') return null
-  // In a list only high risk is marked: medium is the common case there, and
-  // a word on most rows says nothing (convention 5).
-  if (quiet && op.risk_level !== 'high') return null
+  if (!cannotBeUndone(op.operation_type, op.risk_level)) return null
   return (
-    <Badge variant={op.risk_level === 'high' ? 'destructive' : 'outline'} className="shrink-0 font-normal">
-      {op.risk_level === 'high' ? t('badge_high_risk') : t('badge_medium_risk')}
+    <Badge variant="warning" className="shrink-0 font-normal">
+      {t('badge_cannot_be_undone')}
     </Badge>
   )
 }
@@ -311,6 +317,7 @@ export function ReviewUnderlag({
  */
 export function ReviewProposal({ op }: { op: PendingOperation }) {
   const t = useTranslations('pending')
+  const proposalTitle = useProposalTitle()
   const posts = stagedPostingLines(op.preview_data).length > 0
   const { reason, note } = reviewReason(op)
   const missing = missingFields(op).map((label) => factLabelText(label, t))
@@ -323,7 +330,7 @@ export function ReviewProposal({ op }: { op: PendingOperation }) {
       <h3 className={SECTION_TITLE_CLASS}>{t(posts ? 'review_posts_heading' : 'review_proposal_heading')}</h3>
       <div className="mt-2">
         <MissingLabelsContext.Provider value={new Set(missing)}>
-          <ReviewTitleContext.Provider value={op.title}>
+          <ReviewTitleContext.Provider value={proposalTitle(op)}>
             <OperationPreview op={op} detail template />
           </ReviewTitleContext.Provider>
         </MissingLabelsContext.Provider>
@@ -397,7 +404,8 @@ export function ReviewAttention({ op }: { op: PendingOperation }) {
 
 /**
  * Who did what, closed until asked for: when the proposal was staged and by
- * whom, the instructions the agent retrieved, and how it was resolved.
+ * whom, the instructions the agent retrieved, and how it was resolved and by
+ * whom.
  * `origin` is the page's attribution line ("Föreslaget av Claude åt Jonas
  * Ek"), `retrieved` its instruction names; `trailing` a quiet link that
  * belongs with the trail (the conversation the proposal came from).
@@ -415,9 +423,25 @@ export function ReviewHistory({
 }) {
   const t = useTranslations('pending')
   const locale = useLocale()
+  const { words, personName } = useAttribution()
   const [open, setOpen] = useState(false)
   const events = reviewHistory(op)
   const when = (at: string | null) => (at ? formatDateLong(at, locale) : null)
+  // Who approved: the person, or the agent and the person it acted for,
+  // never the person alone for an agent's approval (approver.ts).
+  const approved = (by: Extract<HistoryEvent, { kind: 'approved' }>['by']): string => {
+    const approval = approvalLine(by, personName, words)
+    switch (approval.key) {
+      case 'approved':
+        return t('badge_approved')
+      case 'approved_by_rule':
+        return t('review_history_approved_by_rule')
+      case 'approved_by':
+        return t('review_history_approved_by', { who: approval.who })
+      case 'approved_in_view':
+        return t('review_history_approved_in_view', { who: approval.who, client: approval.client })
+    }
+  }
   const line = (event: HistoryEvent): { text: string; sub: string | null } | null => {
     switch (event.kind) {
       case 'staged':
@@ -425,7 +449,7 @@ export function ReviewHistory({
       case 'instructions':
         return retrieved ? { text: t('skills_retrieved', { skills: retrieved }), sub: null } : null
       case 'approved':
-        return { text: t('badge_approved'), sub: when(event.at) }
+        return { text: approved(event.by), sub: when(event.at) }
       case 'rejected':
         return {
           text: [
@@ -439,7 +463,10 @@ export function ReviewHistory({
       case 'expired':
         return { text: t('badge_auto_expired'), sub: when(event.at) }
       case 'handled_elsewhere':
-        return { text: t('badge_handled_elsewhere'), sub: when(event.at) }
+        return {
+          text: t(HANDLED_ELSEWHERE_TEXT[event.reason].badge),
+          sub: when(event.at),
+        }
       case 'closed_by_refusal':
         return { text: t('closed_by_refusal_detail', { reason: event.reason }), sub: when(event.at) }
       case 'failed_partial':
@@ -545,14 +572,15 @@ export function useSecondPress(resetKey: string | null) {
 }
 
 /**
- * The primary of a proposal that cannot be undone, behind the second press:
- * the first press arms it and it names what it cannot undo; the second press
- * approves. Any other proposal's primary is returned as it is.
+ * The primary of a proposal that cannot be taken back (cannotBeUndone), behind
+ * the second press: the first press arms it and it names what it cannot undo;
+ * the second press approves. Any other proposal's primary, a booking included,
+ * is returned as it is: one press.
  */
 export function useIrreversiblePrimary(op: PendingOperation | null, primary: ReviewPrimary | null) {
   const t = useTranslations('pending')
   const { armed, press } = useSecondPress(op?.id ?? null)
-  if (!op || !primary || op.risk_level !== 'high') return { primary, armed: false }
+  if (!op || !primary || !cannotBeUndone(op.operation_type, op.risk_level)) return { primary, armed: false }
   return {
     armed,
     primary: {
@@ -732,9 +760,28 @@ export function ReviewRejectChips({
 /* ------------------------------------------------------------------ drawer */
 
 /**
- * The template inside the Rutin drawer: one column. The proposal comes
- * before the underlag here (the file is tall, and what posts must be read
- * without scrolling past it); the full page sets them side by side.
+ * Whether the drawer sets the proposal's underlag beside it: the
+ * proposal rests on one (a file, the bank row it acts on, the rows of a
+ * batch). The page that holds the drawer widens it for these
+ * (REVIEW_DRAWER_WIDE_CLASS), and the body lays them out as the full page
+ * does once it is wide enough.
+ */
+export function drawerSetsUnderlagBeside(op: PendingOperation): boolean {
+  return underlagOf(op) !== null
+}
+
+/** The drawer's width: 640px, wide enough for the underlag beside the proposal where it has one. */
+export const REVIEW_DRAWER_CLASS = 'w-[640px]'
+export const REVIEW_DRAWER_WIDE_CLASS = 'w-[1120px]'
+
+/**
+ * The template inside the Rutin drawer. A proposal that rests on an underlag
+ * has it in a fixed column beside the proposal, on the left and sticky while
+ * the proposal scrolls, as on the full page; the slot then keeps its place
+ * and says when there is none. Where the drawer is narrow (a phone), and for
+ * a proposal with no underlag, one column: the proposal comes before the
+ * underlag (the file is tall, and what posts must be read without scrolling
+ * past it).
  */
 export function ProposalReviewDrawerBody({
   op,
@@ -754,20 +801,36 @@ export function ProposalReviewDrawerBody({
   historyTrailing?: ReactNode
 }) {
   const amount = headlineAmount(op)
+  const history = <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
   return (
-    <div className="space-y-5">
+    <div className="@container space-y-5">
       {banner}
-      {(amount || op.risk_level !== 'low') && (
+      {(amount || cannotBeUndone(op.operation_type, op.risk_level)) && (
         <div className="flex items-center gap-3">
           <ReviewAmount op={op} className="min-w-0 flex-1" />
-          <ReviewRisk op={op} />
+          <ReviewFinalChip op={op} />
         </div>
       )}
       <ReviewAttention op={op} />
-      <ReviewProposal op={op} />
-      <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
-      {outcome}
-      <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
+      {drawerSetsUnderlagBeside(op) ? (
+        <div className={WALK_COLUMNS_CLASS}>
+          <div className="order-last min-w-0 @[700px]:sticky @[700px]:top-0 @[700px]:order-none">
+            <ReviewUnderlag op={op} viewerClassName="h-[56vh] @[700px]:h-[min(62vh,640px)]" slot />
+          </div>
+          <div className="min-w-0 space-y-5">
+            <ReviewProposal op={op} />
+            {outcome}
+            {history}
+          </div>
+        </div>
+      ) : (
+        <>
+          <ReviewProposal op={op} />
+          <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
+          {outcome}
+          {history}
+        </>
+      )}
     </div>
   )
 }
@@ -791,7 +854,7 @@ export function ReviewWalkLoading() {
             <Skeleton key={i} className="h-[22px] w-full rounded-sm" />
           ))}
         </div>
-        <div className="space-y-5">
+        <div className="flex min-w-0 flex-col gap-5 max-md:pb-52 md:min-h-[calc(100dvh-7.25rem)]">
           <div>
             <div className="flex items-start gap-6 md:min-h-[4.75rem]">
               <div className="flex-1 space-y-2">
@@ -812,6 +875,14 @@ export function ReviewWalkLoading() {
                 ))}
               </div>
             </div>
+          </div>
+          {/* The step's bar, so the assistant button does not move when it mounts. */}
+          <div
+            {...PAGE_BOTTOM_BAR_PROPS}
+            className="z-10 mt-auto flex items-center gap-2 border-t-hairline bg-background py-3 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--bottom-nav-h)] max-md:px-4 md:sticky md:bottom-0 md:-mb-8"
+          >
+            <Skeleton className="h-7 w-40 rounded-md" />
+            <Skeleton className="ml-auto h-7 w-40 rounded-md" />
           </div>
         </div>
       </div>
@@ -921,6 +992,7 @@ export function ReviewWalk({
 }) {
   const t = useTranslations('pending')
   const tHem = useTranslations('hem')
+  const proposalTitle = useProposalTitle()
   const router = useRouter()
   const { canWrite } = useViewerLock()
   const titleRef = useRef<HTMLHeadingElement>(null)
@@ -1020,8 +1092,8 @@ export function ReviewWalk({
       {/* Says which proposal is on screen when it changes (an approval moves on by itself). */}
       <p className="sr-only" role="status" aria-live="polite" data-ph-mask="">
         {number === null
-          ? t('review_live_position', { index: position.index + 1, count: position.count, title: op.title })
-          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: op.title })}
+          ? t('review_live_position', { index: position.index + 1, count: position.count, title: proposalTitle(op) })
+          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: proposalTitle(op) })}
       </p>
 
       {/* The queue: where you are and what comes next. Beside the step on a
@@ -1049,8 +1121,8 @@ export function ReviewWalk({
                   ref={on ? currentRef : undefined}
                   type="button"
                   aria-current={on ? 'step' : undefined}
-                  aria-label={[proposalNumberLabel(item, t), item.title, mark].filter(Boolean).join(', ')}
-                  title={item.title}
+                  aria-label={[proposalNumberLabel(item, t), proposalTitle(item), mark].filter(Boolean).join(', ')}
+                  title={proposalTitle(item)}
                   onClick={() => onStep(item.id)}
                   className={cn(
                     '-mx-2 flex min-h-[30px] w-[calc(100%+1rem)] items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70',
@@ -1059,7 +1131,7 @@ export function ReviewWalk({
                 >
                   <ProposalNumber op={item} className="text-xs" />
                   <span className="min-w-0 flex-1 truncate" data-ph-mask="">
-                    {queueName(item.title)}
+                    {queueName(proposalTitle(item))}
                   </span>
                   {mark ? (
                     <span className="shrink-0 text-xs font-normal text-attn" data-refused="">
@@ -1086,10 +1158,10 @@ export function ReviewWalk({
                 ref={titleRef}
                 tabIndex={-1}
                 className="break-words text-xl text-strong outline-none md:line-clamp-2"
-                title={op.title}
+                title={proposalTitle(op)}
                 data-ph-mask=""
               >
-                {op.title}
+                {proposalTitle(op)}
               </h2>
               <p className="mt-0.5 break-words text-[13px] text-muted-foreground md:truncate" title={kicker} data-ph-mask="">
                 {kicker}
@@ -1097,7 +1169,7 @@ export function ReviewWalk({
             </div>
             <div className="flex shrink-0 flex-col items-end gap-1 max-sm:flex-row max-sm:items-center max-sm:gap-3">
               <ReviewAmount op={op} />
-              <ReviewRisk op={op} />
+              <ReviewFinalChip op={op} />
             </div>
           </div>
           {/* One muted line, its place kept from md up: the run of approvals

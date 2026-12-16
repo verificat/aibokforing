@@ -3,6 +3,7 @@ import {
   ArchiveBoxIcon,
   ArrowPathIcon,
   ArrowTrendingUpIcon,
+  ArrowDownTrayIcon,
   ArrowUpTrayIcon,
   ArrowsRightLeftIcon,
   BanknotesIcon,
@@ -42,6 +43,7 @@ import {
   QueueListIcon,
   ReceiptRefundIcon,
   RectangleGroupIcon,
+  ShoppingBagIcon,
   ShoppingCartIcon,
   SparklesIcon,
   TableCellsIcon,
@@ -233,13 +235,20 @@ export const NAV_V3_AREAS: NavV3Area[] = [
     labelKey: 'v2_purchases',
     icon: ShoppingCartIcon,
     rail: 1,
-    create: [{ href: '/supplier-invoices/new', module: 'supplier-invoices', labelKey: 'v3_create_supplier_invoice' }],
+    // The list opens its registration dialog on ?new=1; /supplier-invoices/new only redirects there.
+    create: [{ href: '/supplier-invoices?new=1', module: 'supplier-invoices', labelKey: 'v3_create_supplier_invoice' }],
     groups: [
       {
         items: [
+          // Alla inköp: every purchase in the books, whichever way it was
+          // booked; the area lands here, its first row.
+          { href: '/purchases', module: 'ledger', labelKey: 'all_purchases', icon: ShoppingBagIcon },
           { href: '/supplier-invoices', module: 'supplier-invoices', labelKey: 'supplier_invoices', icon: WalletIcon },
           { href: '/payments', module: 'payments', labelKey: 'v2_payments', icon: CreditCardIcon },
           { href: '/suppliers', module: 'supplier-invoices', labelKey: 'suppliers', icon: TruckIcon },
+          // Kortköp: card and spend platform expenses (Pleo and the like via
+          // Accounted Connect), shown once a platform is connected.
+          { href: '/kortkop', module: 'spend', labelKey: 'spend_items', icon: CreditCardIcon, requiresSpend: true, betaBadge: true },
           { href: '/expenses', module: 'expenses', labelKey: 'expenses', icon: ReceiptRefundIcon, requiresExpenses: true },
           { href: '/mileage', module: 'expenses', labelKey: 'mileage', icon: MapIcon, requiresMileage: true },
         ],
@@ -298,6 +307,7 @@ export const NAV_V3_AREAS: NavV3Area[] = [
             match: ['/reports/ink2-declaration', '/reports/ne-declaration', '/reports/ink3-declaration'],
           },
           { href: '/import', module: 'import', labelKey: 'v3_import', icon: ArrowUpTrayIcon },
+          { href: '/export', module: 'import', labelKey: 'v3_export', icon: ArrowDownTrayIcon },
         ],
       },
     ],
@@ -334,10 +344,13 @@ export const NAV_V3_AREAS: NavV3Area[] = [
     groups: [
       {
         items: [
+          // Nyckeltal first, so the area opens on the company's overview
+          // (result, cash, what is owed both ways, VAT), each figure linking
+          // to the report it comes from.
+          { href: '/kpi', module: 'ledger', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
           { href: '/reports/resultatrapport', module: 'ledger', labelKey: 'v3_report_result', icon: ChartBarIcon },
           { href: '/reports/balansrapport', module: 'ledger', labelKey: 'v3_report_balance', icon: TableCellsIcon },
           { href: '/reports/huvudbok', module: 'ledger', labelKey: 'v3_report_ledger', icon: BookOpenIcon },
-          { href: '/kpi', module: 'ledger', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
           { href: '/budget', module: 'ledger', labelKey: 'budget', icon: CalculatorIcon },
           { href: '/reports', module: 'ledger', labelKey: 'v3_more_reports', icon: DocumentChartBarIcon },
         ],
@@ -356,6 +369,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
         items: [
           { href: '/salary', module: 'payroll', labelKey: 'v2_salary_runs', icon: BanknotesIcon },
           { href: '/salary/employees', module: 'payroll', labelKey: 'employees', icon: UsersIcon },
+          // The pay-input register: rows a time system's file, the API or an agent sent (lib/salary/pay-inputs.ts).
+          { href: '/salary/pay-inputs', module: 'payroll', labelKey: 'salary_pay_inputs', icon: QueueListIcon },
         ],
       },
     ],
@@ -377,6 +392,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
       {
         items: [
           { href: '/bolaget', module: 'corporate', labelKey: 'v3_overview', icon: BuildingOfficeIcon, requiresBolagetHub: true },
+          // The group map: the companies and who owns them (lib/commitments/group-map.ts), gated like Avtal.
+          { href: '/bolaget/koncern', module: 'corporate', labelKey: 'v3_group', icon: RectangleGroupIcon, requiresCommitments: true },
           { href: '/parties', module: 'parties', labelKey: 'v2_parties', icon: UsersIcon },
         ],
       },

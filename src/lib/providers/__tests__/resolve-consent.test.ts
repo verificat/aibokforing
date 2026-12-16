@@ -21,9 +21,10 @@ import { createServiceClient } from '@/lib/supabase/server';
 import { refreshBrioxToken } from '@/lib/providers/briox/oauth';
 import { refreshFortnoxToken } from '@/lib/providers/fortnox/oauth';
 import { refreshWintToken } from '@/lib/providers/wint/oauth';
+import { wintAppCredential } from '@/lib/providers/wint/client';
 import { resolveConsent } from '../resolve-consent';
 import { FortnoxOAuthError } from '../fortnox/oauth-error';
-import { ProviderCallError } from '../with-provider-call';
+import { ProviderCallError, classifyProviderError, isProviderRefusal } from '../with-provider-call';
 import { currentExecutionBudget, ExecutionBudgetExceeded, withExecutionDeadline } from '@/lib/http/execution-budget';
 import { TimeoutError } from '@/lib/http/fetch-with-timeout';
 import { openConsentToken, sealConsentToken } from '../consent-tokens';
@@ -303,6 +304,27 @@ describe('resolveConsent: Briox token refresh concurrency', () => {
     expect(refreshFortnoxToken).not.toHaveBeenCalled();
   });
 
+  // Seen in production on 2026-12-15: a Visma connection stored without a
+  // refresh token threw a plain object here, which every door answered with
+  // a generic 500 and the page retried, instead of asking for a reconnect.
+  it.each(['visma', 'briox', 'wint'])(
+    'requires reconnection when an expired %s token has no refresh token',
+    async (provider) => {
+      mock.enqueue({ data: [{ ...consentRow, provider }] });
+      mock.enqueue({ data: [{ ...expiredTokens, refresh_token: null }] });
+
+      const err = await resolveConsent('co1', 'c1').catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(ProviderCallError);
+      expect(err).toMatchObject({ code: 'PROVIDER_AUTH_EXPIRED', provider, providerCode: 'refresh_token_missing' });
+      expect(classifyProviderError(err)).toBe('PROVIDER_AUTH_EXPIRED');
+      expect(isProviderRefusal(err)).toBe(true);
+      expect(refreshBrioxToken).not.toHaveBeenCalled();
+      expect(refreshWintToken).not.toHaveBeenCalled();
+      expect(mock.findCall('provider_consent_tokens', 'update')).toBeUndefined();
+    },
+  );
+
   it('preserves definitive failure evidence when credential reconciliation cannot read the row', async () => {
     mock.enqueue({ data: [{ ...consentRow, provider: 'fortnox' }] });
     mock.enqueue({ data: [expiredTokens] });
@@ -360,6 +382,27 @@ describe('resolveConsent: Briox token refresh concurrency', () => {
       access_token: 'wint-new-access',
       refresh_token: 'wint-new-refresh',
     });
+  });
+
+  it('serves a WINT app credential as it is stored: it has no expiry and nothing to refresh', async () => {
+    const wintConsent = { id: 'c3', company_id: 'co1', provider: 'wint', status: 0 };
+    const credential = wintAppCredential('app-user', '0b7f5c1e-2a44-4d0c-9f5e-6d1f0a2b3c4d');
+    mock.enqueue({ data: [wintConsent] }); // consent lookup
+    mock.enqueue({
+      data: [{
+        credential_revision: 'r1',
+        access_token: sealConsentToken(credential),
+        refresh_token: null,
+        token_expires_at: null,
+        provider_company_id: '4711',
+      }],
+    });
+
+    const result = await resolveConsent('co1', 'c3');
+
+    expect(result.accessToken).toBe(credential);
+    expect(result.providerCompanyId).toBe('4711');
+    expect(refreshWintToken).not.toHaveBeenCalled();
   });
 
   it('maps a failed WINT refresh to PROVIDER_AUTH_EXPIRED so callers prompt reconnect', async () => {

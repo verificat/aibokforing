@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
@@ -8,12 +8,15 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { submitOnEnter } from '@/components/ui/dialog-keyboard'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { useToast } from '@/components/ui/use-toast'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import LinkVoucherPicker from '@/components/invoices/LinkVoucherPicker'
 import { RegistrationFirstCard, type RegistrationEntryPreview } from '@/components/supplier-invoices/RegistrationFirstCard'
 import { BankHeldPaymentNotes, useBankHeldPaymentWarnings } from '@/components/payments/BankHeldPaymentNotes'
+import { BankAppQrDisclosure } from '@/components/payments/BankAppQr'
+import type { BankAppQr } from '@/lib/payments/bank-app-qr'
 import { SIGNED_BANK_PAYMENT_WARNING } from '@/lib/payments/orders/bank-held-codes'
 import { PaymentPreviewLinesCard, usePaymentPreviewEditor } from '@/components/bookkeeping/PaymentPreviewLinesCard'
 import type { LineDimensions } from '@/components/bookkeeping/payment-line-dimensions'
@@ -23,6 +26,7 @@ import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatAmount, formatCurrency, formatDate } from '@/lib/utils'
 import { formatAmountInput, parseAmountInput } from '@/lib/money'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { isSupplierPaymentAccount } from '@/lib/invoices/supplier-payment-account'
 import type { SupplierInvoice } from '@/types'
 
 interface MarkPaidPreview {
@@ -61,6 +65,12 @@ interface SupplierPaymentDialogProps {
   defaultPaymentAccount?: string | null
   /** After a payment was booked or an existing voucher linked: refetch the invoice. */
   onPaid: () => void | Promise<void>
+  /**
+   * The invoice's bank-app code (lib/payments/bank-app-qr.ts), when the page
+   * knows nothing else pays it (no payment file or bank payment); omitted, no
+   * code is offered.
+   */
+  bankAppQr?: BankAppQr | null
 }
 
 /**
@@ -77,6 +87,7 @@ export function SupplierPaymentDialog({
   onOpenChange,
   defaultPaymentAccount,
   onPaid,
+  bankAppQr: pageBankAppQr = null,
 }: SupplierPaymentDialogProps) {
   const router = useRouter()
   const { toast } = useToast()
@@ -89,13 +100,21 @@ export function SupplierPaymentDialog({
   const [paySek, setPaySek] = useState('')
   const [paymentDate, setPaymentDate] = useState(() => todayIsoStockholm())
   // The last-used account, then whatever the person picks; else the primary.
+  // A remembered resultatkonto is no payment account: the primary instead.
+  const rememberedAccount =
+    defaultPaymentAccount && isSupplierPaymentAccount(defaultPaymentAccount) ? defaultPaymentAccount : null
   const paymentLedger = usePaymentBankLedger()
-  const [pickedAccount, setPaymentAccount] = useState(defaultPaymentAccount || null)
+  const [pickedAccount, setPaymentAccount] = useState(rememberedAccount)
   const paymentAccount = pickedAccount ?? paymentLedger
   const [isProcessing, setIsProcessing] = useState(false)
   const [duplicateCandidates, setDuplicateCandidates] = useState<DuplicateCandidate[] | null>(null)
-  // Chart of accounts for the payment account, from the session cache.
+  // Chart of accounts for the payment account, from the session cache: the
+  // balance-sheet accounts the server takes as one.
   const { accounts, isLoading: areAccountsLoading } = useAccounts()
+  const paymentAccounts = useMemo(
+    () => accounts.filter((account) => isSupplierPaymentAccount(account.account_number)),
+    [accounts],
+  )
   const [markPaidPreview, setMarkPaidPreview] = useState<MarkPaidPreview | null>(null)
   const [markPaidPreviewFailed, setMarkPaidPreviewFailed] = useState(false)
   // The refusal the preview returned (its Swedish message and code), shown in
@@ -111,10 +130,19 @@ export function SupplierPaymentDialog({
   // one still goes out on its date, so a payment or a verifikat beside it is
   // refused until it is cancelled; an unsigned one is cancelled at the bank
   // once the invoice is paid. Read on every opening.
-  const { warnings: bankPaymentWarnings, failed: bankPaymentCheckFailed } = useBankHeldPaymentWarnings(
+  const {
+    warnings: bankPaymentWarnings,
+    failed: bankPaymentCheckFailed,
+    pending: bankPaymentCheckPending,
+  } = useBankHeldPaymentWarnings(
     open ? [invoice.id] : [],
     'other',
   )
+
+  // Pay with the bank app instead (a scanned code), once the check found no
+  // bank payment of the invoice: never an invitation to pay it twice.
+  const bankAppQr =
+    !bankPaymentCheckPending && !bankPaymentCheckFailed && bankPaymentWarnings.length === 0 ? pageBankAppQr : null
 
   // Every opening starts from the invoice as it is now: what is still owed,
   // today and the last-used account. Closing drops the edited grid and the
@@ -126,7 +154,7 @@ export function SupplierPaymentDialog({
     setPayAmount(formatAmountInput(invoice.remaining_amount))
     setPaySek('')
     setPaymentDate(todayIsoStockholm())
-    if (defaultPaymentAccount) setPaymentAccount(defaultPaymentAccount)
+    if (rememberedAccount) setPaymentAccount(rememberedAccount)
   } else if (!open && wasOpen) {
     setWasOpen(false)
     setPayTab('new')
@@ -248,7 +276,11 @@ export function SupplierPaymentDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent>
+        <DialogContent
+          onKeyDown={(e) =>
+            submitOnEnter(e, () => void handleMarkPaid(false), payTab === 'new' && !isProcessing && editor.validation.isValid)
+          }
+        >
           <DialogHeader>
             <DialogTitle>{t('pay_dialog_title')}</DialogTitle>
           </DialogHeader>
@@ -324,7 +356,7 @@ export function SupplierPaymentDialog({
                   ) : (
                     <AccountCombobox
                       value={paymentAccount}
-                      accounts={accounts}
+                      accounts={paymentAccounts}
                       onChange={setPaymentAccount}
                     />
                   )}
@@ -355,7 +387,7 @@ export function SupplierPaymentDialog({
                         <p className="text-sm text-muted-foreground">
                           {markPaidPreviewError?.message ?? tMatch('booking_unavailable')}
                         </p>
-                        {markPaidPreviewError?.code === 'SI_PAID_SEK_UNRESOLVED' && (
+                        {(markPaidPreviewError?.code === 'SI_PAID_SEK_UNRESOLVED' || markPaidPreviewError?.code === 'SI_CASH_NO_ROWS') && (
                           <Button variant="outline" onClick={() => setPayTab('existing')}>
                             {t('preview_use_existing_voucher')}
                           </Button>
@@ -364,6 +396,8 @@ export function SupplierPaymentDialog({
                     )}
                   </PaymentPreviewLinesCard>
                 )}
+
+                <BankAppQrDisclosure qr={bankAppQr} />
 
                 <div className="flex justify-end gap-2">
                   <Button variant="outline" onClick={() => onOpenChange(false)}>

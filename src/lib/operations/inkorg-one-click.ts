@@ -50,11 +50,23 @@
  *   VAT that looks foreign: ask where the seller is. A Swedish VAT number
  *   beside an address abroad names no country (seller-country.ts): the
  *   editor when the document shows VAT, else the same question.
+ *   Every plan names the purchase's omvänd betalningsskyldighet for the
+ *   editors too (byHand), also when one click does not book it (unpaid under
+ *   kontantmetoden or with the package off, or no bank row yet): the editor
+ *   opens with it, else the buyer's VAT would be left out of the verifikat.
  *
- *   No periodisering: a one-click purchase is below K2's 7 000 kr per post
- *   (BFNAR 2025:2) or a person decides in the editor; accruals are
- *   bokslutstransaktioner (BFL 5 kap 3 §). Equipment above half a
- *   prisbasbelopp is an inventarie to capitalise (IL 18 kap 4 §): the editor.
+ *   Periodisering: an invoice that states a service period of two months or
+ *   more and is, its rows together, at or above the accrual limit of its
+ *   year (the editor's rule, lib/bookkeeping/accruals/stated-period.ts), is
+ *   not booked in one month: the supplier invoice editor opens with the
+ *   periodisering (accrual_period, the months and their kronor on the plan).
+ *   That is a registration, unpaid or paid (register, register_and_settle
+ *   under faktureringsmetoden, and a paid supplier invoice the package can
+ *   register and settle). A receipt, a row linked already, or an invoice the
+ *   package cannot register is still booked in one click: no editor there
+ *   carries a periodisering, which is then a bokslutstransaktion (BFL 5 kap
+ *   3 §). Equipment above half a prisbasbelopp is an inventarie to capitalise
+ *   (IL 18 kap 4 §): the editor.
  *
  *   Supplier. A register path names the matched supplier, else creates one
  *   from the reading (name, numbers, address, the country and type the VAT
@@ -108,6 +120,15 @@ import { ORE_ROUNDING_SETTLEMENT_MAX, roundOre, sumOre } from '@/lib/money'
 import { askedForReview, DIRECT_BOOKING_ON, type DirectBookingSettings } from '@/lib/transactions/direct-booking'
 import { factsFromLines, matchBookingReviewRules, type BookingReviewRule } from '@/lib/booking-review/match'
 import { resolveSupplierInvoiceDueDate } from '@/lib/supplier-invoices/due-date'
+import { rowsFromReading } from '@/lib/supplier-invoices/reading-rows'
+import { ACCRUAL_LIMIT_SEK } from '@/lib/bokslut/accruals/materiality'
+import {
+  accrualMonthSplit,
+  invoiceAmountOfRows,
+  statedPeriodAccrual,
+  statedServicePeriod,
+} from '@/lib/bookkeeping/accruals/stated-period'
+import type { InstallmentPlan } from '@/lib/bookkeeping/accruals/compute'
 
 /** Whether a booking review rule matches the plan's lines and its bank row (or supplier). */
 function planBlocked(lines: readonly OneClickLine[], review: OneClickInput['bookingReview']): boolean {
@@ -160,6 +181,7 @@ export type OneClickReason =
   | 'limited_deduction'
   | 'possible_asset'
   | 'possible_domestic_reverse_charge'
+  | 'accrual_period'
   // The company switched one click off, or the counterpart's rule always asks.
   | 'review_required'
   // No one-click answer for this item.
@@ -237,6 +259,12 @@ export interface OneClickInput {
   sellerRegionAnswer: SellerRegion | null
   /** SEK per unit of the invoice's currency on its date (a register path in a foreign currency). */
   invoiceRate: number | null
+  /**
+   * The accrual limit of the räkenskapsår the invoice date falls in
+   * (accrualLimitForDate), read when the reading states a service period:
+   * kronor, null under K3. Absent, the lower 5 000 kr.
+   */
+  accrualLimitSek?: number | null
 }
 
 export interface OneClickLine {
@@ -253,6 +281,13 @@ export type OneClickVat =
   /** Not VAT-registered: the seller's VAT is part of the cost. */
   | { kind: 'cost'; amount: number }
   | { kind: 'reverse_charge'; rcKind: ReverseChargeKind; rate: number }
+
+/** The omvänd moms an editor proposes on the cost, and the accounts (number prefixes) it is never proposed on. */
+export interface OneClickByHand {
+  rcKind: ReverseChargeKind
+  rate: number
+  notOnAccounts: readonly string[]
+}
 
 /** A supplier card created from the reading, in CreateSupplierSchema's words. */
 export interface OneClickSupplierCreate {
@@ -304,6 +339,8 @@ export interface OneClickPlan {
   transactionId: string | null
   supplier: { id: string } | { create: OneClickSupplierCreate } | null
   vat: OneClickVat
+  /** The omvänd moms of the purchase for an editor a person books it in, also when `form` is null. */
+  byHand: OneClickByHand | null
   ask: OneClickAsk | null
   reason: OneClickReason
   category: PurchaseCategoryCode | null
@@ -311,6 +348,16 @@ export interface OneClickPlan {
   seller: { country: string | null; region: SellerRegion | null }
   /** register and register_and_settle: the supplier invoice, as built here. */
   invoice: OneClickInvoiceBody | null
+  /** accrual_period: the service period the invoice states and the kronor each month books. */
+  accrual?: OneClickAccrual
+}
+
+/** The periodisering the editor opens with: the stated period, its months, and the kronor of each (null while unknown). */
+export interface OneClickAccrual {
+  start: string
+  end: string
+  months: number
+  split: InstallmentPlan[] | null
 }
 
 /** Card settlement lag: a bank row this many days after the invoice date is a payment at purchase. */
@@ -417,6 +464,24 @@ export function costAccountFor(
   if (belongs(supplierDefaultAccount)) return supplierDefaultAccount
   return SE_PURCHASE_CATEGORY_PACK.accountsFor(category)[0] ?? null
 }
+
+/**
+ * The cost accounts (class 4-6) whose categories are all goods, an exception or unclear (5410, 5831,
+ * 6250), as the prefixes of their numbers: a whole group is its three digits. An account in no
+ * category says nothing and is not here.
+ */
+const NO_SERVICE_ACCOUNTS: readonly string[] = (() => {
+  const digits = [...'0123456789']
+  const holdsNoService = (account: string) => {
+    const categories = SE_PURCHASE_CATEGORY_PACK.categoriesFor(account)
+    return categories.length > 0 && !categories.some((code) => purchaseVatNature(code) === 'service')
+  }
+  const groups = [...'456'].flatMap((cls) => digits.flatMap((a) => digits.map((b) => `${cls}${a}${b}`)))
+  return groups.flatMap((group) => {
+    const accounts = digits.map((digit) => `${group}${digit}`).filter(holdsNoService)
+    return accounts.length === digits.length ? [group] : accounts
+  })
+})()
 
 /** R4: the booking date of a purchase paid by `bankDate`. */
 export function purchaseEntryDate(documentDate: string | null, bankDate: string, cashMethod: boolean): string {
@@ -534,6 +599,26 @@ function foreignVat(input: OneClickInput, doc: DocumentVat, category: PurchaseCa
   if (isNotVatRegistered(input.company.vatRegistered)) return { ok: false, ask: 'editor', reason: 'not_vat_registered_abroad' }
   const rcKind: ReverseChargeKind = region === 'eu' ? 'eu_services' : 'non_eu_services'
   return { ok: true, vat: { kind: 'reverse_charge', rcKind, rate: resolveReverseChargeRate({}) }, groups: [] }
+}
+
+/**
+ * The omvänd moms an editor opens with when a person books the purchase by hand, whatever one click
+ * would do with it: the same rule (foreignVat). Null where that rule asks or refuses, and for a
+ * document that is no purchase.
+ *
+ * Stricter than the one click on two points, since the editor asks nothing. Where the seller is paid
+ * says nothing: an account abroad beside a Swedish seller must not put a Swedish purchase in ruta 21
+ * or 22. And it is proposed on no account that holds no service (a hotel, goods): what was bought is
+ * then not what the category says, and the server asks (voucher-foreign-seller-warning.ts).
+ */
+function reverseChargeByHand(input: OneClickInput, reason: OneClickReason): OneClickByHand | null {
+  const { reading, category } = input
+  if (!reading || !category || reason === 'credit_note' || reason === 'own_invoice') return null
+  const region = sellerCountry({ ...reading.supplier, iban: null }).region ?? input.sellerRegionAnswer
+  if (!region || region === 'se') return null
+  const booked = foreignVat(input, documentVat(reading), category, region)
+  if (!booked.ok || booked.vat.kind !== 'reverse_charge') return null
+  return { rcKind: booked.vat.rcKind, rate: booked.vat.rate, notOnAccounts: NO_SERVICE_ACCOUNTS }
 }
 
 /** The one verifikat of a purchase paid from the bank row: cost, VAT, the bank's account. */
@@ -681,6 +766,84 @@ export function oneClickOutcome(
   }
 }
 
+/**
+ * The periodisering the stated period gives the purchase (lib/bookkeeping/
+ * accruals/stated-period.ts), where a supplier invoice editor can carry it:
+ * a registration under faktureringsmetoden, or a paid supplier invoice the
+ * package registers and settles. Its lines are the invoice's items (in the
+ * invoice's currency), or for the paid one the plan's cost lines in kronor.
+ */
+function accrualOf(
+  input: OneClickInput,
+  form: OneClickForm,
+  reading: InvoiceExtractionResult,
+  plan: OneClickPlan,
+  costAccount: string,
+): OneClickAccrual | null {
+  if (input.company.cashMethod) return null
+  const period = statedServicePeriod(reading.invoice?.servicePeriodStart, reading.invoice?.servicePeriodEnd)
+  if (!period) return null
+  const thresholdSek = input.accrualLimitSek === undefined ? ACCRUAL_LIMIT_SEK : input.accrualLimitSek
+  let rows: Array<{ amount: number; account: string }>
+  let currency: string | null | undefined
+  let exchangeRate: number | null
+  if (form !== 'direct' && plan.invoice) {
+    // The rows the editor that opens is prefilled with (rowsFromReading),
+    // each of which it periodises by this rule: for a company without
+    // avdragsrätt one gross row at 0 %. A reading that proposes no rows (no
+    // read lines) leaves the editor its own; then the plan's rows, each its
+    // cost as the registration books it, the seller's VAT in it where it is
+    // a cost (the plan has one row per rate, its vat_breakdown in step).
+    const opening = rowsFromReading(reading, {
+      vatRegistered: !isNotVatRegistered(input.company.vatRegistered),
+      reverseCharge: plan.vat.kind === 'reverse_charge',
+    }).rows
+    const breakdown = plan.invoice.vat_breakdown
+    rows =
+      opening.length > 0
+        ? opening.map((row) => ({ amount: row.amount, account: costAccount }))
+        : plan.invoice.items.map((item, index) => ({
+            amount:
+              plan.vat.kind === 'cost'
+                ? roundOre(item.amount + (breakdown?.[index]?.vat_amount ?? netVat(item.amount, item.vat_rate)))
+                : item.amount,
+            account: item.account_number,
+          }))
+    currency = plan.invoice.currency
+    exchangeRate = input.invoiceRate
+  } else if (
+    form === 'direct' &&
+    input.kind === 'supplier_invoice' &&
+    input.company.supplierInvoices &&
+    input.bank?.source !== 'matched'
+  ) {
+    rows = plan.lines
+      .filter((line) => line.account_number === costAccount && line.debit_amount > 0)
+      .map((line) => ({ amount: line.debit_amount, account: line.account_number }))
+    currency = 'SEK'
+    exchangeRate = null
+  } else {
+    return null
+  }
+  const terms = {
+    reverseCharge: plan.vat.kind === 'reverse_charge',
+    accountingMethod: 'accrual' as const,
+    thresholdSek,
+    // The limit is measured on the invoice: these rows together.
+    invoiceAmount: invoiceAmountOfRows(rows.map((row) => row.amount)),
+    invoiceDate: isoOrNull(reading.invoice?.invoiceDate),
+    currency,
+    exchangeRate,
+  }
+  const accrued = rows.filter((row) => statedPeriodAccrual(period, terms, row) !== null)
+  if (accrued.length === 0) return null
+  const split = accrualMonthSplit(
+    { accrual_period_start: period.start, accrual_period_end: period.end },
+    { amount: sumOre(accrued.map((row) => row.amount)), currency, exchangeRate },
+  )
+  return { start: period.start, end: period.end, months: period.months, split }
+}
+
 export function planOneClick(input: OneClickInput): OneClickPlan {
   const at = situation(input)
   const reading = input.reading
@@ -693,6 +856,7 @@ export function planOneClick(input: OneClickInput): OneClickPlan {
     transactionId: at.form === 'register' ? null : transactionId,
     supplier: input.supplier ? { id: input.supplier.id } : null,
     vat: { kind: 'none' },
+    byHand: reverseChargeByHand(input, at.reason),
     ask: null,
     reason: at.reason,
     category: input.category,
@@ -810,6 +974,13 @@ export function planOneClick(input: OneClickInput): OneClickPlan {
     // The reference this registration would store is on one other invoice of the supplier: the
     // editor names that invoice, and its review step is where a person registers it all the same.
     if (input.referenceToAcknowledge && built.invoice.payment_reference) return ask('editor', 'payment_reference_reused')
+  }
+  // The months the invoice states (the editor's rule): a registration books
+  // them in the supplier invoice editor, which opens with the periodisering.
+  const accrual = accrualOf(input, at.form, reading, plan, costAccount)
+  if (accrual) {
+    plan.accrual = accrual
+    return ask('editor', 'accrual_period')
   }
   // The company's and the rule's say, last: the editor opens on the whole plan.
   if (askedForReview({ rule_always_review: input.counterpartyAlwaysReview, review_blocked: planBlocked(plan.lines, input.bookingReview) }, input.directBooking ?? DIRECT_BOOKING_ON)) {

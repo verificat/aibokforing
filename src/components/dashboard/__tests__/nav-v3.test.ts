@@ -226,7 +226,7 @@ describe('the tree', () => {
         }
         for (const link of area.settings ?? []) check(settings, lang, 'settings_nav', link.labelKey)
       }
-      for (const key of ['v3_more', 'v3_create', 'v3_search']) check(nav, lang, 'nav', key)
+      for (const key of ['v3_more', 'v3_search']) check(nav, lang, 'nav', key)
     }
     expect(missing).toEqual([])
   })
@@ -240,8 +240,9 @@ describe('the tree', () => {
     expect(labels('todo')).toEqual(['Hem', 'Att bokföra', 'Att godkänna', 'Frågor', 'Gjort'])
     expect(labels('money')).toEqual(['Bankrader', 'Konton och saldo'])
     expect(labels('tax')).toEqual(['Moms', 'Skattekonto', 'Frister'])
-    expect(labels('reports')).toEqual(['Resultat', 'Balans', 'Huvudbok', 'Nyckeltal', 'Budget', 'Fler rapporter'])
-    expect(labels('payroll')).toEqual(['Lönekörningar', 'Anställda'])
+    // Nyckeltal first: Rapporter opens on the company's overview.
+    expect(labels('reports')).toEqual(['Nyckeltal', 'Resultat', 'Balans', 'Huvudbok', 'Budget', 'Fler rapporter'])
+    expect(labels('payroll')).toEqual(['Lönekörningar', 'Anställda', 'Löneunderlag'])
   })
 
   it('gives Bokföring a create button that opens the new-voucher dialog on the list', () => {
@@ -269,7 +270,7 @@ describe('the tree', () => {
     expect(label('todo')).toBe('Ladda upp underlag upload-inbox')
     expect(label('money')).toBe('Ny transaktion /transactions?new')
     expect(label('sales')).toBe('Ny faktura /invoices/new')
-    expect(label('purchases')).toBe('Registrera faktura /supplier-invoices/new')
+    expect(label('purchases')).toBe('Registrera faktura /supplier-invoices?new=1')
     expect(label('documents')).toBe('Ladda upp upload-inbox')
     expect(label('ledger')).toBe('Ny verifikation /bookkeeping?new')
     expect(label('payroll')).toBe('Ny anställd /salary/employees?new')
@@ -375,7 +376,7 @@ describe('the tree', () => {
     const company = NAV_V3_AREAS.find((a) => a.id === 'company')!
     const nav = sv.nav as Record<string, string>
     expect(company.groups.map((g) => g.items.map((item) => nav[item.labelKey]))).toEqual([
-      ['Översikt', 'Motparter'],
+      ['Översikt', 'Koncern', 'Motparter'],
       ['Avtal', 'Aktiebok', 'Styrelse', 'Möten', 'Kapital', 'Ägarskatt'],
     ])
     for (const tab of BOLAGET_TABS) {

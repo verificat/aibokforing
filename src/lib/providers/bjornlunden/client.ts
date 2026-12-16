@@ -24,28 +24,102 @@ export class BjornLundenApiError extends Error {
 }
 
 /**
- * True when BL answered 403 because the company behind the User-Key has not
- * activated our integration: the service provider holds no scopes for that
- * company. Live-verified 2026-09-05 against a real customer key:
+ * True when BL stopped the call on its own side: it holds no scope for our
+ * service provider on this key. Two answers say so:
  *
- *   {"body":{"status":"FORBIDDEN","message":"Calls to details:READ is out of
- *    allowed scope for service provider Arcim "}, "statusCodeValue":403}
+ * - 403 "Calls to details:READ is out of allowed scope for service provider
+ *   Arcim". Seen 2026-09-05 for a company that had not activated the
+ *   integration, and 2026-12-11 for pasted keys minutes after Lundify's
+ *   activation had sent the same person back to us.
+ * - 500 `Cannot invoke "blaapi.local.domain.ServiceScope.getServiceName()"
+ *   because "scope" is null`. Seen 2026-12-07 to 2026-12-12 for the keys
+ *   Lundify's activation itself handed back, and for pasted ones.
  *
- * The key itself is right, so this must never be reported as "check what
- * you pasted": the fix is on the BL side (activate the integration).
+ * Neither says that the key is mistyped, so neither may be reported as "check
+ * what you pasted". Why BL holds no scope right after an activation is not
+ * known.
  *
  * An UNKNOWN key is a different signal: BL fails to bind the company database
  * and answers 500. That body is not stable (observed both a null
  * ServiceInfo.getCurrentUser() message and a Spring BeanCreationException for
  * databaseConnector), so callers key the unknown-key verdict on the status
- * alone; only the 403 case has a body worth matching.
+ * alone, after this check.
  */
 export function isBjornLundenScopeError(error: unknown): boolean {
+  if (!(error instanceof BjornLundenApiError)) return false;
+  if (error.statusCode === 403) return /out of allowed scope/i.test(error.body ?? '');
   return (
-    error instanceof BjornLundenApiError &&
-    error.statusCode === 403 &&
-    /out of allowed scope/i.test(error.body ?? '')
-  )
+    error.statusCode === 500 &&
+    /\bServiceScope\b.*"scope" is null/.test(bjornLundenErrorSummary(error.body).blMessage ?? '')
+  );
+}
+
+const BL_LOG_TEXT_MAX = 160;
+// A status word or reason phrase (FORBIDDEN, Internal Server Error): letters
+// only, so no key, GUID or number rides along in it.
+const BL_STATUS_WORD = /^[A-Za-z_ ]{1,40}$/;
+const GUID_SHAPE = /[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}/gi;
+// A long run with a digit in it is a token or a key, never a word of BL's
+// sentence; a Java class name such as BeanCreationException stays readable.
+const OPAQUE_RUN = /[A-Za-z0-9_\-+/=]{24,}/g;
+
+function blErrorRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * BL's own words in an error answer, cut down for a log line: its status word
+ * (`FORBIDDEN`, `INTERNAL_SERVER_ERROR`) and its message. BL answers errors as
+ * a serialized Spring ResponseEntity, `{"headers":{},"body":{"status",
+ * "message",...},"statusCode","statusCodeValue"}`, so both are read from
+ * `body` first and the top level second; a body that is text (not JSON, a
+ * JSON string, or a `body` that is a string) is the message itself. Never the
+ * raw body, which carries a headers object: the message loses every `secret`
+ * passed (the key and the token the call sent) and anything shaped like a
+ * GUID or a token, and is cut at a word boundary within 160 characters, so
+ * the logger's personnummer redaction still sees whole numbers.
+ */
+export function bjornLundenErrorSummary(
+  body: string | undefined,
+  secrets: ReadonlyArray<string | null | undefined> = [],
+): { blStatus: string | null; blMessage: string | null } {
+  if (!body?.trim()) return { blStatus: null, blMessage: null };
+  let parsed: unknown = body;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    // Not JSON (a gateway's HTML or plain text): its text is the message.
+  }
+  const text = (value: unknown): string | null =>
+    typeof value === 'string' && value.trim() ? value.trim() : null;
+  const top = blErrorRecord(parsed);
+  const inner = blErrorRecord(top?.body);
+  const pick = (key: string): string | null => text(inner?.[key]) ?? text(top?.[key]);
+  const status = pick('status') ?? pick('statusCode') ?? pick('error');
+  // Every secret, however short, longest first: a key inside a longer one
+  // must not leave the rest of the longer one readable.
+  const keys = secrets
+    .filter((secret): secret is string => !!secret?.trim())
+    .sort((a, b) => b.length - a.length);
+  let message = (top ? pick('message') ?? text(top.body) : text(parsed)) ?? '';
+  for (const key of keys) message = message.split(key).join('[key]');
+  message = message
+    .replace(GUID_SHAPE, '[guid]')
+    .replace(OPAQUE_RUN, (run) => (/\d/.test(run) ? '[token]' : run))
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (message.length > BL_LOG_TEXT_MAX) {
+    const lastSpace = message.lastIndexOf(' ', BL_LOG_TEXT_MAX);
+    message = message.slice(0, lastSpace > 0 ? lastSpace : BL_LOG_TEXT_MAX);
+  }
+  return {
+    blStatus: status && BL_STATUS_WORD.test(status) && !keys.some((key) => status.includes(key))
+      ? status
+      : null,
+    blMessage: message || null,
+  };
 }
 
 function isRetryableError(error: unknown): boolean {

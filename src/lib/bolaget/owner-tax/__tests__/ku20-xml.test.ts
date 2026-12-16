@@ -77,3 +77,81 @@ describe('buildKu20Xml', () => {
     expect(() => buildKu20Xml(file({ recipients: [] }))).toThrow(Ku20ValidationError)
   })
 })
+
+describe('buildKu20Xml: borttag (field 205)', () => {
+  it('withdraws a filed kontrolluppgift first, with 203, 205, 570, 215 and 201 only', () => {
+    const xml = buildKu20Xml(file({ recipients: [recipient({ specification_number: 2, identity: PERSON_2 })], withdrawals: [{ identity: PERSON_1, specification_number: 1 }] }))
+    const [first, second] = blocks(xml)
+    expect(first).toContain('<ku:Borttag faltkod="205">1</ku:Borttag>')
+    expect(first).toContain(`<ku:Inkomsttagare faltkod="215">${PERSON_1}</ku:Inkomsttagare>`)
+    expect(first).toContain(`<ku:UppgiftslamnarId faltkod="201">${fileOrgNumber(ORG)}</ku:UppgiftslamnarId>`)
+    for (const absent of ['NamnUppgiftslamnare', 'Delagare', 'RanteinkomstEjKonto', 'AvdragenSkatt', 'Fornamn']) expect(first).not.toContain(absent)
+    expect(second).toContain('<ku:RanteinkomstEjKonto faltkod="503">8000</ku:RanteinkomstEjKonto>')
+  })
+
+  it('a file of borttag only is valid; one the file also reports is refused', () => {
+    expect(validateKu20File(file({ recipients: [], withdrawals: [{ identity: PERSON_1, specification_number: 1 }] }))).toEqual([])
+    expect(blocks(buildKu20Xml(file({ recipients: [], withdrawals: [{ identity: PERSON_1, specification_number: 1 }] })))).toHaveLength(1)
+    expect(validateKu20File(file({ withdrawals: [{ identity: PERSON_1, specification_number: 1 }] })).map((i) => i.code)).toEqual(['KU20_BORTTAG_DUPLICATE'])
+    expect(validateKu20File(file({ recipients: [], withdrawals: [] })).map((i) => i.code)).toContain('KU20_NO_RECIPIENTS')
+  })
+})
+
+/**
+ * A recipient living abroad. Skatteverket: "För alla utomlands bosatta
+ * personer [...] ska Förnamn (FK216) och Efternamn (FK217), Gatuadress
+ * (FK218), Postnummer (FK219), Postort (FK220) och Landskod för postort
+ * (FK221) anges på KU", and "Du ska alltid fylla i TIN för den som är
+ * obegränsat skattskyldig i Sverige och som bor i ett annat land" (field 252,
+ * with Landskod TIN 076: controls 045 and 066; SFF 11 c §).
+ */
+describe('buildKu20Xml: a recipient living abroad', () => {
+  const abroad = (over: Partial<Ku20Recipient> = {}) =>
+    recipient({ street: 'Storgata 1', postal_code: '0155', city: 'Oslo', country: 'NO', tin: '01017012345', tin_country: 'NO', ...over })
+
+  it('states name, address, the country of the address (221) and the TIN with its country (252, 076), even with a personnummer', () => {
+    const [block] = blocks(buildKu20Xml(file({ recipients: [abroad()] })))
+    expect(block).toContain(`<ku:Inkomsttagare faltkod="215">${PERSON_1}</ku:Inkomsttagare>`)
+    expect(block).toContain('<ku:Fornamn faltkod="216">Anna</ku:Fornamn>')
+    expect(block).toContain('<ku:Efternamn faltkod="217">Ek</ku:Efternamn>')
+    expect(block).toContain('<ku:Gatuadress faltkod="218">Storgata 1</ku:Gatuadress>')
+    expect(block).toContain('<ku:Postnummer faltkod="219">0155</ku:Postnummer>')
+    expect(block).toContain('<ku:Postort faltkod="220">Oslo</ku:Postort>')
+    expect(block).toContain('<ku:LandskodPostort faltkod="221">NO</ku:LandskodPostort>')
+    expect(block).toContain('<ku:TIN faltkod="252">01017012345</ku:TIN>')
+    expect(block).toContain('<ku:LandskodTIN faltkod="076">NO</ku:LandskodTIN>')
+  })
+
+  it('keeps a recipient in Sweden as before: no address, no 221 and no TIN', () => {
+    for (const country of [null, 'SE']) {
+      const [block] = blocks(buildKu20Xml(file({ recipients: [recipient({ country })] })))
+      expect(block).not.toContain('faltkod="218"')
+      expect(block).not.toContain('faltkod="221"')
+      expect(block).not.toContain('faltkod="252"')
+    }
+  })
+
+  it('refuses a recipient abroad without the address, the names or the TIN', () => {
+    const codes = (r: Ku20Recipient) => validateKu20File(file({ recipients: [r] })).map((i) => i.code)
+    expect(codes(abroad({ street: null }))).toEqual(['KU20_ADDRESS_REQUIRED'])
+    expect(codes(abroad({ first_name: null, last_name: null }))).toEqual(['KU20_NAME_REQUIRED'])
+    expect(codes(abroad({ tin: null, tin_country: null }))).toEqual(['KU20_TIN_REQUIRED'])
+  })
+
+  it('takes a TIN only with the country that issued it (controls 045 and 066)', () => {
+    const codes = (r: Ku20Recipient) => validateKu20File(file({ recipients: [r] })).map((i) => i.code)
+    expect(codes(abroad({ tin_country: null }))).toEqual(['KU20_TIN_COUNTRY_REQUIRED'])
+    expect(codes(abroad({ tin: null }))).toEqual(['KU20_TIN_REQUIRED'])
+    expect(codes(recipient({ tin_country: 'NO' }))).toEqual(['KU20_TIN_REQUIRED'])
+    expect(codes(abroad({ tin: 'X'.repeat(21) }))).toEqual(['KU20_TIN_INVALID'])
+  })
+
+  it("takes only Skatteverket's landskoder (gm:LandskodTYPE) for 221 and 076", () => {
+    const codes = (r: Ku20Recipient) => validateKu20File(file({ recipients: [r] })).map((i) => i.code)
+    // Two letters the schema does not list fail the whole file.
+    expect(codes(abroad({ country: 'QQ' }))).toEqual(['KU20_COUNTRY_INVALID'])
+    expect(codes(abroad({ tin_country: 'QQ' }))).toEqual(['KU20_TIN_COUNTRY_REQUIRED'])
+    // Its own codes beyond ISO 3166 are taken, in any case.
+    expect(codes(abroad({ country: 'xk', tin_country: 'XX' }))).toEqual([])
+  })
+})

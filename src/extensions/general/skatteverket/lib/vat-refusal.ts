@@ -21,7 +21,8 @@
  */
 import { BOX_LABELS, type MomsBox } from '@/lib/vat/moms-box-mapping'
 import { maskPersonnummerInText } from '@/lib/salary/personnummer-format'
-import type { SkatteverketKontroll, SkatteverketKontrollResultat } from '../types'
+import { kontrollErrors, readKontrollResultat } from '@/lib/skatteverket/kontroll'
+import type { SkatteverketKontrollResultat } from '../types'
 import { MOMSUPPGIFT_FIELD_BY_RUTA } from './mappers'
 
 /** The call that was refused. */
@@ -144,18 +145,13 @@ function boxesNamedIn(texts: Array<string | undefined>): VatRefusalBox[] {
   return [...found].sort().map((ruta) => ({ ruta, label: BOX_LABELS[ruta] }))
 }
 
-function kontrollErrors(kontrollresultat: unknown): SkatteverketKontroll[] {
-  const resultat = (kontrollresultat as SkatteverketKontrollResultat | null | undefined)?.resultat
-  return Array.isArray(resultat) ? resultat.filter((k) => k?.status === 'ERROR') : []
-}
-
 /**
  * Skatteverket's ERROR findings as one sentence. A `kod` that is a box number
  * gets our name for the box; any other kod is written as Skatteverket sent it.
  * Null when there are none.
  */
 export function describeKontrollErrors(kontrollresultat: unknown): string | null {
-  const errors = kontrollErrors(kontrollresultat)
+  const errors = kontrollErrors(readKontrollResultat(kontrollresultat))
   if (errors.length === 0) return null
   const shown = errors.slice(0, KONTROLL_MAX).map((k) => {
     const kod = typeof k.kod === 'string' ? k.kod.trim() : ''
@@ -173,13 +169,27 @@ export function describeKontrollErrors(kontrollresultat: unknown): string | null
  */
 export const SKV_SERVICE_FAILING_SV = 'Skatteverkets tjänst har ett tekniskt fel just nu. Försök igen om en stund.'
 
-function nextStep(step: VatRefusalStep, status: number): string {
+const SIGN_OR_UNLOCK_SV = 'Signera det där, eller lås upp det under Fler åtgärder på momsdeklarationen och skicka igen.'
+
+/**
+ * `silent`: Skatteverket's answer held no reason at all (the "angav ingen
+ * orsak" sentence).
+ */
+function nextStep(step: VatRefusalStep, status: number, silent: boolean): string {
   if (status >= 500) return SKV_SERVICE_FAILING_SV
   if (status === 409 && (step === 'draft' || step === 'draft_delete')) {
-    return 'Det finns redan ett utkast som är låst för signering hos Skatteverket. Signera det där, eller lås upp det under Fler åtgärder på momsdeklarationen och skicka igen.'
+    return `Det finns redan ett utkast som är låst för signering hos Skatteverket. ${SIGN_OR_UNLOCK_SV}`
   }
+  // A draft written over one already locked for signing is answered with a
+  // bare 400, not the 409 above: every draft refused in production came
+  // after a lock of the same period, and "try again" was refused again.
+  if (status === 400 && silent && step === 'draft') {
+    return `Det brukar betyda att utkastet för perioden redan är låst för signering hos Skatteverket. ${SIGN_OR_UNLOCK_SV}`
+  }
+  // "Period saknas" is also the answer for a period that has not ended yet:
+  // Skatteverket has no redovisningsperiod to file into before then.
   if (status === 404 && (step === 'validate' || step === 'draft')) {
-    return 'Kontrollera att företagets organisationsnummer och momsperiod (månad, kvartal eller år) stämmer med det Skatteverket har registrerat.'
+    return 'Kontrollera att perioden har tagit slut och att företagets organisationsnummer och momsperiod (månad, kvartal eller år) stämmer med det Skatteverket har registrerat.'
   }
   return FILING_STEPS.has(step)
     ? 'Försök igen om en stund. Går det fortfarande inte kan deklarationen lämnas direkt i Skatteverkets e-tjänst.'
@@ -229,6 +239,7 @@ export async function readVatRefusal(
 
   const lead = REFUSED[step]
   const sentences: string[] = []
+  const silent = !user && !developer && !gateway && !quotable && !kontroll
   if (user) sentences.push(`${lead}: ${asSentence(user)}`)
   else if (developer) sentences.push(`${lead}: ${asSentence(developer)}`)
   else if (gateway) sentences.push(`${lead}. Skatteverkets svar: "${gateway}".`)
@@ -240,7 +251,7 @@ export async function readVatRefusal(
   if (rutor.length > 0) {
     sentences.push(`Det gäller ${listSv(rutor.map((box) => `ruta ${box.ruta} (${box.label})`))}.`)
   }
-  sentences.push(nextStep(step, status))
+  sentences.push(nextStep(step, status, silent))
 
   return {
     status,

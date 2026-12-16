@@ -16,6 +16,7 @@ import { bookSupplierInvoice } from '@/lib/supplier-invoices/book-service'
 import type { Invoice, SupplierInvoice } from '@/types'
 import { formatAmount } from '@/lib/utils'
 import { defineOperation } from './types'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
 /**
  * The approval title of a staged supplier-invoice Bokför, from the dry run's
@@ -24,14 +25,14 @@ import { defineOperation } from './types'
  * of them in /pending could not tell them apart (feedback seq 930807). Parts
  * the preview lacks are left out, never guessed.
  */
-export function bookSupplierInvoiceTitle(preview?: Record<string, unknown>): string {
+export function bookSupplierInvoiceTitle(preview?: Record<string, unknown>): StagedTitle {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null)
   const invoiceNumber = text(preview?.supplier_invoice_number)
   const supplierName = text(preview?.supplier_name)
   const total = typeof preview?.total === 'number' && Number.isFinite(preview.total) ? preview.total : null
   const amount = total === null ? null : `${formatAmount(total)} ${text(preview?.currency) ?? 'SEK'}`
   const details = [supplierName, amount].filter((part): part is string => part !== null)
-  return `Bokför leverantörsfaktura${invoiceNumber ? ` ${invoiceNumber}` : ''}${details.length > 0 ? ` (${details.join(', ')})` : ''}`
+  return stagedTitle('book_supplier_invoice')`Bokför leverantörsfaktura${invoiceNumber ? ` ${invoiceNumber}` : ''}${details.length > 0 ? ` (${details.join(', ')})` : ''}`
 }
 
 const META_EXAMPLE = { request_id: 'req_…', api_version: '2026-05-12' }
@@ -112,7 +113,7 @@ export const invoicesBook = defineOperation({
       'Status other than sent or overdue answers 400 INVOICE_BOOK_INVALID_STATUS with details.currentStatus.',
       'Under kontantmetoden answers 400 INVOICE_BOOK_CASH_METHOD: nothing books before payment.',
       PERIOD_LOCKED_PITFALL,
-      'No open fiscal year covering the invoice date answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD: create the räkenskapsår first.',
+      'An invoice date in the räkenskapsår right after the latest one, at most three months ahead, creates that year with the booking (the dry run names it in journal_entry.opens_fiscal_year), unless the latest is the company\'s first, is shorter than twelve months and can be extended. Any other date without an open fiscal year answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD: create the räkenskapsår, or extend the first one.',
       'A posted verifikat is permanent: undo a wrong booking with storno (POST /journal-entries/{id}/reverse), never by editing.',
       'Settling an unbooked invoice (mark-paid, a bank match, a samlingsbetalning, a link to an existing verifikat) runs this step first and refuses the payment with its code when it refuses: there is no need to call it before recording a payment, and no way to pay around it.',
     ],
@@ -164,7 +165,7 @@ export const invoicesBook = defineOperation({
     description:
       'Stage the deferred Bokför step for a sent customer invoice that has no verifikat yet (defer_invoice_booking companies). The preview shows the exact revenue lines. Refused for drafts, paid invoices, kontantmetoden and locked periods.',
     keywords: ['bokför faktura', 'bokför kundfaktura', 'registrera men bokför inte', 'obokförd faktura', 'defer_invoice_booking'],
-    stage: { pendingType: 'book_invoice', title: () => 'Bokför kundfaktura' },
+    stage: { pendingType: 'book_invoice', title: () => stagedTitle('book_invoice')`Bokför kundfaktura` },
   },
   run: async (ctx, { invoice_id }, { dryRun }) => {
     const outcome = await bookInvoice(ctx, invoice_id, { dryRun })
@@ -251,7 +252,7 @@ export const invoicesBulkBook = defineOperation({
       pendingType: 'bulk_book_invoices',
       title: (input) => {
         const n = new Set(Array.isArray(input.invoice_ids) ? input.invoice_ids : []).size
-        return n === 1 ? 'Bokför 1 kundfaktura' : `Bokför ${n} kundfakturor`
+        return n === 1 ? stagedTitle('bulk_book_invoices_one')`Bokför 1 kundfaktura` : stagedTitle('bulk_book_invoices')`Bokför ${n} kundfakturor`
       },
     },
   },
@@ -281,9 +282,10 @@ export const supplierInvoicesBook = defineOperation({
       'Status other than registered, approved or overdue answers 400 SI_BOOK_INVALID_STATUS with details.currentStatus.',
       'Under kontantmetoden answers 400 SI_BOOK_CASH_METHOD.',
       PERIOD_LOCKED_PITFALL,
-      'No open fiscal year covering the invoice date answers 400 SI_BOOK_NO_FISCAL_PERIOD.',
+      'An invoice date in the räkenskapsår right after the latest one, at most three months ahead, creates that year with the booking (the dry run names it in journal_entry.opens_fiscal_year), unless the latest is the company\'s first, is shorter than twelve months and can be extended. Any other date without an open fiscal year answers 400 SI_BOOK_NO_FISCAL_PERIOD.',
       'Booking does not attest the invoice: :approve is a separate step and may come before or after.',
       'Settling an unbooked invoice (mark-paid, a bank match, a samlingsbetalning, a link to an existing verifikat) runs this step first and refuses the payment with its code when it refuses: there is no need to call it before paying, and no way to pay around it.',
+      'An invoice moved to another supplier (POST /supplier-invoices/{id}/change-supplier) between this step\'s read and its claim answers 409 SI_SUPPLIER_CHANGED with details.supplier_id: the verifikat named the old supplier and is cancelled, its number documented as a gap, and the invoice stays unbooked. Read it again and retry.',
     ],
     example: {
       response: {
@@ -321,6 +323,7 @@ export const supplierInvoicesBook = defineOperation({
     'SI_ACCRUED_COST_PERIOD_LOCKED',
     'SI_PREPAID_COST_PERIOD_PAST',
     'SI_BOOK_CONFLICT',
+    'SI_SUPPLIER_CHANGED',
     'SI_BOOK_FAILED',
   ],
   http: {

@@ -362,6 +362,98 @@ describe('company migration reset RPCs (pg)', () => {
       count: 1,
     })
 
+    // A live spend connection (20261127161600) folds into the same blocker; an
+    // ended one and an abandoned consent attempt do not count, one still
+    // within the consent window does, and so does one a few minutes past it
+    // (a return that started inside the window may still be finishing), and
+    // an ended one whose end at Connect is still owed (it keeps its handle).
+    const stateHash = "md5(random()::text) || md5(random()::text)"
+    const cards = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, connection_handle, status)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'spend_' || repeat('h', 40), 'active')`,
+      [cards.companyId],
+    )
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, status, ended_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'disconnected', now())`,
+      [cards.companyId],
+    )
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'other-cards', 'Other', 'oauth', 'connecting', ${stateHash}, now() - interval '1 hour')`,
+      [cards.companyId],
+    )
+    expect((await preview(cards.userId, cards.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const consenting = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'connecting', ${stateHash}, now() + interval '10 minutes')`,
+      [consenting.companyId],
+    )
+    expect((await preview(consenting.userId, consenting.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const finishing = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections
+         (company_id, provider, provider_name, mode, status, pending_state_sha256, pending_expires_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'connecting', ${stateHash}, now() - interval '2 minutes')`,
+      [finishing.companyId],
+    )
+    expect((await preview(finishing.userId, finishing.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+    const owed = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.spend_connections (company_id, provider, provider_name, mode, connection_handle, status, ended_at)
+       VALUES ($1, 'pleo', 'Pleo', 'oauth', 'spend_' || repeat('h', 40), 'disconnected', now())`,
+      [owed.companyId],
+    )
+    expect((await preview(owed.userId, owed.companyId)).eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+
+    // A payment feed connection that is not disconnected (20261214210500)
+    // folds into the same blocker, also while it waits for a person to
+    // connect again; an ended one does not count, with or without a handle
+    // whose end at Connect is still owed.
+    const feeds = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.payment_feed_connections
+         (company_id, provider, provider_name, merchant_ref, feeds, connection_handle, status, ended_at)
+       VALUES ($1, 'examplepay', 'Examplepay', 'M100', ARRAY['transactions', 'payouts'], 'pf_' || repeat('h', 40), 'active', NULL),
+              ($1, 'examplepay', 'Examplepay', 'M200', ARRAY['payouts'], 'pf_' || repeat('i', 40), 'reconnect_required', NULL),
+              ($1, 'examplepay', 'Examplepay', 'M300', ARRAY['payouts'], NULL, 'disconnected', now()),
+              ($1, 'examplepay', 'Examplepay', 'M400', ARRAY['payouts'], 'pf_' || repeat('j', 40), 'disconnected', now())`,
+      [feeds.companyId],
+    )
+    const feedsPreview = await preview(feeds.userId, feeds.companyId)
+    expect(feedsPreview.eligibility?.eligible).toBe(false)
+    expect(feedsPreview.eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 2,
+    })
+    const endedFeeds = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.payment_feed_connections
+         (company_id, provider, provider_name, merchant_ref, feeds, connection_handle, status, ended_at)
+       VALUES ($1, 'examplepay', 'Examplepay', 'M100', ARRAY['payouts'], NULL, 'disconnected', now()),
+              ($1, 'examplepay', 'Examplepay', 'M200', ARRAY['payouts'], 'pf_' || repeat('k', 40), 'disconnected', now())`,
+      [endedFeeds.companyId],
+    )
+    expect((await preview(endedFeeds.userId, endedFeeds.companyId)).eligibility?.blockers).not.toContainEqual(
+      expect.objectContaining({ code: 'active_integrations_or_schedules' }),
+    )
+
     const busy = await seedCompany()
     await getPool().query(
       `INSERT INTO public.operations (company_id, user_id, operation_type, status)

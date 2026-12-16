@@ -16,6 +16,7 @@ import { z } from 'zod'
 import { format } from 'date-fns'
 import { POPOVER_SURFACE_CLASS, POPOVER_ENTER_CLASS } from '@/components/ui/popover-surface'
 import { Input } from '@/components/ui/input'
+import { RowNumberInput } from '@/components/invoices/RowNumberInput'
 import { TagInput } from '@/components/ui/tag-input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -36,9 +37,13 @@ import {
 } from '@/lib/invoices/vat-rules'
 import { buildSummaryVatLines } from '@/lib/invoices/editor/summary-vat'
 import {
+  lineArticleType,
+  rateForArticlePick,
+  rateForLineFactsChange,
   resolveLineVatRates,
   planCustomerSwitchVatSnap,
   planVatPlanSnap,
+  type LineDefaults,
   FALLBACK_VAT_RATE,
 } from '@/components/invoices/line-vat-rates'
 import { VatTreatmentNotice } from '@/components/invoices/VatTreatmentNotice'
@@ -95,13 +100,13 @@ import CustomerForm from '@/components/customers/CustomerForm'
 import CustomerCombobox from '@/components/customers/CustomerCombobox'
 import { EditCustomerDialog } from '@/components/customers/EditCustomerDialog'
 import { BankDetailsSetupForm } from '@/components/invoices/BankDetailsSetupForm'
+import { InvoicePaymentDetailsPanel } from '@/components/invoices/InvoicePaymentDetailsPanel'
 import { FirstInvoiceLogoPrompt } from '@/components/invoices/FirstInvoiceLogoPrompt'
-import { useCompany, useCapability } from '@/contexts/CompanyContext'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { useAccounts, useArticles, useCompanySettings, useCustomers, useFiscalPeriods, usePaymentBankLedger } from '@/lib/reference-data/hooks'
 import { isInvoiceTypeEnabled } from '@/lib/invoices/invoice-type-toggles'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
-import { CAPABILITY } from '@/lib/entitlements/keys'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import {
   DEDUCTION_TYPES,
@@ -114,6 +119,7 @@ import {
   deductionLineIssues,
   deductionTypeForWorkType,
   gronTeknikWorkType,
+  laborCostShare,
   SCHABLON_WORK_TYPES,
   type DeductionType,
   type PriorYearDeductions,
@@ -122,7 +128,9 @@ import { UNDECRYPTABLE_PERSONAL_NUMBER_MASK } from '@/lib/customers/mask-persona
 import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { oreRoundingAccountOff } from '@/lib/bookkeeping/ledger-carried-sek'
 import { selfBilledSaleAmounts } from '@/lib/invoices/self-billed-amounts'
-import { isFiscalYear, normalizeOrgNumber } from '@/lib/invariants'
+import { selfBilledDocumentVoucherId } from '@/lib/invoices/self-billed-document'
+import type { SelfBilledInboxSource, SelfBilledReadingRow } from '@/components/invoices/editor/self-billed-reading'
+import { isFiscalYear } from '@/lib/invariants'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import AccrualPeriodControl from '@/components/bookkeeping/AccrualPeriodControl'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
@@ -183,6 +191,7 @@ import {
 import { fetchPeppolSending } from '@/lib/invoices/editor/peppol-sending'
 import { sendOrderForCustomer } from '@/lib/invoices/send-order'
 import { countTextRowsLeftOutOfPeppol } from '@/lib/invoices/peppol-lines'
+import { buyerPeppolRecipientLabel } from '@/lib/invoices/peppol-recipient-label'
 import { DIGITAL_MAILBOX_PROVIDER_NAMES, fetchActiveSendingProviders } from '@/lib/digital-mailboxes/sending-status'
 import {
   booksOnIssue as resolveBooksOnIssue,
@@ -202,6 +211,8 @@ import {
 } from '@/lib/invoices/editor/voucher-preview'
 import { isPaidAtIssueAccount, paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
 import { persistAndSend } from '@/lib/invoices/editor/send-sequence'
+import { preIssueRefusal } from '@/lib/invoices/editor/pre-issue-refusal'
+import { sellerAndPartiesRefusal } from '@/lib/invoices/issuable'
 import {
   continueInvoiceSeries,
   readNextNumberPreview,
@@ -234,6 +245,14 @@ import {
   shouldShowVatColumn,
   type RowBadge,
 } from '@/lib/invoices/editor/rows'
+import {
+  inclVatReadout,
+  parseInclVatPrice,
+  syncInclVatEntry,
+  unitPriceFromInclVat,
+  type InclVatEntry,
+} from '@/lib/invoices/editor/price-incl-vat'
+import { amountOnlyLineIssue, canMarkAmountOnly, printsAmountOnly } from '@/lib/invoices/amount-only-line'
 import {
   buildEditorPaymentSummary,
   describeEditorPaymentSummary,
@@ -270,6 +289,7 @@ import {
 import { addDaysIso, todayIsoStockholm, invoiceDueDate } from '@/lib/dates/iso'
 import { consumerInvoiceTerms } from '@/lib/invoices/consumer-credit'
 import { lineQuantityIssue } from '@/lib/invoices/line-quantity'
+import { registrationMissingFromSetting, registryRegistrationsOf } from '@/lib/company/registry-registrations'
 
 const currencies: readonly Currency[] = CURRENCIES
 
@@ -296,6 +316,40 @@ export type InvoiceEditorProps = (
   /** Open with this document type preselected (the "Ny offert" entry in the
    *  invoice list's split button). Create mode only. */
   initialDocumentType?: InvoiceDocumentType
+  /** A received självfaktura registered from an Inkorg document (PH 325):
+   *  the form opens filled in from its reading, and the document is put on
+   *  the registration's verifikat. Create mode with initialSelfBilled only. */
+  selfBilledFromInbox?: SelfBilledInboxSource
+  /** Open with this customer chosen (a customer card's Ny faktura), once the
+   *  company's own customer list holds it; an id it never holds is ignored.
+   *  Create mode only. */
+  initialCustomerId?: string
+}
+
+/** A row read off a självfaktura, as the form holds a product row. */
+function selfBilledReadingFormItem(row: SelfBilledReadingRow) {
+  return {
+    line_type: 'product' as const,
+    description: row.description,
+    quantity: row.quantity,
+    unit: row.unit,
+    unit_price: row.unit_price,
+    discount_percent: null,
+    vat_rate: row.vat_rate,
+    article_id: null,
+    sales_order_item_id: null,
+    revenue_account: null,
+    deduction_type: null,
+    labor_hours: null,
+    work_type: null,
+    housing_designation: null,
+    apartment_number: null,
+    brf_org_number: null,
+    accrual_period_start: null,
+    accrual_period_end: null,
+    accrual_balance_account: null,
+    dimensions: null,
+  }
 }
 
 // Subset of Article fields the line picker needs to pre-fill a row.
@@ -414,7 +468,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // link status, bilagor) are left out, and the editor behaves as it does
   // when such a read fails (for #206).
   const isInvoicer = isInvoicerRole(role)
-  const hasEmailSend = useCapability(CAPABILITY.email_send)
+  const hasEmailSend = useEmailSending()
   const supabase = createClient()
   const locale = useLocale() as ErrorLocale
   const t = useTranslations('invoice_editor')
@@ -437,6 +491,10 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // 2026-08-17). Self-billing is never available when editing a draft.
   const mode: 'invoice' | 'self_billed' =
     props.initialSelfBilled && !isEditMode ? 'self_billed' : 'invoice'
+  // Registered from an Inkorg document (PH 325): fixed for the editor's lifetime, like the mode.
+  const fromInbox = mode === 'self_billed' && !isCopyMode ? props.selfBilledFromInbox ?? null : null
+  // What was read, for the effects that fill the dates once (a ref: it never changes).
+  const inboxReadingRef = useRef(fromInbox?.values ?? null)
   const createDocumentType: InvoiceDocumentType =
     !isEditMode && !isCopyMode && !props.initialSelfBilled && props.initialDocumentType
       ? props.initialDocumentType
@@ -509,6 +567,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
         .max(100, t('validation_discount_range'))
         .nullable()
         .optional(),
+      // The invoice prints the row's description and amount only (⋮ menu);
+      // the row keeps quantity 1 and no discount while it is on.
+      amount_only: z.boolean().optional(),
       vat_rate: z.number().min(0).max(25),
       // Article linkage (artikelregister). Optional: free-text lines omit them.
       article_id: z.string().nullable().optional(),
@@ -744,7 +805,10 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   const { periods: fiscalPeriods } = useFiscalPeriods()
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [isSavingDraft, setIsSavingDraft] = useState(false)
-  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null)
+  // A draft is read with its customer, so the customer's lines stand there from
+  // the first paint and the form under them does not move when the list comes.
+  const initialCustomer = initial?.customer ?? null
+  const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(initialCustomer)
   // Omvänd betalningsskyldighet for construction services (crm#1007): a
   // statement about this invoice, ticked by hand, never derived from the
   // customer. A draft that states it, or a copy of one, starts ticked.
@@ -811,7 +875,11 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   const [oreRounding, setOreRounding] = useState<boolean>(
     typeof initialOreRounding === 'boolean' ? initialOreRounding : true,
   )
-  const [vatRegistered, setVatRegistered] = useState<boolean>(true)
+  const [vatRegistered, setVatRegistered] = useState<boolean>(companySettings?.vat_registered ?? true)
+  // What the register said about moms at the company's last lookup, read only
+  // for a company whose setting says it is not VAT-registered, so the status
+  // line can say when the two disagree. The stored snapshot only: no registry call.
+  const [registryVat, setRegistryVat] = useState<boolean | null>(null)
   const [numberPreview, setNumberPreview] = useState<string | null>(null)
   // Set when the series already has a higher number (an import): the confirm
   // continues the series on this number instead.
@@ -829,6 +897,14 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   useEffect(() => {
     articlesRef.current = articles
   }, [articles])
+  // A line's article type (vara or tjänst) for the rate plans; an article the
+  // list does not hold counts as goods (lineArticleType).
+  const articleTypeOf = (articleId: string | null | undefined) => lineArticleType(articleId, articlesRef.current)
+  // The lines as the rate plans read them: each with its article's type beside
+  // its deduction, so a snap judges goods and ROT/RUT lines on their own
+  // default (lineDefaultRate).
+  const withArticleTypes = <T extends { article_id?: string | null }>(items: T[] | undefined) =>
+    (items ?? []).map((item) => ({ ...item, article_type: articleTypeOf(item?.article_id) }))
   const [savingArticleIndex, setSavingArticleIndex] = useState<number | null>(null)
   // Active balance-sheet, revenue and interest-income accounts (PH 246) for
   // the optional per-line posting override, plus which rows show that picker.
@@ -851,7 +927,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // the toggle is off. defaultDims is the invoice-level default; per-item
   // overrides live on the form items and open via the row ⋮ menu (same
   // open/close bookkeeping as accountOverrideRows).
-  const [dimensionsEnabled, setDimensionsEnabled] = useState(false)
+  // Read at first paint when the session already holds the settings: the
+  // "Dimensioner" chip takes a row of its own in a narrow form.
+  const [dimensionsEnabled, setDimensionsEnabled] = useState(companySettings?.dimensions_enabled === true)
   const [defaultDims, setDefaultDims] = useState<Record<string, string>>(
     initial?.default_dimensions ?? copyInitial?.default_dimensions ?? {},
   )
@@ -912,6 +990,13 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // customer) from a deliberate one (left alone). Starts at the rate an empty
   // form's first line carries, before any customer is picked.
   const previousDefaultRateRef = useRef<number>(FALLBACK_VAT_RATE)
+  // The same plan's two defaults per kind of line (lineDefaultRate): to a
+  // customer whose services are supplied abroad, a goods or ROT/RUT line has
+  // a default of its own, so a switch judges each line on its own default.
+  const previousLineDefaultsRef = useRef<LineDefaults>({
+    defaultRate: FALLBACK_VAT_RATE,
+    nonServiceDefaultRate: FALLBACK_VAT_RATE,
+  })
   // Edit and copy pre-fill the lines from an existing invoice, and the customer
   // that resolves first IS that invoice's customer: its rates are already
   // correct, so the first resolution must only RECORD the baseline, never snap.
@@ -993,6 +1078,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
             unit: item.unit,
             unit_price: item.unit_price,
             discount_percent: hasLineDiscount(item.discount_percent) ? item.discount_percent : null,
+            amount_only: item.amount_only === true,
             vat_rate: item.vat_rate ?? 25,
             article_id: item.article_id ?? null,
             sales_order_item_id: item.sales_order_item_id ?? null,
@@ -1039,20 +1125,21 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
           invoice_date: '',
           due_date: '',
           valid_until: '',
-          currency: 'SEK',
+          currency: fromInbox?.values.currency ?? 'SEK',
           payment_cash_account_id: '',
           qr_mode: null,
           document_type: createDocumentType,
           delivery_address: { ...EMPTY_DELIVERY_ADDRESS_FORM },
           payment_link_url: '',
           payment_link_auto: true,
-          external_invoice_number: '',
+          external_invoice_number: fromInbox?.values.external_invoice_number ?? '',
           self_billing_agreement_ref: '',
           received_date: '',
           // The unified entry row (tfoot input) is how lines are born: a fresh
           // form starts with zero committed rows and the schema's min(1) plus
-          // the next-step line ask for the first one.
-          items: [],
+          // the next-step line ask for the first one. A självfaktura from the
+          // Inkorg starts with the rows its reading gives, one per moms sats.
+          items: fromInbox ? fromInbox.values.rows.map(selfBilledReadingFormItem) : [],
         },
   })
 
@@ -1060,12 +1147,16 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
 
   // Set date defaults on client only to avoid hydration mismatch. Skipped when
   // editing: the draft's own dates are already loaded into the form.
+  // A självfaktura from the Inkorg opens on the dates read off the document
+  // and the day it came in; what the reading lacks gets the usual default.
   useEffect(() => {
     if (isEditMode) return
     const today = todayIsoStockholm()
-    setValue('invoice_date', today)
-    setValue('received_date', today)
-    setValue('due_date', invoiceDueDate(today, DEFAULT_PAYMENT_TERM_DAYS))
+    const read = inboxReadingRef.current
+    const invoiceDate = read?.invoice_date ?? today
+    setValue('invoice_date', invoiceDate)
+    setValue('received_date', read?.received_date ?? today)
+    setValue('due_date', read?.due_date ?? invoiceDueDate(invoiceDate, DEFAULT_PAYMENT_TERM_DAYS))
     setValue('valid_until', addDaysIso(today, 30))
   }, [])
 
@@ -1231,6 +1322,27 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     }
   }, [customers, setValue])
 
+  // The customer the editor was opened for (?customer=, a customer card's Ny
+  // faktura), chosen the same way once the company's own customer list holds
+  // it: into customer_id as a pick by hand puts it, so the customer effect
+  // below applies the card's terms, moms, language and references. A
+  // customer already in the field wins, and an id the list never holds (not
+  // this company's, an archived card) selects nothing.
+  const initialCustomerRef = useRef(
+    !isEditMode && !isCopyMode && !props.initialSelfBilled ? (props.initialCustomerId ?? null) : null,
+  )
+  useEffect(() => {
+    const wanted = initialCustomerRef.current
+    if (!wanted) return
+    if (getValues('customer_id')) {
+      initialCustomerRef.current = null
+      return
+    }
+    if (!customers.some((c) => c.id === wanted)) return
+    initialCustomerRef.current = null
+    setValue('customer_id', wanted)
+  }, [customers, getValues, setValue])
+
   // Apply a chosen article's defaults onto a line. Selecting "none" detaches the
   // article link (and its account override) but keeps the typed text/price so the
   // row becomes an editable free-text line.
@@ -1242,6 +1354,15 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     }
     const a = articles.find((x) => x.id === articleId)
     if (!a) return
+    // The line as it was before this pick, for the rate below. Copied out:
+    // getValues hands back the live row, which the setValue calls below
+    // change.
+    const current = getValues(`items.${index}`)
+    const before = {
+      article_type: articleTypeOf(current?.article_id),
+      deduction_type: current?.deduction_type ?? null,
+      vat_rate: current?.vat_rate ?? null,
+    }
     setValue(`items.${index}.article_id`, a.id, { shouldDirty: true })
     // The English benämning on an invoice to an English-language customer.
     setValue(`items.${index}.description`, articleLineName(a, documentLanguageOf(selectedCustomer)), {
@@ -1257,12 +1378,33 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     // would silently put Swedish VAT on a reverse-charge invoice, so a foreign
     // business customer (single locked 0% default) keeps the line's rate and the
     // user picks 12%/6% explicitly when it really is a hotel night or a ticket.
-    if (!vatRatePlan.hasSingleDefault && vatRatePlan.defaultRates.some((r) => r.rate === a.vat_rate)) {
-      setValue(`items.${index}.vat_rate`, a.vat_rate, { shouldValidate: true, shouldDirty: true })
+    // To a customer whose services are supplied abroad (ML 6 kap. 58-59 §§)
+    // a goods article or a ROT/RUT article is not such a service: its line
+    // follows the domestic plan (resolveLineVatRatesFor), so it adopts its
+    // own rate instead of keeping the services' 0 %.
+    // A line still on the default of what it was (a goods line on 25 %, a
+    // service line on the services' 0 %) moves to the default of what it
+    // becomes; a rate the user chose stays (rateForArticlePick).
+    const articleDeduction =
+      isInvoiceDoc && (!selectedCustomer || deductionsAvailable) ? articleDeductionPrefill(a).deductionType : null
+    const pickedRate = rateForArticlePick({
+      customer: selectedCustomer,
+      override: vatPlanOverride,
+      before,
+      article: { article_type: a.type ?? null, deduction_type: articleDeduction, vat_rate: a.vat_rate },
+    })
+    if (pickedRate !== null) {
+      setValue(`items.${index}.vat_rate`, pickedRate, { shouldValidate: true, shouldDirty: true })
     }
     // The account override rides along regardless of rate; the engine ignores it
     // for reverse-charge/export and validates it against the chart of accounts.
     setValue(`items.${index}.revenue_account`, a.revenue_account ?? null, { shouldDirty: true })
+    // A vara prints its quantity (lib/invoices/amount-only-line.ts): a row
+    // marked amount only becomes an ordinary row again.
+    const picked = watchItems[index]
+    if (picked && amountOnlyLineIssue(picked, a.type) === 'goods') {
+      setValue(`items.${index}.amount_only`, false, { shouldDirty: true })
+    }
     // Skattereduktion: the article's housework_type decides the line's
     // deduction kind and, when it is a Skatteverket arbetstypskod, its work
     // type too. Legacy articles carry only the kind (`ROT`/`RUT`): those
@@ -1335,7 +1477,26 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // periodisering kombineras aldrig på samma rad: avdraget vinner.
   function setRowDeduction(index: number, next: DeductionType | null) {
     const item = getValues(`items.${index}`)
+    // Copied out before the setValue below changes the live row.
+    const before = {
+      article_type: articleTypeOf(item?.article_id),
+      deduction_type: item?.deduction_type ?? null,
+      vat_rate: item?.vat_rate ?? null,
+    }
     setValue(`items.${index}.deduction_type`, next, { shouldDirty: true })
+    // A ROT/RUT line is work in a home in Sweden, never a service supplied
+    // abroad (ML 6 kap. 38 §, 58-59 §§): a line on the services' 0 % moves to
+    // the domestic default, and back when the deduction is removed
+    // (rateForLineFactsChange).
+    const movedRate = rateForLineFactsChange({
+      customer: selectedCustomer,
+      override: vatPlanOverride,
+      before,
+      after: { article_type: before.article_type, deduction_type: next },
+    })
+    if (movedRate !== null) {
+      setValue(`items.${index}.vat_rate`, movedRate, { shouldDirty: true })
+    }
     if (next !== null && deductionTypeForWorkType(item?.work_type) !== next) {
       // Grön teknik starts on the installation type the invoice already uses.
       setValue(
@@ -1379,6 +1540,11 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     const id = fields[index]?.id
     if (!id) return
     const item = getValues(`items.${index}`)
+    // A quantity typed on a row marked amount only (shown where the PDF
+    // prints it, on a följesedel) makes it an ordinary row again.
+    if (item && amountOnlyLineIssue(item) !== null) {
+      setValue(`items.${index}.amount_only`, false, { shouldDirty: true })
+    }
     if (!item?.deduction_type) return
     if (item.labor_hours == null) {
       seedLaborHours(index)
@@ -1455,33 +1621,42 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
 
   // Byte-identical to the previous "Lägg till rad" append defaults: the
   // DEFAULT VAT rate, never the widest permitted one (0% for a
-  // reverse-charge / export customer, 25% domestically).
+  // reverse-charge / export customer, 25% domestically). shouldFocus off:
+  // every caller places the caret itself, and react-hook-form's default would
+  // move it into the new row's description after render, so the next article
+  // typed after Enter landed in the row just added instead of the entry row.
   function appendProductRow(description: string) {
-    append({
-      line_type: 'product',
-      description,
-      quantity: 1,
-      unit: 'st',
-      unit_price: 0,
-      discount_percent: null,
-      vat_rate: vatRegistered ? vatRatePlan.defaultRate : 0,
-      article_id: null,
-      sales_order_item_id: null,
-      revenue_account: null,
-      deduction_type: null,
-      labor_hours: null,
-      work_type: null,
-      housing_designation: null,
-      apartment_number: null,
-      brf_org_number: null,
-      accrual_period_start: null,
-      accrual_period_end: null,
-      accrual_balance_account: null,
-      dimensions: null,
-    })
+    append(
+      {
+        line_type: 'product',
+        description,
+        quantity: 1,
+        unit: 'st',
+        unit_price: 0,
+        discount_percent: null,
+        vat_rate: vatRegistered ? vatRatePlan.defaultRate : 0,
+        article_id: null,
+        sales_order_item_id: null,
+        revenue_account: null,
+        deduction_type: null,
+        labor_hours: null,
+        work_type: null,
+        housing_designation: null,
+        apartment_number: null,
+        brf_org_number: null,
+        accrual_period_start: null,
+        accrual_period_end: null,
+        accrual_balance_account: null,
+        dimensions: null,
+      },
+      { shouldFocus: false },
+    )
   }
 
-  function commitEntryArticle(articleId: string) {
+  // focus 'entry' leaves the caret in the entry row for the next article;
+  // 'quantity' (Tab) puts it in the new row's Antal with the 1 selected. The
+  // input mounts on the next commit, hence the timeout.
+  function commitEntryArticle(articleId: string, focus: 'entry' | 'quantity' = 'entry') {
     const index = fields.length
     appendProductRow('')
     // applyArticle drives the exact same side effects as picking the article
@@ -1492,6 +1667,10 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     setEntryOpen(false)
     setEntryActiveIdx(-1)
     markRowSettled(index)
+    if (focus === 'quantity') {
+      window.setTimeout(() => setFocus(`items.${index}.quantity`, { shouldSelect: true }), 0)
+      return
+    }
     entryInputRef.current?.focus()
   }
 
@@ -1580,7 +1759,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // keyboard handlers and the "Lägg till rad" button so there is one rule for
   // what a commit means, whatever triggered it.
   function runEntryAction(action: EntryKeyAction, matches: ArticleOption[]) {
-    if (action.kind === 'article') commitEntryArticle(matches[action.index].id)
+    if (action.kind === 'article') commitEntryArticle(matches[action.index].id, action.focus)
     else if (action.kind === 'free_text') commitEntryFreeText(action.text)
   }
 
@@ -1731,6 +1910,27 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companySettings])
 
+  useEffect(() => {
+    if (vatRegistered || !company?.id) {
+      setRegistryVat(null)
+      return
+    }
+    let cancelled = false
+    ;(async () => {
+      const { data } = await supabase
+        .from('companies')
+        .select('registration:tic_snapshot->registration')
+        .eq('id', company.id)
+        .maybeSingle()
+      if (!cancelled) setRegistryVat(registryRegistrationsOf(data)?.vat ?? null)
+    })()
+    return () => {
+      cancelled = true
+    }
+    // supabase is a stable reference from createClient() at top of component
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vatRegistered, company?.id])
+
   // First-invoice detection (issue #520): captured at page load so the
   // post-create flow can offer the logo prompt for genuinely first-time
   // invoices only. head:true keeps it cheap: no rows pulled.
@@ -1789,7 +1989,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     cardBeforeEditRef.current = null
     if (watchCustomerId) {
       const customer = customers.find((c) => c.id === watchCustomerId)
-      setSelectedCustomer(customer || null)
+      setSelectedCustomer(customer || (customersLoading && initialCustomer?.id === watchCustomerId ? initialCustomer : null))
 
       // Skip the derived side-effects (due_date, VAT rate snap) the first time
       // we resolve a pre-filled customer in edit mode: those values came from
@@ -1819,7 +2019,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
           // unchanged one keeps the invoice's due date, a hand-picked one too.
           const termsFollow =
             cardBeforeEdit?.id !== customer.id || cardBeforeEdit.default_payment_terms !== customer.default_payment_terms
-          if (customer.default_payment_terms != null && termsFollow) {
+          // A självfaktura's förfallodatum read off the document is the
+          // customer's own, never replaced by the terms on its card.
+          if (customer.default_payment_terms != null && termsFollow && !inboxReadingRef.current?.due_date) {
             const fill = planCustomerTermsFill({
               invoiceDate: getValues('invoice_date') || '',
               // A private person's invoice is due within 50 days
@@ -1845,8 +2047,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
           // line: no other rate is lawful under it (planVatPlanSnap).
           if (didSeedVatSnapBaseline.current) {
             for (const snap of planVatPlanSnap({
-              items: watchItems ?? [],
+              items: withArticleTypes(watchItems),
               previousDefaultRate: previousDefaultRateRef.current,
+              previous: previousLineDefaultsRef.current,
               next: nextPlan,
             })) {
               setValue(`items.${snap.index}.vat_rate`, snap.rate)
@@ -1865,6 +2068,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
         }
         previousLanguageRef.current = documentLanguageOf(customer)
         previousDefaultRateRef.current = nextDefaultRate
+        previousLineDefaultsRef.current = nextPlan
         didSeedVatSnapBaseline.current = true
         didInitialCustomerSync.current = true
       }
@@ -1908,7 +2112,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       prefilledMarkingRef.current = markingPlan.prefilled
       if (markingPlan.value !== currentMarking) setValue('invoice_marking', markingPlan.value, { shouldDirty: true })
     }
-  }, [watchCustomerId, customers, setValue, getValues, mode, storedOutsideScope])
+  }, [watchCustomerId, customers, customersLoading, initialCustomer, setValue, getValues, mode, storedOutsideScope])
 
   // One-click VIES check from the draft (#2749). /api/vat/validate has
   // already stamped the customer row; mirror it on the local copy so the
@@ -1928,11 +2132,14 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       vat_number_validated: true,
       vat_number_validated_at: new Date().toISOString(),
     }
-    const nextDefaultRate = resolveLineVatRates(validatedCustomer).defaultRate
+    const validatedPlan = resolveLineVatRates(validatedCustomer)
+    const nextDefaultRate = validatedPlan.defaultRate
     const snaps = planCustomerSwitchVatSnap({
-      items: watchItems ?? [],
+      items: withArticleTypes(watchItems),
       previousDefaultRate: previousDefaultRateRef.current,
       nextDefaultRate,
+      previous: previousLineDefaultsRef.current,
+      next: validatedPlan,
     })
     for (const snap of snaps) {
       setValue(`items.${snap.index}.vat_rate`, snap.rate, { shouldDirty: true })
@@ -1951,6 +2158,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       )
     }
     previousDefaultRateRef.current = nextDefaultRate
+    previousLineDefaultsRef.current = validatedPlan
     setSelectedCustomer(validatedCustomer)
   }
 
@@ -2035,17 +2243,20 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     : domesticReverseChargeRules?.ok
       ? domesticReverseChargeRules.rules
       : selectedCustomer
-        ? getVatRules(selectedCustomer.customer_type, selectedCustomer.vat_number_validated, selectedCustomer.country)
+        ? getVatRules(
+            selectedCustomer.customer_type,
+            selectedCustomer.vat_number_validated,
+            selectedCustomer.country,
+            selectedCustomer.services_supplied_abroad,
+          )
         : null
 
   // Rendered options and the default are deliberately two different sets:
   // `options` is what may LAWFULLY appear on a line (getPermittedVatRates),
   // `defaultRates` / `defaultRate` is what the form OFFERS by itself
   // (getAvailableVatRates). See components/invoices/line-vat-rates.ts.
-  const vatRatePlan = resolveLineVatRates(
-    selectedCustomer,
-    outsideScopeOn ? OUTSIDE_SCOPE : domesticReverseChargeOn ? DOMESTIC_REVERSE_CHARGE : null,
-  )
+  const vatPlanOverride = outsideScopeOn ? OUTSIDE_SCOPE : domesticReverseChargeOn ? DOMESTIC_REVERSE_CHARGE : null
+  const vatRatePlan = resolveLineVatRates(selectedCustomer, vatPlanOverride)
 
   // Ticking moves every priced line to 0 % (the only lawful rate under
   // omvänd betalningsskyldighet); unticking moves them back to the
@@ -2062,6 +2273,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       setValue(`items.${snap.index}.vat_rate`, snap.rate, { shouldDirty: true })
     }
     previousDefaultRateRef.current = nextPlan.defaultRate
+    previousLineDefaultsRef.current = nextPlan
   }
 
   // One click from the checkbox's notice: the buyer's Swedish VAT number,
@@ -2092,6 +2304,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
         setValue(`items.${snap.index}.vat_rate`, snap.rate, { shouldDirty: true })
       }
       previousDefaultRateRef.current = nextPlan.defaultRate
+      previousLineDefaultsRef.current = nextPlan
       setSelectedCustomer(updatedCustomer)
       toast({ title: tForm('domestic_reverse_charge_vat_saved', { number: savedVatNumber }) })
     } catch (error) {
@@ -2210,6 +2423,62 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // invoice's rows mostly share a unit), else the entry row's "st".
   const headUnit = watchItems?.find((item) => item?.line_type !== 'text')?.unit?.trim() || 'st'
 
+  // Pris inkl. moms (row menu): the price a row was typed at including VAT,
+  // by the row's field id so it follows the row when rows move. The row
+  // itself stores its à-pris excluding VAT as always; the typed price only
+  // computes it (lib/invoices/editor/price-incl-vat.ts). Not for a received
+  // självfaktura, whose VAT is the customer's document's, nor for a seller
+  // that charges no VAT.
+  const inclVatOffered = vatRegistered && !isSelfBilled
+  const [inclVatPrices, setInclVatPrices] = useState<Map<string, InclVatEntry>>(() => new Map())
+  // The rate a row is charged at, as Summering counts it.
+  const defaultRowVatRate = vatRules?.rate || 25
+  const rowVatRate = (item: { vat_rate?: number | null } | undefined) =>
+    vatRegistered ? (item?.vat_rate ?? defaultRowVatRate) : 0
+  // A typed price follows its row: a new rate computes the à-pris again, and
+  // an à-pris changed some other way (its own cell, an article) empties it.
+  useEffect(() => {
+    if (inclVatPrices.size === 0) return
+    let next: Map<string, InclVatEntry> | null = null
+    for (let index = 0; index < fields.length; index++) {
+      const fieldId = fields[index].id
+      const entry = inclVatPrices.get(fieldId)
+      if (!entry) continue
+      const item = watchItems?.[index]
+      const step = syncInclVatEntry(entry, {
+        unitPrice: Number(item?.unit_price),
+        vatRatePercent: vatRegistered ? (item?.vat_rate ?? defaultRowVatRate) : 0,
+      })
+      if (!step) continue
+      next = next ?? new Map(inclVatPrices)
+      if (step.kind === 'set') {
+        setValue(`items.${index}.unit_price`, step.unitPrice, { shouldDirty: true, shouldValidate: true })
+        next.set(fieldId, { ...entry, rate: step.rate })
+      } else {
+        next.set(fieldId, { ...entry, text: '' })
+      }
+    }
+    if (next) setInclVatPrices(next)
+  }, [fields, watchItems, inclVatPrices, vatRegistered, defaultRowVatRate, setValue])
+
+  function toggleInclVatPrice(fieldId: string, index: number) {
+    setInclVatPrices((prev) => {
+      const next = new Map(prev)
+      if (next.has(fieldId)) next.delete(fieldId)
+      else next.set(fieldId, { text: '', rate: rowVatRate(watchItems?.[index]) })
+      return next
+    })
+  }
+
+  function handleInclVatPriceChange(fieldId: string, index: number, text: string) {
+    const rate = rowVatRate(watchItems?.[index])
+    setInclVatPrices((prev) => new Map(prev).set(fieldId, { text, rate }))
+    const price = parseInclVatPrice(text)
+    if (price !== null) {
+      setValue(`items.${index}.unit_price`, unitPriceFromInclVat(price, rate), { shouldDirty: true, shouldValidate: true })
+    }
+  }
+
   // ROT/RUT yearly-ceiling context: what this customer has already been
   // granted in the invoice's calendar year (SEK), across issued invoices with
   // a deduction. Per customer, not per personnummer (the number is only ever
@@ -2325,6 +2594,9 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   // Grön teknik names the property like ROT does, and never shares the
   // invoice with ROT/RUT (the form refuses the mix).
   const hasAnyGronTeknikLine = isInvoiceDoc && watchItems.some((i) => i.deduction_type === 'gron_teknik')
+  // A RUT schablontjänst deducts on half its price (IL 67 kap. 11 a §): say why.
+  const hasAnyRutSchablonLine =
+    isInvoiceDoc && watchItems.some((i) => i.deduction_type === 'rut' && laborCostShare('rut', i.work_type) < 1)
   // The kundkort's personnummer reaches this component as ciphertext (direct
   // table read) or as the masked display form (rows from the API), so the
   // editor can only know THAT the customer has one, never render it. Presence
@@ -2435,6 +2707,23 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     }
   }
 
+  // "Visa bara belopp" (⋮ menu): the invoice prints the row's description
+  // and amount only. Offered only on a row that already qualifies (one
+  // unit, no discount, not a vara, not a kundorder row: canMarkAmountOnly),
+  // so turning it on changes no amount; while it is on the quantity and the
+  // discount are out of reach and the price field is the amount.
+  function toggleAmountOnly(index: number) {
+    const on = watchItems[index]?.amount_only !== true
+    if (on) {
+      setDiscountRows((prev) => {
+        const next = new Set(prev)
+        next.delete(index)
+        return next
+      })
+    }
+    setValue(`items.${index}.amount_only`, on, { shouldDirty: true })
+  }
+
   // Open/close the optional per-item dimensions override (⋮ menu). Closing
   // clears the bag so the row falls back to the invoice's default_dimensions.
   function toggleItemDimensions(index: number) {
@@ -2496,6 +2785,29 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
         title: ts('created_title'),
         description: ts('created_description', { number: data.external_invoice_number ?? '' }),
       })
+      // From the Inkorg (PH 325): the document is the sale's verifikation
+      // (BFL 5 kap. 6 §), put on the verifikat the registration posted, which
+      // also takes it out of the Inkorg (lib/invoices/self-billed-document.ts,
+      // the rule the Underlag upload follows too). Under kontantmetoden
+      // nothing is posted yet and the document stays for the payment. A link
+      // that fails leaves the invoice registered: the person adds the
+      // document from the verifikat (Välj befintligt underlag).
+      // Registered a moment ago, so no credit note stands against it.
+      const journalEntryId = result.data ? selfBilledDocumentVoucherId(result.data, { creditNoteStands: false }) : null
+      if (fromInbox && journalEntryId) {
+        const linked = await fetch(`/api/documents/${encodeURIComponent(fromInbox.documentId)}/link`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ journal_entry_id: journalEntryId, inbox_item_id: fromInbox.inboxItemId }),
+        }).catch(() => null) // A request that fails is a link that failed: the toast below says so and how to add it.
+        if (!linked?.ok) {
+          toast({
+            title: ts('inbox_link_failed_title'),
+            description: ts('inbox_link_failed_description'),
+            variant: 'destructive',
+          })
+        }
+      }
       router.replace(`/invoices/${result.data.id}`)
     } catch (error) {
       toast({
@@ -2578,11 +2890,21 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     // status line does not name that lock, so the toast does.
     const issues = intent.kind === 'send' || intent.kind === 'issue_paid'
     const lock = intent.kind === 'issue_paid' ? paidDateLock : dateLock
-    if (issues && lock && data.document_type === 'invoice') {
+    // The checks before the create numbers it, in the order the invoice page
+    // asks them too (lib/invoices/editor/pre-issue-refusal.ts).
+    const refusal = issues
+      ? preIssueRefusal({
+          documentType: data.document_type,
+          dateLock: lock,
+          settingsUnknown: partiesUnknown,
+          refusalCode: sellerAndPartiesRefusal(!sellerVatMissing, partiesVerdict)?.code ?? null,
+        })
+      : null
+    if (refusal?.kind === 'date_lock') {
       if (!dateLock) {
         toast({
           title: tShell('issue_paid_blocked_title'),
-          description: tForm(`date_lock_${lock}`),
+          description: tForm(`date_lock_${refusal.lock}`),
           variant: 'destructive',
         })
       }
@@ -2591,7 +2913,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     }
     // The company's settings decide the checks below: until they have
     // loaded, nothing is issued (the create would number it first).
-    if (issues && partiesUnknown) {
+    if (refusal?.kind === 'settings_unknown') {
       toast({
         title: t('review_company_missing_title'),
         description: t('review_company_missing_description'),
@@ -2599,23 +2921,14 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
       })
       return
     }
-    // The send refuses a faktura without the seller's VAT number, and the
-    // create before it would already have numbered it: stop here and say why
-    // (the status line carries the fix).
-    if (issues && sellerVatMissing) {
+    // The send refuses a faktura without the seller's VAT number, or with a
+    // missing name or address (crm#2080), and the create before it would
+    // already have numbered it: stop here and say why (the status line
+    // carries the fix).
+    if (refusal?.kind === 'refused') {
       toast({
         title: tShell('toast_cannot_send_title'),
-        description: getErrorMessage({ error: { code: 'INVOICE_SEND_VAT_NUMBER_MISSING' } }, { locale, context: 'invoice' }),
-        variant: 'destructive',
-      })
-      return
-    }
-    // The same for a missing name or address (crm#2080).
-    if (issues && (partiesVerdict === 'seller_missing' || partiesVerdict === 'buyer_missing')) {
-      const code = partiesVerdict === 'seller_missing' ? 'INVOICE_SEND_SELLER_ADDRESS_MISSING' : 'INVOICE_SEND_BUYER_ADDRESS_MISSING'
-      toast({
-        title: tShell('toast_cannot_send_title'),
-        description: getErrorMessage({ error: { code } }, { locale, context: 'invoice' }),
+        description: getErrorMessage({ error: { code: refusal.code } }, { locale, context: 'invoice' }),
         variant: 'destructive',
       })
       return
@@ -3254,6 +3567,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
   const booksOnIssue = resolveBooksOnIssue(watchDocumentType, {
     accountingMethod,
     deferInvoiceBooking: companySettings?.defer_invoice_booking === true,
+    vatTreatment: headerVatTreatment,
   })
   const channelContext: ChannelContext = {
     documentType: watchDocumentType,
@@ -3662,6 +3976,10 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     hasDeduction: hasAnyDeduction,
     dateLock,
     sellerVatMissing,
+    registryVatRegistered:
+      !isSelfBilled &&
+      watchDocumentType !== 'delivery_note' &&
+      registrationMissingFromSetting(vatRegistered, registryVat),
     partiesMissing:
       partiesVerdict === 'seller_missing' || partiesVerdict === 'buyer_missing'
         ? { verdict: partiesVerdict, customerId: selectedCustomer?.id ?? null }
@@ -3803,7 +4121,8 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
     confirmRows.push({
       label: tShell('confirm_row_channel'),
       value: tShell('confirm_channel_peppol', {
-        recipient: `0007:${normalizeOrgNumber(selectedCustomer?.org_number) ?? ''}`,
+        // Where the send addresses it: the card's own Peppol id, else 0007 and the org number.
+        recipient: buyerPeppolRecipientLabel(selectedCustomer),
       }),
     })
   } else if (confirmMailbox) {
@@ -4449,6 +4768,21 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
               </>
             )}
 
+            {/* From the Inkorg (PH 325): what was read is a proposal to
+                check against the document, one click away in a new tab. */}
+            {isSelfBilled && fromInbox && (
+              <p className="mt-4 text-sm text-muted-foreground">
+                {ts('from_inbox_note')}{' '}
+                <a
+                  className={QUIET_LINK_CLASS}
+                  href={`/api/documents/${encodeURIComponent(fromInbox.documentId)}/inline`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {ts('from_inbox_open_document')}
+                </a>
+              </p>
+            )}
             {isSelfBilled && (
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
                 <div className="space-y-2">
@@ -4777,6 +5111,17 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                       const articleAccount = item?.article_id
                         ? articles.find((a) => a.id === item.article_id)?.revenue_account ?? null
                         : null
+                      const articleType = item?.article_id
+                        ? articles.find((a) => a.id === item.article_id)?.type ?? null
+                        : null
+                      // What the PDF does with the row: its quantity cell
+                      // reads "Bara belopp" exactly when the PDF leaves it out.
+                      const amountOnlyShown = item ? printsAmountOnly(item, watchDocumentType, articleType) : false
+                      // Turning it off is always offered; turning it on only
+                      // where the PDF would print it.
+                      const amountOnlyOffered =
+                        item?.amount_only === true ||
+                        (watchDocumentType !== 'delivery_note' && (item ? canMarkAmountOnly(item, articleType) : false))
                       const badges = item
                         ? rowOptionBadges(item, {
                             articleAccount,
@@ -4817,6 +5162,21 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                           : ['none']
                       const canChangeVatInMenu =
                         vatRegistered && !showVatColumn && !vatRatePlan.isPickerLocked && vatRatePlan.options.length > 1
+                      // Pris inkl. moms: the figures show while the row still
+                      // carries the à-pris the typed price gave.
+                      const inclVatEntry = inclVatOffered ? inclVatPrices.get(field.id) : undefined
+                      const inclVatPrice = inclVatEntry ? parseInclVatPrice(inclVatEntry.text) : null
+                      const inclVatRead =
+                        inclVatPrice !== null
+                          ? inclVatReadout({
+                              priceInclVat: inclVatPrice,
+                              quantity: Number(item?.quantity),
+                              vatRatePercent: rowVatRate(item),
+                              discountPercent: item?.discount_percent,
+                            })
+                          : null
+                      const inclVatFigures =
+                        inclVatRead && inclVatRead.unitPriceExclVat === Number(item?.unit_price) ? inclVatRead : null
 
                       return (
                         <SortableRow
@@ -4866,23 +5226,35 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                                   under "Annan enhet": any unit the API stores
                                   (an article imported as "pkt") stays
                                   pickable and renders as itself. */}
+                              {amountOnlyShown ? (
+                                <div className="flex items-center justify-end px-2 text-[13px] text-muted-foreground">
+                                  {t('amount_only_cell')}
+                                </div>
+                              ) : (
                               <div
                                 className={cn(
                                   QTY_UNIT_CELL_CLASS,
                                   (rowErrors?.quantity || rowErrors?.unit) && 'border-destructive',
                                 )}
                               >
-                                <input
-                                  type="number"
-                                  step="0.01"
-                                  inputMode="decimal"
-                                  {...register(`items.${index}.quantity`, {
-                                    valueAsNumber: true,
-                                    onChange: () => followQuantity(index),
-                                  })}
-                                  aria-label={t('quantity_label')}
-                                  aria-invalid={rowErrors?.quantity ? true : undefined}
-                                  className={cn(QTY_UNIT_INPUT_CLASS, 'w-0 flex-1 pl-2 pr-1 text-right')}
+                                <Controller
+                                  name={`items.${index}.quantity`}
+                                  control={control}
+                                  render={({ field: quantityField }) => (
+                                    <RowNumberInput
+                                      ref={quantityField.ref}
+                                      name={quantityField.name}
+                                      value={quantityField.value}
+                                      onValueChange={(value) => {
+                                        quantityField.onChange(value)
+                                        followQuantity(index)
+                                      }}
+                                      onBlur={quantityField.onBlur}
+                                      aria-label={t('quantity_label')}
+                                      aria-invalid={rowErrors?.quantity ? true : undefined}
+                                      className={cn(QTY_UNIT_INPUT_CLASS, 'w-0 flex-1 pl-2 pr-1 text-right')}
+                                    />
+                                  )}
                                 />
                                 <Controller
                                   name={`items.${index}.unit`}
@@ -4908,17 +5280,25 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                                   )}
                                 />
                               </div>
-                              <input
-                                type="number"
-                                step="any"
-                                inputMode="decimal"
-                                {...register(`items.${index}.unit_price`, { valueAsNumber: true })}
-                                aria-label={t('unit_price_label')}
-                                aria-invalid={rowErrors?.unit_price ? true : undefined}
-                                className={cn(
-                                  CELL_INPUT_CLASS,
-                                  'w-full text-right tabular-nums',
-                                  rowErrors?.unit_price && 'border-destructive',
+                              )}
+                              <Controller
+                                name={`items.${index}.unit_price`}
+                                control={control}
+                                render={({ field: priceField }) => (
+                                  <RowNumberInput
+                                    ref={priceField.ref}
+                                    name={priceField.name}
+                                    value={priceField.value}
+                                    onValueChange={priceField.onChange}
+                                    onBlur={priceField.onBlur}
+                                    aria-label={t('unit_price_label')}
+                                    aria-invalid={rowErrors?.unit_price ? true : undefined}
+                                    className={cn(
+                                      CELL_INPUT_CLASS,
+                                      'w-full text-right tabular-nums',
+                                      rowErrors?.unit_price && 'border-destructive',
+                                    )}
+                                  />
                                 )}
                               />
                               {showVatColumn && (
@@ -5021,12 +5401,29 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                                     {!isSelfBilled && (
                                       <>
                                         <DropdownMenuSeparator />
-                                        <DropdownMenuItem onSelect={() => toggleDiscount(index)} className="py-2">
-                                          <PercentBadgeIcon className="h-4 w-4" />
-                                          {discountRows.has(index) || hasLineDiscount(item?.discount_percent)
-                                            ? t('row_menu_remove_discount')
-                                            : t('row_menu_add_discount')}
-                                        </DropdownMenuItem>
+                                        {/* A row that prints its amount only
+                                            has no discount: the amount is
+                                            then its unit price. */}
+                                        {item?.amount_only !== true && (
+                                          <DropdownMenuItem onSelect={() => toggleDiscount(index)} className="py-2">
+                                            <PercentBadgeIcon className="h-4 w-4" />
+                                            {discountRows.has(index) || hasLineDiscount(item?.discount_percent)
+                                              ? t('row_menu_remove_discount')
+                                              : t('row_menu_add_discount')}
+                                          </DropdownMenuItem>
+                                        )}
+                                        {amountOnlyOffered && (
+                                          <DropdownMenuItem onSelect={() => toggleAmountOnly(index)} className="py-2">
+                                            {item?.amount_only === true
+                                              ? t('row_menu_amount_only_off')
+                                              : t('row_menu_amount_only_on')}
+                                          </DropdownMenuItem>
+                                        )}
+                                        {inclVatOffered && (
+                                          <DropdownMenuItem onSelect={() => toggleInclVatPrice(field.id, index)} className="py-2">
+                                            {inclVatEntry ? t('row_menu_price_incl_vat_off') : t('row_menu_price_incl_vat_on')}
+                                          </DropdownMenuItem>
+                                        )}
                                       </>
                                     )}
                                     {/* Ändra moms: with the Moms column hidden
@@ -5181,6 +5578,47 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                                 {rowErrors?.discount_percent && (
                                   <p className="mt-1 text-sm text-destructive">
                                     {rowErrors.discount_percent.message}
+                                  </p>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Pris inkl. moms strip (⋮ menu): the price typed
+                                including VAT gives the row's à-pris. */}
+                            {inclVatEntry && (
+                              <div className="px-2 pb-3">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <Label
+                                    htmlFor={`invoice-line-incl-vat-${index}`}
+                                    className="text-xs text-muted-foreground"
+                                  >
+                                    {t('price_incl_vat_label')}
+                                  </Label>
+                                  <Input
+                                    id={`invoice-line-incl-vat-${index}`}
+                                    type="text"
+                                    inputMode="decimal"
+                                    autoComplete="off"
+                                    autoFocus
+                                    className="h-8 w-32 text-right tabular-nums"
+                                    value={inclVatEntry.text}
+                                    onChange={(e) => handleInclVatPriceChange(field.id, index, e.target.value)}
+                                  />
+                                  {inclVatFigures && (
+                                    <span className="text-xs tabular-nums text-muted-foreground">
+                                      {t('price_incl_vat_result', {
+                                        unit: formatCurrency(inclVatFigures.unitPriceExclVat, watchCurrency),
+                                        total: formatCurrency(inclVatFigures.lineTotalInclVat, watchCurrency),
+                                      })}
+                                    </span>
+                                  )}
+                                </div>
+                                {inclVatFigures?.differs && (
+                                  <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+                                    {t('price_incl_vat_rounding', {
+                                      rounded: formatCurrency(inclVatFigures.roundedLineTotal, watchCurrency),
+                                      typed: formatCurrency(inclVatFigures.typedLineTotal, watchCurrency),
+                                    })}
                                   </p>
                                 )}
                               </div>
@@ -5554,6 +5992,7 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                       <p>{t('deduction_card_description')}</p>
                       {hasAnyRotRutLine && <p>{t('deduction_labor_only_warning')}</p>}
                       {hasAnyGronTeknikLine && <p>{t('deduction_gron_teknik_base_hint')}</p>}
+                      {hasAnyRutSchablonLine && <p>{t('deduction_rut_schablon_hint')}</p>}
                     </div>
                   </HelpPopover>
                 </span>
@@ -5738,12 +6177,27 @@ export default function InvoiceEditor(props: InvoiceEditorProps = { mode: 'creat
                 canEditCompany={isCompanyAdmin && canWrite}
                 addForm={
                   addingPayee ? (
-                    <BankDetailsSetupForm
-                      onComplete={() => void handleBankSetupComplete()}
-                      onCancel={() => {
-                        setAddingPayee(false)
-                        setQueuedIntent(null)
+                    // The one click the company's bank accounts allow (the
+                    // IBAN a bank connection knows) in front of the
+                    // first-invoice form, which keeps its numbering fold.
+                    <InvoicePaymentDetailsPanel
+                      currency={watchCurrency as Currency}
+                      canEditCompany={isCompanyAdmin && canWrite}
+                      quiet
+                      initialState={payeeState}
+                      onSaved={async (fresh) => {
+                        if (fresh) setPayeeState(fresh)
+                        await handleBankSetupComplete()
                       }}
+                      typedForm={
+                        <BankDetailsSetupForm
+                          onComplete={() => void handleBankSetupComplete()}
+                          onCancel={() => {
+                            setAddingPayee(false)
+                            setQueuedIntent(null)
+                          }}
+                        />
+                      }
                     />
                   ) : null
                 }

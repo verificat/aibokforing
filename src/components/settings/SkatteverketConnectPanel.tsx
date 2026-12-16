@@ -25,7 +25,6 @@ import {
 import {
   ArrowTopRightOnSquareIcon,
   BeakerIcon,
-  BuildingLibraryIcon,
   CheckCircleIcon,
   ChevronDownIcon,
   EllipsisHorizontalIcon,
@@ -35,6 +34,7 @@ import { cn } from '@/lib/utils'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { useBranding } from '@/lib/branding/brand-context'
 import { useOmbudAppointWithToasts } from '@/components/skatteverket/ombud-appoint'
+import { OmbudSignatoryLinkDialog } from '@/components/skatteverket/OmbudSignatoryLinkDialog'
 import type { OmbudAppointment, OmbudRole, OmbudRoleState } from '@/lib/skatteverket/ombud-appointment'
 
 type Environment = 'test' | 'prod'
@@ -150,7 +150,7 @@ export function SkatteverketConnectPanel({
       {system === null ? (
         <SettingsGroup>
           <SettingsRow label={t('title')} borderless>
-            <SettingsRowNote>{t('loading_status')}</SettingsRowNote>
+            <SettingsRowNote className="flex min-h-7 items-center pointer-coarse:min-h-10">{t('loading_status')}</SettingsRowNote>
           </SettingsRow>
         </SettingsGroup>
       ) : (
@@ -267,6 +267,9 @@ function OmbudStep({ state, reload }: { state: SystemConnectionState; reload: ()
   })
   const { disconnect, disconnecting } = useOmbudDisconnect(reload)
   const canDisconnect = hasLiveConnection(state)
+  // The person here is often not the firmatecknare (an accounting firm, a
+  // colleague): the same link, to copy and send to the one who signs.
+  const [signatoryLinkOpen, setSignatoryLinkOpen] = useState(false)
 
   const appointment = state.appointment ?? NOT_APPOINTED
   const roles = 'roles' in appointment ? appointment.roles : null
@@ -360,8 +363,9 @@ function OmbudStep({ state, reload }: { state: SystemConnectionState; reload: ()
               </Button>
             )}
             {/* One button per row, as for BankID below: beside the appoint
-                button, Koppla från waits behind "...". */}
-            {canDisconnect && !done && (
+                button, the link for the firmatecknare and Koppla från wait
+                behind "...". */}
+            {!done && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button
@@ -375,7 +379,10 @@ function OmbudStep({ state, reload }: { state: SystemConnectionState; reload: ()
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={() => void disconnect()}>{t('disconnect')}</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setSignatoryLinkOpen(true)}>{t('send_signatory_link')}</DropdownMenuItem>
+                  {canDisconnect && (
+                    <DropdownMenuItem onSelect={() => void disconnect()}>{t('disconnect')}</DropdownMenuItem>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             )}
@@ -394,6 +401,13 @@ function OmbudStep({ state, reload }: { state: SystemConnectionState; reload: ()
         )}
       </SettingsRow>
 
+      <OmbudSignatoryLinkDialog
+        open={signatoryLinkOpen}
+        onClose={(changed) => {
+          setSignatoryLinkOpen(false)
+          if (changed) void reload()
+        }}
+      />
       {appointment.state === 'waiting' && <NoteLine>{tOmbud('waiting_hint', { appName })}</NoteLine>}
       {appointment.state === 'withdrawn' && <WarningLine>{tOmbud('withdrawn_hint', { appName })}</WarningLine>}
       {roles &&
@@ -637,7 +651,8 @@ function SkatteverketPersonalConnectionCard({
   const rowLabel = secondary ? (
     <span className="flex flex-col gap-1">
       <span className="inline-flex items-center gap-2">
-        <BuildingLibraryIcon className="h-3.5 w-3.5" aria-hidden="true" />
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/logos/skatteverket.svg" alt="" aria-hidden="true" className="h-3.5 w-3.5 dark:invert" />
         {t('bankid_label')}
         {connectHelp ? <HelpPopover className="shrink-0">{connectHelp}</HelpPopover> : null}
       </span>
@@ -645,7 +660,8 @@ function SkatteverketPersonalConnectionCard({
     </span>
   ) : (
     <span className="inline-flex items-center gap-2">
-      <BuildingLibraryIcon className="h-3.5 w-3.5" aria-hidden="true" />
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img src="/logos/skatteverket.svg" alt="" aria-hidden="true" className="h-3.5 w-3.5 dark:invert" />
       {t('title')}
     </span>
   )
@@ -660,7 +676,7 @@ function SkatteverketPersonalConnectionCard({
     return (
       <SettingsGroup label={groupLabel}>
         <SettingsRow label={rowLabel} help={rowHelp} borderless>
-          <SettingsRowNote>{t('loading_status')}</SettingsRowNote>
+          <SettingsRowNote className="flex min-h-7 items-center pointer-coarse:min-h-10">{t('loading_status')}</SettingsRowNote>
         </SettingsRow>
       </SettingsGroup>
     )

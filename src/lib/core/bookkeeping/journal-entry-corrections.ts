@@ -23,9 +23,11 @@
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { roundOre } from '@/lib/money'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { conflictCode } from '@/lib/errors/structured-errors'
 import { getBASReference } from '@/lib/bookkeeping/bas-reference'
 import { backfillStandardBASAccounts } from '@/lib/bookkeeping/account-backfill'
 import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
@@ -38,18 +40,25 @@ import { correctionChainDepth, CORRECTION_CHAIN_GUARD_DEPTH } from '@/lib/core/b
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { DATE_FIXED_SOURCE_TYPES } from '@/lib/core/bookkeeping/date-fixed-source-types'
 import { LINE_RATTELSE_EXCLUDED_SOURCES } from '@/lib/core/bookkeeping/correction-paths'
+import { k3TransitionRecordsVoucher } from '@/lib/core/bookkeeping/k3-transition-voucher'
 import { standingStornoOf } from '@/lib/core/bookkeeping/storno-target'
 import { resolveUserLabelsFromProfiles } from '@/lib/reports/behandlingshistorik'
 import { rpcWithActor } from '@/lib/bookkeeping/actor-rpc'
 import { refuseCorrectedImportVatWithoutBase, type ImportVatShapeLine } from '@/lib/bookkeeping/import-vat-base'
 import { isBankLedgerAccount } from '@/lib/core/bookkeeping/correction-bank-leg'
-import { assertNoOwnCorrectionFlow, salaryRunOwnFlowRefusal } from '@/lib/core/bookkeeping/own-correction-flow'
+import {
+  assertNoOwnCorrectionFlow,
+  refuseK3TransitionCorrection,
+  salaryRunOwnFlowRefusal,
+} from '@/lib/core/bookkeeping/own-correction-flow'
+import { hasMonthEndRevaluationPartner, hasMonthEndRevaluationShape } from '@/lib/bookkeeping/month-end-revaluation-shape'
 import {
   AccountsNotInChartError,
   CannotCorrectNonPostedError,
   CorrectionChainTooDeepError,
   JournalEntryNotFoundError,
   MeaninglessCorrectionError,
+  MonthlyRevaluationCorrectionRefusedError,
   NoOpenPeriodForDateError,
   SalaryRunCorrectionOwnFlowError,
   TargetPeriodClosedError,
@@ -61,6 +70,8 @@ import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import type { z } from 'zod'
 import type { StrikeLinesSchema } from '@/lib/api/schemas'
 import { toError } from '@/lib/errors/to-error'
+import { voucherDatedAheadWarning } from '@/lib/bookkeeping/voucher-dated-ahead'
+import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
 
@@ -75,21 +86,51 @@ function voucherLabel(entry: { voucher_series?: string | null; voucher_number?: 
 }
 
 /**
+ * The HINT correct_entry_lines_inline, and correct_entry_metadata for a date
+ * change, raise with when they refuse half of a month end's currency
+ * revaluation pair (migration 20261210021600), the verifikat's id as DETAIL.
+ */
+const MONTH_END_PAIR_HINT = 'fx_monthly_revaluation_pair'
+
+/**
+ * The registered names correct_entry_lines_inline and correct_entry_metadata
+ * raise (SQLSTATE PT409, migration 20261210142317) for the verifikat a K3
+ * transition was booked with: any line rättelse of it, and a new date of it.
+ * Its way of correction is a storno, which opens the transition again.
+ */
+const K3_TRANSITION_LINES = 'JOURNAL_RATTELSE_K3_TRANSITION_LINES' satisfies ReturnType<typeof conflictCode>
+const K3_TRANSITION_DATE = 'JOURNAL_RATTELSE_K3_TRANSITION_DATE' satisfies ReturnType<typeof conflictCode>
+
+/**
  * The RPCs report every rule violation as a plain RAISE EXCEPTION (P0001)
  * with a Swedish sentence, and the tenant guard as 42501. Map them to the
  * registry: the sentence rides along as messageSv so every door shows the
- * rule the database named. The one P0001 with a HINT of ours, a booked salary
- * run's verifikat, answers as the error correctEntry throws for it.
+ * rule the database named. The two P0001 with a HINT of ours, a booked salary
+ * run's verifikat and half of a month end's currency revaluation pair, answer
+ * as the errors correctEntry throws for them, and the K3 transition's
+ * verifikat (PT409) as its registered code, naming the verifikat. Also how
+ * a function that runs the metadata rättelse inside its own transaction
+ * answers the rättelse's refusal (change_supplier_invoice_supplier).
  */
-function rpcFailure(
+export function rattelseRpcFailure(
   ctx: OperationContext,
   rpc: string,
   entryId: string,
   error: { code?: string; message?: string; hint?: string | null; details?: string | null },
 ): Failure {
+  if (error.code === 'PT409') {
+    const code = conflictCode(error.message)
+    if (code === K3_TRANSITION_LINES || code === K3_TRANSITION_DATE) {
+      return { ok: false, code, details: { journal_entry_id: error.details || entryId } }
+    }
+  }
   if (error.code === 'P0001') {
     const salaryRun = salaryRunOwnFlowRefusal(error)
     if (salaryRun) return { ok: false, code: salaryRun.code, error: salaryRun }
+    if (error.hint === MONTH_END_PAIR_HINT) {
+      const pair = new MonthlyRevaluationCorrectionRefusedError(error.details || entryId)
+      return { ok: false, code: pair.code, error: pair }
+    }
     const messageSv = getErrorMessage(error)
     // The RPC's own not-found (wrong company or no such entry): a 404, not a
     // refused rule, so an API caller can tell a typo from a legal refusal.
@@ -262,7 +303,7 @@ export async function correctJournalEntryMetadata(
     p_entry_date: input.entry_date ?? null,
     p_user_id: ctx.userId,
   })
-  if (error) return rpcFailure(ctx, 'correct_entry_metadata', entryId, error)
+  if (error) return rattelseRpcFailure(ctx, 'correct_entry_metadata', entryId, error)
   return { ok: true, data: (data ?? {}) as Record<string, unknown> }
 }
 
@@ -272,6 +313,37 @@ export async function correctJournalEntryMetadata(
  */
 export function rattelseMovedDate(data: Record<string, unknown>): boolean {
   return data.changed === true && data.new_entry_date !== data.old_entry_date
+}
+
+/**
+ * The date-ahead question (lib/bookkeeping/voucher-dated-ahead.ts) before a
+ * rättelse moves a posted verifikat to a typed date, on the dashboard's doors
+ * (correct-metadata, recordate): the warning, or null when no date is given,
+ * it is not after today, or the verifikat already has it. The verifikat's
+ * own date is read only for a date after today. A verifikat this read cannot
+ * see is the rättelse's to refuse; a read that fails asks anyway, since the
+ * typed date is after today. Staged over MCP the warning is a note on the
+ * proposal (lib/operations/journal-entries.ts); v1 does not ask.
+ */
+export async function rattelseDatedAheadWarning(
+  ctx: OperationContext,
+  entryId: string,
+  newDate: string | undefined,
+): Promise<VoucherWarning | null> {
+  if (!newDate || !voucherDatedAheadWarning(newDate)) return null
+  const { data, error } = await ctx.supabase
+    .from('journal_entries')
+    .select('entry_date')
+    .eq('id', entryId)
+    .eq('company_id', ctx.companyId)
+    .maybeSingle()
+  if (error) {
+    ctx.log.warn('date-ahead check: the verifikat could not be read (asking anyway)', { entryId, error: error.message })
+  } else if (!data) {
+    return null
+  }
+  const current = (data as { entry_date?: unknown } | null)?.entry_date
+  return voucherDatedAheadWarning(newDate, { replacesEntryDate: typeof current === 'string' ? current : null })
 }
 
 async function previewMetadataCorrection(
@@ -306,10 +378,16 @@ async function previewMetadataCorrection(
   }
 
   // A booked salary run's verifikat keeps its date, as correct_entry_metadata
-  // refuses it (migration 20261128170000); its text alone is corrected.
+  // refuses it (migration 20261128170000); its text alone is corrected. So
+  // does half of a month end's currency revaluation pair (20261210021600),
+  // and the verifikat a K3 transition was booked with (20261210142317).
   if (dateMoves) {
     const salaryRun = await salaryRunRefusal(ctx, entry)
     if (salaryRun) return salaryRun
+    const pair = await monthEndPairRefusal(ctx, entry, period)
+    if (pair) return pair
+    const k3Transition = await k3TransitionRefusal(ctx, entry, K3_TRANSITION_DATE)
+    if (k3Transition) return k3Transition
   }
 
   const changed = newDescription !== entry.description || dateMoves
@@ -358,19 +436,27 @@ export async function strikeJournalEntryLines(
     .eq('id', entryId)
     .eq('company_id', ctx.companyId)
     .maybeSingle()
+  let k3TransitionVoucher = false
   if (current) {
     const row = current as { source_type: string; lines: Array<{ id: string } & ImportVatShapeLine> | null }
     const struck = new Set(input.strike_line_ids)
     const resulting = [...(row.lines ?? []).filter((l) => !struck.has(l.id)), ...input.lines]
     const importVat = await importVatRefusal(ctx, row.source_type, resulting)
     if (importVat) return importVat
+    // The K3 transition's verifikat: the RPC refuses its line rättelse
+    // (20261210142317), after its own lock and status refusals, so it answers
+    // here; the chart is just not seeded for it, so a refusal leaves the
+    // chart as it was. A failed read fails closed.
+    const k3Transition = await k3TransitionRefusal(ctx, { id: entryId, source_type: row.source_type }, K3_TRANSITION_LINES)
+    if (k3Transition?.code === 'JOURNAL_RATTELSE_FAILED') return k3Transition
+    k3TransitionVoucher = k3Transition !== null
   }
 
   // Seed standard BAS accounts the replacement lines reference but the
   // company chart lacks (same courtesy as the engine/storno flow); unknown
   // numbers stay missing and fail the RPC's chart check with a clear error.
   const accountNumbers = [...new Set(input.lines.map((l) => l.account_number))]
-  if (accountNumbers.length > 0) {
+  if (accountNumbers.length > 0 && !k3TransitionVoucher) {
     await backfillStandardBASAccounts(ctx.supabase, ctx.companyId, ctx.userId, accountNumbers)
   }
 
@@ -392,7 +478,7 @@ export async function strikeJournalEntryLines(
     })),
     p_user_id: ctx.userId,
   })
-  if (error) return rpcFailure(ctx, 'correct_entry_lines_inline', entryId, error)
+  if (error) return rattelseRpcFailure(ctx, 'correct_entry_lines_inline', entryId, error)
   return { ok: true, data: (data ?? {}) as Record<string, unknown> }
 }
 
@@ -505,6 +591,10 @@ async function previewLineRattelse(
 
   const salaryRun = await salaryRunRefusal(ctx, entry)
   if (salaryRun) return salaryRun
+  const pair = await monthEndPairRefusal(ctx, entry, open.period)
+  if (pair) return pair
+  const k3Transition = await k3TransitionRefusal(ctx, entry, K3_TRANSITION_LINES)
+  if (k3Transition) return k3Transition
 
   if (isOpeningBalance) {
     if (open.period.opening_balance_entry_id !== entry.id) {
@@ -728,6 +818,53 @@ async function salaryRunRefusal(ctx: OperationContext, entry: PostedEntryRow): P
   }
 }
 
+/**
+ * Half of a month end's currency revaluation pair (month-end-revaluation-shape.ts):
+ * its lines and its date are never corrected inline, as correct_entry_lines_inline
+ * and correct_entry_metadata refuse them at commit (migration 20261210021600):
+ * the pair is undone only whole, by a storno of the half on its own date and
+ * the month end revalued again. The shape is read from the verifikat and the
+ * year already loaded; a verifikat of the shape is a half only while the
+ * other half is linked to it in the same company and year
+ * (hasMonthEndRevaluationPartner). Fails closed when that cannot be read.
+ */
+async function monthEndPairRefusal(ctx: OperationContext, entry: PostedEntryRow, period: PeriodRow): Promise<Failure | null> {
+  if (entry.source_type !== 'currency_revaluation' || !hasMonthEndRevaluationShape(entry, period)) return null
+  try {
+    const paired = await hasMonthEndRevaluationPartner(
+      ctx.supabase, ctx.companyId, entry, 'load_month_end_revaluation_pair',
+    )
+    if (!paired) return null
+  } catch (err) {
+    ctx.log.error('failed to read the month end revaluation pair for rättelse preview', toError(err), { entryId: entry.id })
+    return { ok: false, code: 'JOURNAL_RATTELSE_FAILED' }
+  }
+  const pair = new MonthlyRevaluationCorrectionRefusedError(entry.id)
+  return { ok: false, code: pair.code, error: pair }
+}
+
+/**
+ * The verifikat a K3 transition was booked with (k3_transitions names it):
+ * its lines and its date are never corrected inline, as
+ * correct_entry_lines_inline and correct_entry_metadata refuse them at commit
+ * (migration 20261210142317); a storno opens the transition again and it is
+ * booked again. Read through k3TransitionRecordsVoucher, the pointer the
+ * verifikat page reads too. Fails closed when the transition cannot be read.
+ */
+async function k3TransitionRefusal(
+  ctx: OperationContext,
+  entry: Pick<PostedEntryRow, 'id' | 'source_type'>,
+  code: typeof K3_TRANSITION_LINES | typeof K3_TRANSITION_DATE,
+): Promise<Failure | null> {
+  try {
+    const recorded = await k3TransitionRecordsVoucher(ctx.supabase, ctx.companyId, entry)
+    return recorded ? { ok: false, code, details: { journal_entry_id: entry.id } } : null
+  } catch (err) {
+    ctx.log.error('failed to read the K3 transition for rättelse preview', toError(err), { entryId: entry.id })
+    return { ok: false, code: 'JOURNAL_RATTELSE_FAILED' }
+  }
+}
+
 async function loadAnchors(
   supabase: SupabaseClient,
   companyId: string,
@@ -820,6 +957,9 @@ interface FullLineRow {
   sort_order: number
 }
 
+const REDATE_LINE_COLUMNS =
+  'account_number, debit_amount, credit_amount, line_description, currency, amount_in_currency, dimensions, sort_order'
+
 async function previewRedate(
   ctx: OperationContext,
   entryId: string,
@@ -829,7 +969,7 @@ async function previewRedate(
   const { data, error } = await supabase
     .from('journal_entries')
     .select(
-      'id, status, entry_date, description, fiscal_period_id, voucher_series, voucher_number, correction_of_id, reverses_id, lines:journal_entry_lines(account_number, debit_amount, credit_amount, line_description, currency, amount_in_currency, dimensions, sort_order)',
+      `id, status, entry_date, description, source_type, fiscal_period_id, voucher_series, voucher_number, correction_of_id, reverses_id, lines:journal_entry_lines(${REDATE_LINE_COLUMNS})`,
     )
     .eq('id', entryId)
     .eq('company_id', companyId)
@@ -838,11 +978,15 @@ async function previewRedate(
     if (error) ctx.log.error('failed to load journal entry for redate preview', new Error(error.message), { entryId })
     return bookkeepingFailure(new JournalEntryNotFoundError())
   }
-  const original = data as PostedEntryRow & {
-    correction_of_id: string | null
-    reverses_id: string | null
-    lines: FullLineRow[] | null
-  }
+  const original = await withAllLines(
+    supabase,
+    data as PostedEntryRow & {
+      correction_of_id: string | null
+      reverses_id: string | null
+      lines: FullLineRow[] | null
+    },
+    REDATE_LINE_COLUMNS,
+  )
   if (original.status !== 'posted') return bookkeepingFailure(new CannotCorrectNonPostedError(original.status))
   // Its storno in a later open period already took it out (storno-target.ts):
   // the redate's own storno would be refused at commit.
@@ -882,6 +1026,17 @@ async function previewRedate(
     if (chain.depth >= CORRECTION_CHAIN_GUARD_DEPTH) {
       return bookkeepingFailure(new CorrectionChainTooDeepError(chain.depth, chain.rootVoucher))
     }
+  }
+
+  // The verifikat a booked transition to K3 was posted with: its storno would
+  // open the transition again, and the copy would book its adjustment as an
+  // ordinary verifikat (own-correction-flow.ts), so recordateEntry refuses it
+  // before anything is written. A redate is never moved: its storno lands on
+  // the original's date, open here, or is refused above.
+  try {
+    await refuseK3TransitionCorrection(supabase, companyId, original)
+  } catch (err) {
+    return bookkeepingFailure(err)
   }
 
   const lines = (original.lines ?? []).slice().sort((a, b) => a.sort_order - b.sort_order)

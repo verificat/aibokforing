@@ -37,6 +37,7 @@ import type { z } from 'zod'
 import type { ApiKeyScope } from '@/lib/auth/api-keys'
 import type { StructuredErrorRemediation } from '@/lib/errors/structured-errors'
 import type { Logger } from '@/lib/logger'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 import type { PendingOperationType } from '@/types'
 
 export type OperationHttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
@@ -54,6 +55,21 @@ export interface OperationContext {
    */
   pendingOperationId?: string
   /**
+   * Set only by the doors that stage (the MCP tool, v1 `?stage=true`), on
+   * the dry run whose preview a person approves: an operation may then
+   * preview what only the approval does, such as adding a standard BAS
+   * account to the chart (lib/bookkeeping/accounts-on-approval.ts).
+   */
+  forApproval?: true
+  /**
+   * Set only by the staged-operation commit path, from a person's single
+   * approval in the app: the refusal codes they read and confirmed when the
+   * first approval asked (the commit route's acknowledged_warnings). No other
+   * door sets it, so an operation reads a person's answer from here, never
+   * from its input.
+   */
+  acknowledgedWarnings?: readonly string[]
+  /**
    * Set to 'mcp' by the MCP door of a direct write (OperationMcpBinding.direct),
    * for an operation that records who wrote a row (a forecast row's source);
    * undefined on every other door.
@@ -66,6 +82,14 @@ export interface OperationContext {
    * has one cap whichever door it calls.
    */
   apiKeyId?: string
+  /**
+   * The calling key's scopes (ApiV1Context.scopes), set by the v1 door only:
+   * for an operation whose input decides that a further scope is needed
+   * (webshop-orders.create-invoice creates a customer card only for a key
+   * that may create customers). Undefined on every other door, so an
+   * operation that asks must treat undefined as not granted.
+   */
+  keyScopes?: readonly ApiKeyScope[]
 }
 
 /** A non-blocking note about a write that went through, in both languages. */
@@ -84,9 +108,9 @@ export interface OperationWarning {
  * code but speaks another registry entry's answer (a document on a locked
  * year: PERIOD_LOCKED with DOC_UPLOAD_PERIOD_LOCKED's) brings `messageEn`
  * and `remediation` too. The v1 and dashboard doors answer all three in the
- * envelope; a thrown failure (MCP) keeps the Swedish and the next step; an
- * approved staged operation keeps the Swedish as its error and the other two
- * in its result data.
+ * envelope, and a thrown failure (MCP) carries all three; an approved staged
+ * operation keeps the Swedish as its error and the other two in its result
+ * data.
  */
 export type OperationOutcome<O> =
   | { ok: true; dryRun: true; preview: Record<string, unknown> }
@@ -108,6 +132,14 @@ export type OperationOutcome<O> =
        * these ids instead of 'rejected' (issue #842).
        */
       partialPostedIds?: Record<string, string>
+      /**
+       * The refusal is the approver's, not the proposal's: it came before any
+       * write, and only another approver can answer it (a person's
+       * confirmation in the app). The staged-operation commit path then puts
+       * the proposal back to 'pending' for that approver instead of using it
+       * up. Read by that path only.
+       */
+      returnToPending?: boolean
     }
 
 export interface OperationDocs {
@@ -135,6 +167,14 @@ export interface OperationHttpBinding {
   pathParams?: Record<string, string>
   /** Writes require an Idempotency-Key header. Defaults to true for writes. */
   requireIdempotencyKey?: boolean
+  /**
+   * With requireIdempotencyKey false: the same request sent again cannot
+   * write twice (an upsert on the rows' own key), so the endpoint is still
+   * published as idempotent. Left out for a keyless write whose repeat
+   * repeats a side effect outside the books. The reason is held in
+   * lib/api/v1/__tests__/v1-write-idempotency.test.ts.
+   */
+  idempotentWithoutKey?: boolean
 }
 
 export interface OperationMcpBinding {
@@ -182,11 +222,13 @@ export interface OperationMcpBinding {
   stage?: {
     pendingType: PendingOperationType
     /**
-     * The one-line title the approver sees, in Swedish. `preview` is the dry
-     * run's preview the operation is staged with, for a title that names what
-     * the input only points at (the invoice number behind an id).
+     * The one-line title the approver sees, written in Swedish with the
+     * stagedTitle tag so the queue can say it in the approver's language
+     * (lib/pending-operations/staged-title.ts). `preview` is the dry run's
+     * preview the operation is staged with, for a title that names what the
+     * input only points at (the invoice number behind an id).
      */
-    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => string
+    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => StagedTitle
     /**
      * For a pending type that existed before its operation did: rewrites
      * params staged in the old shape into the operation's input, so a row
@@ -261,11 +303,25 @@ export interface Operation<I = Record<string, unknown>, O = unknown> {
   http?: OperationHttpBinding
   mcp?: OperationMcpBinding
   /**
+   * `?stage=true` on the v1 door of a write with no MCP binding, because a
+   * hand-written MCP tool already stages its pending type in that tool's own
+   * params shape. `pinParams` turns the input and the dry run's preview into
+   * that shape, and the approval runs the type's own commit, never `run()`:
+   * operationForPendingType does not read this binding. Only the v1 stage
+   * mode reads it (./stage.ts operationStageBinding); a direct write is
+   * priced and reviewed as before.
+   */
+  v1Stage?: NonNullable<OperationMcpBinding['stage']> & {
+    pinParams: NonNullable<NonNullable<OperationMcpBinding['stage']>['pinParams']>
+  }
+  /**
    * Top-level keys of the dry run's preview that its preview token leaves
    * out (./preview-token.ts): a value recomputed on every call that the
    * commit recomputes too (a timestamp defaulting to now), which would
-   * otherwise make every token stale. Never a value that moves with the
-   * calendar or with other writers: a pin exists to notice those.
+   * otherwise make every token stale, or an advisory note from an outside
+   * source that the commit never reads (a register's best-effort answer).
+   * Never a value that moves with the calendar or with other writers and
+   * changes what the commit does: a pin exists to notice those.
    */
   volatilePreviewKeys?: readonly string[]
   run: (ctx: OperationContext, input: I, options: { dryRun: boolean }) => Promise<OperationOutcome<O>>

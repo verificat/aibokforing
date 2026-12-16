@@ -1,11 +1,13 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Progress } from '@/components/ui/progress'
 import { Button } from '@/components/ui/button'
 import { DestructiveConfirmDialog } from '@/components/ui/destructive-confirm-dialog'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import { fetchSIEJob } from '@/lib/import/sie-job-client'
+import { failureEndsPolling } from '@/lib/http/failed-request'
 import { announceSIEHoldsChanged } from '@/lib/import/sie-holds-client'
 import { describeSIEJobFailure, formatImportFailureReference } from '@/lib/import/import-failure'
 import type { SIEJob } from '@/lib/import/sie-job-contract'
@@ -14,8 +16,14 @@ import { getErrorMessage } from '@/lib/errors/get-error-message'
 import Link from 'next/link'
 import { SpinnerIcon } from '@/components/icons'
 
-export default function SIEJobProgress({importId,onCompleted,onUndone}:{
+export default function SIEJobProgress({importId,onCompleted,onUndone,onFailed,onLost,onNewImport}:{
   importId:string;onCompleted?:(result:ImportResult)=>void;onUndone?:()=>void
+  /** The job ended in failed: a run of several files stops there. */
+  onFailed?:()=>void
+  /** The job's state can no longer be read (polling stopped): a run of several files stops there too. */
+  onLost?:()=>void
+  /** "Ny import" after a failure, where the link alone would not reset the wizard (a job kept out of the URL). */
+  onNewImport?:()=>void
 }) {
   const t = useTranslations('import.sie_job')
   const [job,setJob] = useState<SIEJob|null>(null)
@@ -25,6 +33,10 @@ export default function SIEJobProgress({importId,onCompleted,onUndone}:{
   // The job holds its year: the dashboard hold banner refetches now instead
   // of waiting for its next nudge.
   useEffect(() => {announceSIEHoldsChanged()},[importId])
+  // Read at the moment they are called: a parent that passes new callbacks on
+  // every render must not start a poll that stopped over again.
+  const callbacks = useRef({onCompleted,onUndone,onFailed,onLost})
+  useEffect(() => {callbacks.current = {onCompleted,onUndone,onFailed,onLost}},[onCompleted,onUndone,onFailed,onLost])
   useEffect(() => {
     const controller = new AbortController()
     let timer:ReturnType<typeof setTimeout>
@@ -33,17 +45,22 @@ export default function SIEJobProgress({importId,onCompleted,onUndone}:{
         const next = await fetchSIEJob(importId,controller.signal)
         setJob(next);setError(null)
         if (next.job_state === 'completed') {
-          if (next.job_kind !== 'duplicate_repair') onCompleted?.(next.job_result as unknown as ImportResult)
+          if (next.job_kind !== 'duplicate_repair') callbacks.current.onCompleted?.(next.job_result as unknown as ImportResult)
           return
         }
-        if (next.job_state === 'undone') {onUndone?.();return}
-        if (next.job_state === 'failed') return
-      } catch { if (!controller.signal.aborted) setError(t('connection')) }
+        if (next.job_state === 'undone') {callbacks.current.onUndone?.();return}
+        if (next.job_state === 'failed') {callbacks.current.onFailed?.();return}
+      } catch (failure) {
+        if (controller.signal.aborted) return
+        // A refused session or an import the server does not know answers the same again: stop asking.
+        if (failureEndsPolling(failure)) {setError(t('connectionStopped'));callbacks.current.onLost?.();return}
+        setError(t('connection'))
+      }
       if (!controller.signal.aborted) timer = setTimeout(poll,2000)
     }
     void poll()
     return () => {controller.abort();clearTimeout(timer)}
-  },[importId,onCompleted,onUndone,t])
+  },[importId,t])
   async function act(action:'resume'|'undo') {
     setBusy(true)
     try {
@@ -94,10 +111,15 @@ export default function SIEJobProgress({importId,onCompleted,onUndone}:{
       {canResume && <Button variant="outline" disabled={busy} onClick={() => void act('resume')}>{t('resume')}</Button>}
       {job?.job_kind !== 'duplicate_repair' && <Button variant="ghost" disabled={busy || job?.job_state === 'undoing'} onClick={() => setConfirmUndo(true)}>{t('undo')}</Button>}
     </div>}
-    {job?.job_state === 'failed' && <Button variant="outline" asChild>
-      <Link href="/import?mode=sie">{t('newImport')}</Link>
-    </Button>}
-    <DestructiveConfirmDialog open={confirmUndo} onOpenChange={setConfirmUndo} title={t('undo')}
-      description={t('undoConfirm')} confirmLabel={t('undo')} onConfirm={() => act('undo')}/>
+    {job?.job_state === 'failed' && (onNewImport
+      ? <Button variant="outline" onClick={onNewImport}>{t('newImport')}</Button>
+      : <Button variant="outline" asChild>
+        <Link href="/import?mode=sie">{t('newImport')}</Link>
+      </Button>)}
+    {/* Closed once the job has ended: an undo confirmed after it completed would reverse a year the next one may already build on. */}
+    <DestructiveConfirmDialog open={confirmUndo && !terminal} onOpenChange={setConfirmUndo} title={t('undo')}
+      description={t('undoConfirm')} confirmLabel={t('undo')} onConfirm={() => act('undo')}>
+      <MigrationRestartOffer />
+    </DestructiveConfirmDialog>
   </section>
 }

@@ -1,9 +1,11 @@
 'use client'
 
 import { excludeCreditNotes, isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
-import { Fragment, useState, useEffect, useMemo, useRef } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
-import { groupRows, ungrouped } from '@/lib/lists/group-rows'
+import { groupRows, listLines, ungrouped } from '@/lib/lists/group-rows'
+import { sumOre } from '@/lib/money'
+import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
@@ -20,7 +22,7 @@ import { RowStatus, type RowStatusDescriptor } from '@/components/ui/row-status'
 import { AttnLine } from '@/components/ui/attn-line'
 import { IntentLink } from '@/components/ui/intent-link'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { DataListEmpty } from '@/components/ui/data-list'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import {
@@ -40,8 +42,9 @@ import { useUiState } from '@/lib/hooks/use-ui-state'
 import { resolveInitialMode } from '@/lib/ui-state/client'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { legacyListEditorHref, newEditorHref } from '@/lib/invoices/editor/new-editor-params'
-import { formatDate, formatRowAmount } from '@/lib/utils'
+import { formatDate, formatRowAmount, listMixesCurrencies } from '@/lib/utils'
 import { cn } from '@/lib/utils'
 import { invoiceDisplayNumber } from '@/lib/invoices/display'
 import { getDisplayTotal } from '@/lib/bookkeeping/invoice-rounding'
@@ -82,6 +85,7 @@ import {
   type InvoiceRegisterCoverage,
 } from '@/lib/reports/invoice-register-coverage'
 import {
+  INVOICE_LIST_SORT_COLUMNS,
   sortInvoiceList,
   type InvoiceListSort,
   type InvoiceListSortColumn,
@@ -102,10 +106,21 @@ import {
   type RotRutListState,
 } from '@/lib/invoices/rot-rut-list-status'
 import { listContextKey, writeListContext } from '@/lib/navigation/list-context'
+import { listSortKeys, readListSearch, readListSort } from '@/lib/navigation/list-view-query'
+import { isRecordPath, lastReadKey } from '@/lib/lists/last-read'
+import {
+  INVOICE_RECORD_BASE,
+  invoiceListLastRead,
+  type InvoiceListCollectionCase,
+  type InvoiceListLastRead,
+  type InvoiceListRegisterFacts,
+} from '@/lib/invoices/invoice-list-last-read'
+import { useListViewAddress } from '@/lib/hooks/use-list-view-address'
 import {
   ArrowPathRoundedSquareIcon,
   BellAlertIcon,
   ChevronDownIcon,
+  ChevronRightIcon,
   DocumentArrowDownIcon,
   DocumentArrowUpIcon,
   DocumentIcon,
@@ -124,8 +139,10 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { StartCard } from '@/components/dashboard/StartCard'
-import { useCompany } from '@/contexts/CompanyContext'
+import { FiscalYearEmpty, useEmptyYearOffer } from '@/components/common/FiscalYearEmpty'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { useIsInvoicer } from '@/lib/hooks/use-is-invoicer'
+import type { BulkSendInvoice } from '@/components/invoices/BulkSendInvoicesDialog'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { invoiceRowStatus } from '@/lib/invoices/status-display'
 import { todayIsoStockholm, isPastDue } from '@/lib/dates/iso'
@@ -135,6 +152,8 @@ const RotRutPayoutDialog = dynamic(
 )
 // "Skicka till inkasso (N)" opens on a click: loaded then, not with the list.
 const BulkHandoverDialog = dynamic(() => import('@/components/collections/BulkHandoverDialog').then((m) => m.BulkHandoverDialog))
+// "Bokför och skicka (N)" opens on a click: loaded then, not with the list.
+const BulkSendInvoicesDialog = dynamic(() => import('@/components/invoices/BulkSendInvoicesDialog').then((m) => m.BulkSendInvoicesDialog))
 
 
 const CREATE_MODES = ['faktura', 'aterkommande', 'sjalvfaktura'] as const
@@ -236,11 +255,7 @@ const ROT_RUT_EXCEPTION_VARIANT: Partial<
 }
 
 /** An open collection case on an invoice, as the list shows it (collection_open_invoice_ids). */
-interface ListCollectionCase {
-  stage: CollectionsStage
-  inCollection: boolean
-  displayName: string | null
-}
+type ListCollectionCase = InvoiceListCollectionCase
 
 /** Ids behind the "Peppol misslyckades" chip (GET /api/invoices/peppol-failed). */
 async function fetchPeppolFailedInvoiceIds(): Promise<string[]> {
@@ -260,8 +275,27 @@ export default function InvoicesPage() {
   const listTabs: readonly ListTab[] = isQuotesList ? QUOTE_LIST_TABS : INVOICE_LIST_TABS
   // The Swedish calendar day Förfallna and the overdue count read (lib/invoices/overdue.ts).
   const today = todayIsoStockholm()
+  const { company, isSandbox } = useCompany()
+  // Fiscal-year scope (convention 8): null = all years.
+  // The year is app-wide context (the sidebar); "all years" lists everything.
+  const { period: fyPeriod, ready: fyReady } = useFiscalScope()
+  // The rows are read for this scope: the chosen fiscal year, or every year.
+  const scopeKey = fyPeriod ? `${fyPeriod.period_start}..${fyPeriod.period_end}` : 'all'
+  // The list as it stood when it was left for one of its invoices, for the
+  // same company, kind and year, while nothing has changed since
+  // (lib/invoices/invoice-list-last-read.ts): its rows, chips and company
+  // facts are the state the list opens with, and the first read reconciles
+  // behind them instead of from a skeleton. Used once: the mount clears it.
+  const [lastRead] = useState(() =>
+    company && fyReady ? invoiceListLastRead.get(lastReadKey(company.id, variant, scopeKey)) : null,
+  )
+  useEffect(() => {
+    invoiceListLastRead.clear()
+  }, [])
   // Open collection cases per invoice: the chips and the "Hos inkasso" view.
-  const [collectionCases, setCollectionCases] = useState<ReadonlyMap<string, ListCollectionCase>>(() => new Map())
+  const [collectionCases, setCollectionCases] = useState<ReadonlyMap<string, ListCollectionCase>>(
+    () => lastRead?.collectionCases ?? new Map(),
+  )
   const inCollectionIds = useMemo(
     () => new Set([...collectionCases].filter(([, c]) => c.inCollection).map(([id]) => id)),
     [collectionCases],
@@ -269,10 +303,9 @@ export default function InvoicesPage() {
   // Collection cases a person must look at (collection_attention_case_ids):
   // the Att göra row lands on "Hos inkasso", so they are listed there too.
   // `failed` holds the refused handovers, which have no open case to chip.
-  const [collectionAttention, setCollectionAttention] = useState<{ all: ReadonlySet<string>; failed: ReadonlySet<string> }>(() => ({
-    all: new Set(),
-    failed: new Set(),
-  }))
+  const [collectionAttention, setCollectionAttention] = useState<{ all: ReadonlySet<string>; failed: ReadonlySet<string> }>(
+    () => lastRead?.collectionAttention ?? { all: new Set(), failed: new Set() },
+  )
   // Collections in play for the company (offered, or something open): the
   // list then shows Förfallna and Hos inkasso as visible views and an
   // administrator can send from Förfallna. Nothing changes while collections
@@ -288,7 +321,8 @@ export default function InvoicesPage() {
           collectionAttention: collectionAttention.all,
           today,
         })
-  const { company } = useCompany()
+  // Bokför och skicka emails the customers: never from a sandbox, and only with the plan's email sending.
+  const canEmail = useEmailSending() && !isSandbox
   // The invoicing-only role reaches the invoice list, not the reminder
   // overview or the Peppol failures (lib/auth/invoicer-role.ts): those reads
   // are left out for it instead of being refused on every visit (for #206).
@@ -296,10 +330,10 @@ export default function InvoicesPage() {
   const { canWrite } = useCanWrite()
   const router = useRouter()
   const searchParams = useSearchParams()
-  const [invoices, setInvoices] = useState<ListInvoice[]>([])
+  const [invoices, setInvoices] = useState<ListInvoice[]>(() => lastRead?.invoices ?? [])
   // Issued invoices whose latest Peppol delivery failed: the
   // "Peppol misslyckades" chip. Same definition as the Att göra row.
-  const [peppolFailedIds, setPeppolFailedIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [peppolFailedIds, setPeppolFailedIds] = useState<ReadonlySet<string>>(() => lastRead?.peppolFailedIds ?? new Set())
   // Settings-driven gates from the session-cached settings row
   // (lib/reference-data), derived instead of copied into state.
   const { settings: companySettings } = useCompanySettings()
@@ -319,7 +353,10 @@ export default function InvoicesPage() {
   const shiftHeld = useRef(false)
   const [showBulkBookConfirm, setShowBulkBookConfirm] = useState(false)
   const [isBulkBooking, setIsBulkBooking] = useState(false)
-  const [isLoading, setIsLoading] = useState(true)
+  // The invoices "Bokför och skicka" / "Skicka" was opened for, fixed while its
+  // dialog is open: the selection and the list change under it as they go out.
+  const [bulkSendInvoices, setBulkSendInvoices] = useState<BulkSendInvoice[] | null>(null)
+  const [isLoading, setIsLoading] = useState(lastRead === null)
   // The last read failed. With no rows on screen the list says so in place
   // of them; rows already on screen stay, with one line above them.
   const [loadFailed, setLoadFailed] = useState(false)
@@ -337,15 +374,19 @@ export default function InvoicesPage() {
   // any invoice past due (Dröjsmålsränta), and the deduction invoices of
   // every year (the ROT/RUT action and its dialog). Null until read, and
   // never read when all years are loaded: the rows answer it then.
-  const [registerFacts, setRegisterFacts] = useState<{
-    anyRow: boolean
-    anyPastDue: boolean
-    deductionLines: Array<Pick<ListInvoice, 'deduction_lines'>>
-  } | null>(null)
+  const [registerFacts, setRegisterFacts] = useState<InvoiceListRegisterFacts | null>(() => lastRead?.registerFacts ?? null)
   // The scope the rows on screen were read for: another year is another read.
-  const loadedScope = useRef<string | null>(null)
-  const [searchTerm, setSearchTerm] = useState('')
-  const [sort, setSort] = useState<InvoiceListSort | null>(null)
+  const loadedScope = useRef<string | null>(lastRead ? scopeKey : null)
+  // The scope of the complete read on screen, set when its rows land and
+  // null while a read is on its way: what the list keeps its rows under when
+  // a row is opened (invoiceListLastRead), and only then.
+  const rowsReadFor = useRef<string | null>(lastRead ? scopeKey : null)
+  // The view (search, sort, status, grouping, ROT/RUT) opens from the address
+  // (lib/navigation/list-view-query.ts), so Back from an invoice, its link
+  // back here and a reload show the list as it was. Read once, on mount; from
+  // then on the state is the view and the address follows it (listHref below).
+  const [searchTerm, setSearchTerm] = useState(() => readListSearch(searchParams))
+  const [sort, setSort] = useState<InvoiceListSort | null>(() => readListSort(searchParams, INVOICE_LIST_SORT_COLUMNS))
   const [activeTab, setActiveTab] = useState<ListTab>(() => {
     // Deep links from the worklist and older bookmarks: ?status= / ?tab=.
     const param = searchParams.get('status') ?? searchParams.get('tab')
@@ -356,16 +397,27 @@ export default function InvoicesPage() {
     const param = searchParams.get('group')
     return param && GROUP_MODES.includes(param as never) ? (param as GroupMode) : 'none'
   })
+  // Grouped per customer, each customer is one row that folds out: the
+  // customers opened here. Every customer starts folded.
+  const [openCustomers, setOpenCustomers] = useState<ReadonlySet<string>>(() => new Set())
   // ROT/RUT begäran filter (#2426), ?rotrut=. 'all' is the URL-less default.
   const [rotRutFilter, setRotRutFilter] = useState<RotRutListFilter>(
     () => parseRotRutListFilter(searchParams.get('rotrut')) ?? 'all',
   )
+  // The address follows the view with the History API, the way the verifikat
+  // list does it: no navigation and no server render per search, view or
+  // sort. Each default owns the address without its key; ?tab= is the older
+  // spelling of ?status=, read on arrival and written as status.
+  const { href: listHref, flush: flushListAddress } = useListViewAddress(listPath, {
+    status: activeTab === 'all' ? null : activeTab,
+    tab: null,
+    group: groupMode === 'none' ? null : groupMode,
+    rotrut: rotRutFilter === 'all' ? null : rotRutFilter,
+    q: searchTerm,
+    ...listSortKeys(sort),
+  })
   const [visibleCount, setVisibleCount] = useState(SHOW_MORE_STEP)
-  // Fiscal-year scope (convention 8): null = all years.
-  // The year is app-wide context (the sidebar); "all years" lists everything.
-  const { period: fyPeriod, ready: fyReady } = useFiscalScope()
-  // The rows are read for this scope: the chosen fiscal year, or every year.
-  const scopeKey = fyPeriod ? `${fyPeriod.period_start}..${fyPeriod.period_end}` : 'all'
+  const emptyYear = useEmptyYearOffer(fyPeriod?.id ?? null)
   const { toast } = useToast()
   const supabase = createClient()
   const t = useTranslations('invoices')
@@ -381,7 +433,7 @@ export default function InvoicesPage() {
   // The kundreskontra against 1510, in the top bar: read once the list is on
   // screen, nothing until it has arrived (lib/reports/reskontra-tie.ts). The
   // invoicing-only role reaches no reports, and a quote is no receivable.
-  const reskontraTie = useReskontraTie('customer', {
+  const { tie: reskontraTie, expected: reskontraExpected } = useReskontraTie('customer', {
     enabled: !isQuotesList && !isInvoicer && !isLoading,
     accountingMethod: companySettings ? (companySettings.accounting_method ?? null) : undefined,
   })
@@ -543,6 +595,7 @@ export default function InvoicesPage() {
     const scope = fyPeriod ? { from: fyPeriod.period_start, to: fyPeriod.period_end } : null
     const scopeChanged = loadedScope.current !== scopeKey
     loadedScope.current = scopeKey
+    rowsReadFor.current = null
     if (scopeChanged && invoices.length > 0) setInvoices([])
     const firstLoad = invoices.length === 0 || scopeChanged
     if (firstLoad) setIsLoading(true)
@@ -563,7 +616,7 @@ export default function InvoicesPage() {
         const query = supabase
           .from('invoices')
           .select(
-            'id, customer_id, invoice_number, external_invoice_number, is_self_billed, document_type, status, quote_status, invoice_date, due_date, valid_until, subtotal, total, total_sek, currency, ore_rounding, credited_invoice_id, credit_undone_at, remaining_amount, paid_at, deduction_total, journal_entry_id, customer:customers(name)',
+            'id, customer_id, invoice_number, external_invoice_number, is_self_billed, document_type, status, quote_status, invoice_date, due_date, valid_until, subtotal, total, total_sek, currency, ore_rounding, credited_invoice_id, credit_undone_at, remaining_amount, paid_at, deduction_total, journal_entry_id, invoice_marking, customer:customers(name)',
           )
           .eq('company_id', company.id)
         // /quotes asks the database for quotes only instead of paging
@@ -708,6 +761,7 @@ export default function InvoicesPage() {
       }
       const allRows = await allRowsPromise
       if (!isCurrent()) return
+      rowsReadFor.current = scopeKey
       setInvoices(withDeductionFacts(allRows, facts))
       setLoadFailed(false)
       setOlderRows(null)
@@ -806,10 +860,64 @@ export default function InvoicesPage() {
     return { flatRows: grouped.rows, groupMeta: grouped.meta }
   }, [groupMode, sortedInvoices])
 
-  const visibleRows = flatRows.slice(0, visibleCount)
   // Status sections only earn headers when there is more than one of them;
   // customer/month grouping is an explicit ask, so headers always show.
   const showGroupHeaders = groupMode !== 'none' && (groupMode !== 'status' || groupMeta.size > 1)
+  const foldsByCustomer = groupMode === 'customer'
+  // The lines on screen: a folded customer is its own row alone, and takes
+  // one line of the page as an invoice row does.
+  const { lines: visibleLines, total: lineTotal } = listLines(flatRows, {
+    headers: showGroupHeaders,
+    isFolded: (key) => foldsByCustomer && !openCustomers.has(key),
+    limit: visibleCount,
+  })
+  const visibleRows = visibleLines.flatMap((line) => (line.kind === 'row' ? [line] : []))
+
+  // A customer row's sum: the amounts its invoice rows show (öresavrundning
+  // applied, a credit note negative), one figure per currency.
+  const customerTotals = useMemo(() => {
+    if (groupMode !== 'customer') return new Map<string, Array<{ currency: string; amount: number }>>()
+    const amounts = new Map<string, Map<string, number[]>>()
+    for (const { row, groupKey } of flatRows) {
+      if (groupKey === null) continue
+      const currency = isLedgerCurrency(row.currency) ? 'SEK' : String(row.currency)
+      const byCurrency = amounts.get(groupKey) ?? new Map<string, number[]>()
+      const list = byCurrency.get(currency) ?? []
+      list.push(
+        getDisplayTotal(
+          { total: Number(row.total), currency: row.currency, ore_rounding: row.ore_rounding },
+          { ore_rounding: oreRounding },
+        ).displayed,
+      )
+      byCurrency.set(currency, list)
+      amounts.set(groupKey, byCurrency)
+    }
+    return new Map(
+      [...amounts].map(([key, byCurrency]) => [
+        key,
+        [...byCurrency].map(([currency, list]) => ({ currency, amount: sumOre(list) })),
+      ]),
+    )
+  }, [flatRows, groupMode, oreRounding])
+
+  // Krona rows say "kr" only while the rows on screen also show another
+  // currency, a folded customer's sums included.
+  const mixesCurrencies = listMixesCurrencies(
+    visibleLines.flatMap((line) =>
+      line.kind === 'row'
+        ? [line.row.currency]
+        : line.folded
+          ? (customerTotals.get(line.key) ?? []).map((total) => total.currency)
+          : [],
+    ),
+  )
+  const toggleCustomerOpen = (key: string) =>
+    setOpenCustomers((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
 
   const monthFormatter = useMemo(
     () => new Intl.DateTimeFormat(locale === 'en' ? 'en-GB' : 'sv-SE', { month: 'long', year: 'numeric' }),
@@ -833,12 +941,40 @@ export default function InvoicesPage() {
   }
 
   // Detail-pager context: the FULL grouped list (not the visible slice), so
-  // prev/next on the detail page can walk past the paging boundary.
+  // prev/next on the detail page can walk past the paging boundary. The
+  // list's own address rides along for the invoice's link back here.
   const rememberListContext = () => {
+    // A search still resting reaches the address before the row's navigation.
+    flushListAddress()
     writeListContext(listContextKey(variant, company?.id), {
       ids: flatRows.map((entry) => entry.row.id),
+      href: listHref,
     })
   }
+
+  // The list as it stands, for the way back (invoiceListLastRead): only a
+  // complete read with none on its way, under the scope it was read for.
+  // Taken when the list unmounts, and kept only when the address it left for
+  // is one of its invoices: a row opened in a new tab, or a navigation that
+  // never happens, keeps nothing.
+  const listAsItStands = useRef<() => { key: string; read: InvoiceListLastRead } | null>(() => null)
+  useEffect(() => {
+    listAsItStands.current = () => {
+      const readFor = rowsReadFor.current
+      if (!company || !readFor || isLoading || loadFailed || olderRows !== null) return null
+      return {
+        key: lastReadKey(company.id, variant, readFor),
+        read: { invoices, peppolFailedIds, collectionCases, collectionAttention, registerFacts },
+      }
+    }
+  })
+  useEffect(
+    () => () => {
+      const kept = isRecordPath(window.location.pathname, INVOICE_RECORD_BASE) ? listAsItStands.current() : null
+      if (kept) invoiceListLastRead.set(kept.key, kept.read)
+    },
+    [],
+  )
 
   const tabCounts = useMemo(() => {
     const counts = Object.fromEntries(listTabs.map((tab) => [tab, 0])) as Record<ListTab, number>
@@ -885,65 +1021,64 @@ export default function InvoicesPage() {
     resetPaging()
   }
 
-  // Write the active view back to the URL (?status=) so views are shareable
-  // and survive back-navigation; the mount parser above already reads it.
-  // replace, not push: filter flips shouldn't stack history entries.
+  // The view, the grouping and the ROT/RUT filter reach the address through
+  // useListViewAddress above (?status=, ?group=, ?rotrut=), replaced in place:
+  // filter flips stack no history entries.
   const updateTab = (tab: ListTab) => {
     setActiveTab(tab)
     resetPaging()
-    const params = new URLSearchParams(searchParams.toString())
-    params.delete('tab')
-    if (tab === 'all') params.delete('status')
-    else params.set('status', tab)
-    const qs = params.toString()
-    router.replace(qs ? `${listPath}?${qs}` : listPath, { scroll: false })
   }
 
   const updateGroup = (mode: GroupMode) => {
     setGroupMode(mode)
     resetPaging()
-    const params = new URLSearchParams(searchParams.toString())
-    // Flat is the default, so it owns the URL-less state; every other mode
-    // is written out so it round-trips through reload and back-navigation.
-    if (mode === 'none') params.delete('group')
-    else params.set('group', mode)
-    const qs = params.toString()
-    router.replace(qs ? `${listPath}?${qs}` : listPath, { scroll: false })
   }
 
   const updateRotRut = (filter: RotRutListFilter) => {
     setRotRutFilter(filter)
     resetPaging()
-    const params = new URLSearchParams(searchParams.toString())
-    if (filter === 'all') params.delete('rotrut')
-    else params.set('rotrut', filter)
-    const qs = params.toString()
-    router.replace(qs ? `${listPath}?${qs}` : listPath, { scroll: false })
   }
 
   // Bulk Bokför eligibility. Kontantmetoden books at payment, so no row is
-  // selectable (the checkbox column is hidden entirely). Accrual companies
-  // that book at issue select drafts ("Bokför och markera som skickade");
-  // deferred companies (#967) select sent/overdue invoices that lack a
-  // verifikat (worklist-canonical predicate: journal_entry_id IS NULL).
+  // bookable. Accrual companies that book at issue book drafts ("Bokför och
+  // markera som skickade"); deferred companies (#967) book sent/overdue
+  // invoices that lack a verifikat (worklist-canonical predicate:
+  // journal_entry_id IS NULL).
   const bulkMode: 'issue' | 'deferred' | null =
     accountingMethod !== 'accrual' ? null : deferInvoiceBooking ? 'deferred' : 'issue'
   // Förfallna, collections ready: the checkboxes pick invoices to send to
   // the provider ("Skicka till inkasso (N)") instead of bulk Bokför.
   const collectionsBulk =
     collectionsShown && collectionsAvailability?.start === 'ready' && canWrite && activeTab === 'overdue' && !!collectionsToday
-  const showSelection = canWrite && !isQuotesList && (bulkMode !== null || collectionsBulk)
+  const showSelection = canWrite && !isQuotesList && (bulkMode !== null || collectionsBulk || canEmail)
   const [showBulkHandover, setShowBulkHandover] = useState(false)
 
-  const isBulkSelectable = (invoice: ListInvoice): boolean => {
-    if (collectionsBulk && collectionsToday) {
-      return bulkSendable(invoice, { today: collectionsToday, openCaseIds: new Set(collectionCases.keys()) })
-    }
+  const isBulkBookable = (invoice: ListInvoice): boolean => {
     if (!bulkMode) return false
     const docType = invoice.document_type || 'invoice'
     if (docType !== 'invoice' || isCreditNoteDocument(invoice)) return false
     if (bulkMode === 'issue') return invoice.status === 'draft'
     return ['sent', 'overdue'].includes(invoice.status) && !invoice.journal_entry_id
+  }
+  // The list's send ("Bokför och skicka", "Skicka"), in every booking mode: a
+  // draft of a faktura, or an unpaid one, which may have been only marked
+  // sent. The way each goes, and whether one already went out, is the send
+  // plan's answer (GET /api/invoices/send-plan); this only says which rows
+  // offer it. The invoicing role reaches the email send of a draft only
+  // (lib/auth/invoicer-role.ts), so it is offered drafts only.
+  const isListSendable = (invoice: ListInvoice): boolean => {
+    if (!canEmail) return false
+    const docType = invoice.document_type || 'invoice'
+    if (docType !== 'invoice' || isCreditNoteDocument(invoice)) return false
+    if (isInvoicer) return invoice.status === 'draft'
+    return ['draft', 'sent', 'overdue'].includes(invoice.status)
+  }
+
+  const isBulkSelectable = (invoice: ListInvoice): boolean => {
+    if (collectionsBulk && collectionsToday) {
+      return bulkSendable(invoice, { today: collectionsToday, openCaseIds: new Set(collectionCases.keys()) })
+    }
+    return isBulkBookable(invoice) || isListSendable(invoice)
   }
 
   const selectableInvoices = filteredInvoices.filter(isBulkSelectable)
@@ -968,21 +1103,46 @@ export default function InvoicesPage() {
     selection.clear()
   }
 
+  // The tick on a customer row takes every invoice of that customer the
+  // view can act on, folded or below "Visa fler" alike; a second tick on a
+  // full customer drops them again.
+  const customerSelectableIds = new Map<string, string[]>()
+  if (showSelection && groupMode === 'customer') {
+    for (const { row, groupKey } of flatRows) {
+      if (groupKey === null || !isBulkSelectable(row)) continue
+      const ids = customerSelectableIds.get(groupKey)
+      if (ids) ids.push(row.id)
+      else customerSelectableIds.set(groupKey, [row.id])
+    }
+  }
+  const toggleCustomerSelection = (ids: readonly string[]) => {
+    if (ids.every((id) => selectedIds.has(id))) selection.deselect(ids)
+    else selection.selectOnly([...selectedIds, ...ids])
+  }
+
   const selectedInvoices = invoices.filter((inv) => selectedIds.has(inv.id))
-  const selectedDraftCount = selectedInvoices.filter((inv) => inv.status === 'draft').length
-  const selectedSentCount = selectedInvoices.length - selectedDraftCount
+  // Each action takes the ticked rows it applies to: a ticked invoice only
+  // marked sent is no draft to book, and a booked one can still be sent.
+  const selectedBookable = selectedInvoices.filter(isBulkBookable)
+  const selectedDraftCount = selectedBookable.filter((inv) => inv.status === 'draft').length
+  const selectedSentCount = selectedBookable.length - selectedDraftCount
+  const selectedSendable = selectedInvoices.filter(isListSendable)
 
   async function handleBulkBook() {
-    if (selectedIds.size === 0) return
+    const ids = selectedBookable.map((inv) => inv.id)
+    if (ids.length === 0) return
     setIsBulkBooking(true)
     try {
       const res = await fetch('/api/invoices/bulk-book', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: Array.from(selectedIds) }),
+        body: JSON.stringify({ ids }),
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(getErrorMessage(json, { statusCode: res.status }))
+      // A batch a company switch in another tab stopped part-way: the tab
+      // guard checks which company is active and raises its dialog.
+      noteActiveCompanyChanged(json.data?.stopped)
 
       const summary = json.data?.summary as { booked: number; failed: number } | undefined
       const results = (json.data?.results ?? []) as Array<{ id: string; status: string; error?: string }>
@@ -1018,18 +1178,15 @@ export default function InvoicesPage() {
         toast({
           title: t('bulk_book_success_title'),
           description: t('bulk_book_success_description', {
-            count: summary?.booked ?? selectedIds.size,
+            count: summary?.booked ?? ids.length,
           }),
         })
       }
       setShowBulkBookConfirm(false)
       // Only the booked rows leave the selection: the failed ones stay ticked
-      // so they can be found, fixed and booked again.
-      if (failedResults.length > 0) {
-        selection.deselect(results.filter((r) => r.status === 'booked').map((r) => r.id))
-      } else {
-        selection.clear()
-      }
+      // so they can be found, fixed and booked again, and so do the ticked
+      // rows Bokför does not take.
+      selection.deselect(failedResults.length > 0 ? results.filter((r) => r.status === 'booked').map((r) => r.id) : ids)
       fetchInvoices()
     } catch (err) {
       toast({
@@ -1161,6 +1318,7 @@ export default function InvoicesPage() {
       <PageHeader
         title={t(isQuotesList ? 'title_quotes' : 'title')}
         meta={reskontraTie ? <ReskontraTieSentence tie={reskontraTie} ledger="customer" /> : undefined}
+        reserveMeta={reskontraExpected && !isQuotesList && !isInvoicer}
         action={<>
           {isQuotesList ? (
             // One way to make a quote, so a plain button: no modes to remember.
@@ -1199,7 +1357,8 @@ export default function InvoicesPage() {
             options={segmentTabs.map((tab) => ({
               value: tab,
               label: t(TAB_LABEL_KEYS[tab]),
-              count: tabCounts[tab],
+              // Not known until the list is read: a 0 then would be a claim.
+              count: isLoading || loadFailed ? undefined : tabCounts[tab],
             }))}
           />
         </div>
@@ -1314,6 +1473,8 @@ export default function InvoicesPage() {
           {tCommon('refresh_failed')}
         </AttnLine>
       ) : (
+        // With the rows, not before them: it moved the list's skeleton.
+        !isLoading &&
         !isQuotesList &&
         registerCoverage.has_pre_register_invoices &&
         registerCoverage.covers_from && (
@@ -1355,11 +1516,40 @@ export default function InvoicesPage() {
             {tCollections('bulk_send', { count: selectedIds.size })}
           </Button>
         ) : (
-          <Button onClick={() => setShowBulkBookConfirm(true)}>
-            {bulkMode === 'issue'
-              ? t('bulk_book_and_send_action', { count: selectedIds.size })
-              : t('bulk_book_action', { count: selectedIds.size })}
-          </Button>
+          <>
+            {selectedBookable.length > 0 && (
+              <Button onClick={() => setShowBulkBookConfirm(true)}>
+                {bulkMode === 'issue'
+                  ? t('bulk_book_and_send_action', { count: selectedBookable.length })
+                  : t('bulk_book_action', { count: selectedBookable.length })}
+              </Button>
+            )}
+            {selectedSendable.length > 0 && (
+              <Button
+                variant={selectedBookable.length > 0 ? 'outline' : 'default'}
+                onClick={() =>
+                  setBulkSendInvoices(
+                    selectedSendable.map((inv) => ({
+                      id: inv.id,
+                      invoiceNumber: inv.invoice_number,
+                      customerName: (inv.customer as { name: string } | null)?.name ?? null,
+                      invoiceDate: inv.invoice_date,
+                      // The amount the row shows (öresavrundning applied).
+                      shownAmount: getDisplayTotal(
+                        { total: Number(inv.total), currency: inv.currency, ore_rounding: inv.ore_rounding },
+                        { ore_rounding: oreRounding },
+                      ).displayed,
+                      currency: inv.currency,
+                    })),
+                  )
+                }
+              >
+                {bulkMode === 'issue' && selectedSendable.every((inv) => inv.status === 'draft')
+                  ? t('bulk_send_action', { count: selectedSendable.length })
+                  : t('bulk_send_action_plain', { count: selectedSendable.length })}
+              </Button>
+            )}
+          </>
         )}
       </BulkSelectionBar>
 
@@ -1380,17 +1570,16 @@ export default function InvoicesPage() {
       )}
 
       {isLoading ? (
-        <LateReveal>
-          {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-12" />
-              <Skeleton className="h-3.5 w-48" />
-              <Skeleton className="ml-auto hidden h-3.5 w-20 sm:block" />
-              <Skeleton className="h-3.5 w-20" />
-              <Skeleton className="h-3.5 w-16" />
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={6}
+          columns={[
+            { bar: 'w-12' },
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-20', cell: 'hidden sm:table-cell', right: true },
+            { bar: 'w-20', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailed && invoices.length === 0 ? (
         <LoadError
           title={t(isQuotesList ? 'quotes_load_failed_title' : 'load_failed_title')}
@@ -1433,6 +1622,16 @@ export default function InvoicesPage() {
             description={t('quotes_empty_description')}
             actionLabel={canWrite ? t('create_quote') : undefined}
             onAction={canWrite ? openNewQuote : undefined}
+          />
+        ) : invoices.length === 0 && emptyYear ? (
+          // Nothing in the chosen räkenskapsår, rows in others: name the year
+          // and offer the current one, never "try another tab".
+          <FiscalYearEmpty
+            offer={emptyYear}
+            icon={<DocumentTextIcon className="h-6 w-6" />}
+            title={(year) => t(isQuotesList ? 'quotes_empty_year_title' : 'empty_year_title', { year })}
+            description={t(isQuotesList ? 'quotes_empty_year_description' : 'empty_year_description')}
+            onScopeChange={resetPaging}
           />
         ) : (
           <DataListEmpty
@@ -1502,9 +1701,97 @@ export default function InvoicesPage() {
               </tr>
             </thead>
             <tbody className="stagger-enter">
-              {visibleRows.map(({ row: invoice, groupKey }, index) => {
-                const prevKey = index > 0 ? visibleRows[index - 1].groupKey : undefined
-                const showHeader = showGroupHeaders && groupKey !== null && groupKey !== prevKey
+              {visibleLines.map((line, index) => {
+                if (line.kind === 'header' && foldsByCustomer) {
+                  // The customer row: the customer, how many invoices, their
+                  // sum, a tick for all of them, and a click folds them out.
+                  const key = line.key
+                  const open = !line.folded
+                  const ids = customerSelectableIds.get(key) ?? []
+                  const ticked = ids.filter((id) => selectedIds.has(id)).length
+                  const meta = groupMeta.get(key)
+                  const name = key === UNKNOWN_GROUP_KEY ? t('group_unknown') : (meta?.label ?? key)
+                  const totals = customerTotals.get(key) ?? []
+                  return (
+                    <tr
+                      key={`customer-${key}`}
+                      className={cn(
+                        'group cursor-pointer transition-colors duration-150 hover:bg-secondary/35',
+                        ticked > 0 && ticked === ids.length && 'bg-secondary/40',
+                      )}
+                      onClick={() => toggleCustomerOpen(key)}
+                    >
+                      {showSelection && (
+                        <td
+                          className={cn(TD_CLASS, 'w-[26px] !pl-1 py-[9px] select-none')}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {ids.length > 0 && (
+                            <RowSelectCheckbox
+                              checked={ticked === 0 ? false : ticked === ids.length ? true : 'indeterminate'}
+                              revealed={selectedIds.size > 0}
+                              onCheckedChange={() => toggleCustomerSelection(ids)}
+                              aria-label={t('bulk_select_customer', { customer: name })}
+                            />
+                          )}
+                        </td>
+                      )}
+                      <td colSpan={2} className={cn(TD_CLASS, 'max-w-0 w-full')}>
+                        <button
+                          type="button"
+                          aria-expanded={open}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            toggleCustomerOpen(key)
+                          }}
+                          className="flex max-w-full items-center gap-1.5 rounded-sm text-left font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70"
+                        >
+                          <ChevronRightIcon
+                            className={cn(
+                              'h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150',
+                              open && 'rotate-90',
+                            )}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate" title={name}>
+                            {name}
+                          </span>
+                          <span className="shrink-0 font-normal tabular-nums text-muted-foreground">
+                            ({meta?.count ?? 0})
+                          </span>
+                        </button>
+                      </td>
+                      <td className={cn(TD_CLASS, 'hidden sm:table-cell')} />
+                      <td className={cn(TD_CLASS, 'whitespace-nowrap text-right font-medium tabular-nums rr-mask')}>
+                        {totals
+                          .map((total) =>
+                            formatRowAmount(total.amount, total.currency, {
+                              listMixesCurrencies: mixesCurrencies || totals.length > 1,
+                            }),
+                          )
+                          .join(' · ')}
+                      </td>
+                      {showRotRut && <td className={TD_CLASS} />}
+                      <td className={TD_CLASS} />
+                    </tr>
+                  )
+                }
+                if (line.kind === 'header') {
+                  return (
+                    <tr key={`group-${line.key}`} data-no-stagger>
+                      <td
+                        colSpan={(showSelection ? 6 : 5) + (showRotRut ? 1 : 0)}
+                        className={cn(
+                          'border-b-hairline px-1 pb-1.5 text-xs font-medium text-muted-foreground',
+                          index === 0 ? 'pt-4' : 'pt-6',
+                        )}
+                      >
+                        {groupHeaderLabel(line.key)}
+                      </td>
+                    </tr>
+                  )
+                }
+                const invoice = line.row
                 const status = statusDescriptor(invoice)
                 const rotRutState = showRotRut ? rotRutListStateOf(invoice) : null
                 const isCreditNote = isCreditNoteDocument(invoice)
@@ -1516,6 +1803,7 @@ export default function InvoicesPage() {
                 const number = invoice.is_self_billed
                   ? invoiceDisplayNumber(invoice)
                   : invoice.invoice_number
+                const marking = invoice.invoice_marking?.trim() || null
                 // Doc-type marker only where the view doesn't already imply it.
                 const typeMarker =
                   activeTab === 'all' && !isQuotesList
@@ -1528,21 +1816,8 @@ export default function InvoicesPage() {
                           : null
                     : null
                 return (
-                  <Fragment key={invoice.id}>
-                  {showHeader && (
-                    <tr data-no-stagger>
-                      <td
-                        colSpan={(showSelection ? 6 : 5) + (showRotRut ? 1 : 0)}
-                        className={cn(
-                          'border-b-hairline px-1 pb-1.5 text-xs font-medium text-muted-foreground',
-                          index === 0 ? 'pt-4' : 'pt-6',
-                        )}
-                      >
-                        {groupHeaderLabel(groupKey)}
-                      </td>
-                    </tr>
-                  )}
                   <tr
+                    key={invoice.id}
                     className={cn(
                       'group cursor-pointer transition-colors duration-150 hover:bg-secondary/35',
                       ROW_TONE_CLASS[invoiceRowTone(invoice, today)],
@@ -1593,6 +1868,13 @@ export default function InvoicesPage() {
                       <span className="block truncate" title={(invoice.customer as { name: string })?.name ?? undefined}>
                         {(invoice.customer as { name: string })?.name ?? '-'}
                       </span>
+                      {/* What the invoice is about, so several invoices to the
+                          same customer tell apart without opening each one. */}
+                      {marking && (
+                        <span className="block truncate text-xs text-muted-foreground" title={marking}>
+                          {marking}
+                        </span>
+                      )}
                     </td>
                     <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right date-figures text-muted-foreground sm:table-cell')}>
                       {docType === 'quote'
@@ -1611,11 +1893,12 @@ export default function InvoicesPage() {
                       )}
                       title={
                         invoice.currency !== 'SEK' && invoice.total_sek
-                          ? formatRowAmount(Number(invoice.total_sek))
+                          ? // The krona figure of a foreign-currency row: always "kr".
+                            formatRowAmount(Number(invoice.total_sek), 'SEK', { listMixesCurrencies: true })
                           : undefined
                       }
                     >
-                      {formatRowAmount(displayedTotal, invoice.currency)}
+                      {formatRowAmount(displayedTotal, invoice.currency, { listMixesCurrencies: mixesCurrencies })}
                     </td>
                     {showRotRut && (
                       <td className={cn(TD_CLASS, 'whitespace-nowrap')}>
@@ -1633,7 +1916,6 @@ export default function InvoicesPage() {
                       </span>
                     </td>
                   </tr>
-                  </Fragment>
                 )
               })}
             </tbody>
@@ -1644,7 +1926,7 @@ export default function InvoicesPage() {
       {!isLoading && (
         <ShowMoreFooter
           shown={visibleCount}
-          total={flatRows.length}
+          total={lineTotal}
           onMore={() => setVisibleCount((count) => count + SHOW_MORE_STEP)}
         />
       )}
@@ -1669,7 +1951,7 @@ export default function InvoicesPage() {
         }}
         onConfirm={handleBulkBook}
         isSubmitting={isBulkBooking}
-        title={t('bulk_book_confirm_title', { count: selectedIds.size })}
+        title={t('bulk_book_confirm_title', { count: selectedBookable.length })}
         warningText={t('bulk_book_confirm_warning')}
         confirmLabel={t('bulk_book_confirm_label')}
       >
@@ -1682,6 +1964,26 @@ export default function InvoicesPage() {
           )}
         </div>
       </ConfirmationDialog>
+
+      {/* "Bokför och skicka", "Skicka": each ticked invoice goes the way its
+          customer card says, through its own send route; the dialog lists the
+          way of each before anything goes out, and what came of each after. */}
+      {bulkSendInvoices && (
+        <BulkSendInvoicesDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setBulkSendInvoices(null)
+          }}
+          invoices={bulkSendInvoices}
+          booksAtIssue={bulkMode === 'issue'}
+          onCompanyChanged={noteActiveCompanyChanged}
+          onDone={(sentIds) => {
+            // What went out leaves the selection; the rest stays ticked so it can be found and fixed.
+            selection.deselect(sentIds)
+            void fetchInvoices()
+          }}
+        />
+      )}
 
       {/* "Skicka till inkasso (N)": each ticked invoice with its bank check
           and first step; the ones that need a person are held with why. */}

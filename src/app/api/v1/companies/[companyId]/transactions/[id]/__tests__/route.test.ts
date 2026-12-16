@@ -70,7 +70,10 @@ vi.mock('@/lib/bookkeeping/invoice-entries', () => ({
   createInvoicePaymentJournalEntry: createInvPmtJE,
   createInvoiceCashEntry: createInvCashJE,
 }))
-vi.mock('@/lib/bookkeeping/supplier-invoice-entries', () => ({
+// The line builders stay real: a storno of the row's own booking waits until
+// every account the generated payment books resolves.
+vi.mock('@/lib/bookkeeping/supplier-invoice-entries', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/supplier-invoice-entries')>()),
   createSupplierInvoicePaymentEntry: createSupplierInvPmtJE,
   createSupplierInvoiceCashEntry: createSupplierInvCashJE,
 }))
@@ -503,7 +506,11 @@ describe('POST :id/uncategorize', () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
         company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
-        transactions: { data: { id: TX_ID, journal_entry_id: JE_ID }, error: null },
+        // The row as the door reads it, then as the storno's release left it.
+        transactions: [
+          { data: { id: TX_ID, journal_entry_id: JE_ID }, error: null },
+          { data: { journal_entry_id: null }, error: null },
+        ],
         journal_entries: { data: { id: JE_ID, status: 'posted' }, error: null },
       }).supabase,
     )
@@ -1296,7 +1303,8 @@ describe('POST :id/match-supplier-invoice', () => {
               currency: 'SEK',
               exchange_rate: null,
               supplier: { name: 'Acme', supplier_type: 'swedish_business' },
-              items: [],
+              // Its row: under kontantmetoden the payment books it.
+              items: [{ id: 'item-1', account_number: '5410', line_total: amounts.remaining, vat_rate: 0, vat_amount: 0 }],
             },
             error: null,
           },

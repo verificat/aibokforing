@@ -24,8 +24,9 @@ import type { CompanyUsage, CompanyUsageLine } from '@/lib/usage/summary'
  * the company.
  *
  * Below the table, each service on offer has its row: it stops at what is
- * included until the company asks for more (Begär fler) and an operator opens
- * the charge, which then holds month after month.
+ * included until an owner or an admin opens the charge there, at the price
+ * the row and its dialog state; any other member asks from the same row.
+ * The charge then holds month after month.
  */
 export function UsagePanel() {
   const t = useTranslations('settings_billing')
@@ -72,9 +73,11 @@ export function UsagePanel() {
   }
 
   const month = monthName(usage.period, locale)
-  const lines = usage.lines.filter((line) => line.used > 0 || (line.unit_price_ore ?? 0) > 0)
+  // The Peppol add-on shows only while it is on, and is ordered on the
+  // Peppol page, not asked for here.
+  const lines = usage.lines.filter((line) => (line.kind === 'peppol_addon' ? line.used > 0 : line.used > 0 || (line.unit_price_ore ?? 0) > 0))
   const anyBilled = lines.some((line) => line.billed)
-  const offered = usage.lines.filter((line) => line.offered)
+  const offered = usage.lines.filter((line) => line.offered && line.kind !== 'peppol_addon')
 
   if (lines.length === 0) return <p className="text-[13px] text-muted-foreground">{t('usage_empty', { month })}</p>
 
@@ -113,7 +116,13 @@ export function UsagePanel() {
       {offered.length > 0 && (
         <SettingsGroup className="mt-6" label={t('usage_charges_label')} help={t('usage_charges_help')}>
           {offered.map((line) => (
-            <UsageChargeRow key={line.kind} line={line} paying={usage.paying} starting={usage.subscription_starting === true} />
+            <UsageChargeRow
+              key={line.kind}
+              line={line}
+              paying={usage.paying}
+              starting={usage.subscription_starting === true}
+              onOpened={() => setReloadKey((k) => k + 1)}
+            />
           ))}
         </SettingsGroup>
       )}
@@ -122,21 +131,26 @@ export function UsagePanel() {
 }
 
 /**
- * One service on offer: stopping at what is included, with Begär fler, or
- * open at its price since a date. Nobody paying for the company (a trial)
- * stops it at what is included, and the row says so instead: that a
- * subscription is needed, or that more opens once the subscription started
- * during the trial has its first charge. Bank payments
- * ask through their own request, which also asks how many a month.
+ * One service on offer: stopping at what is included, or open at its price
+ * since a date. Nobody paying for the company (a trial) stops it at what is
+ * included, and the row says so instead: that a subscription is needed, or
+ * that more opens once the subscription started during the trial has its
+ * first charge. For an owner or an admin the button opens a small dialog
+ * that states the price, and its one button opens the charge at once. Any
+ * other member is told who opens it, and the button asks (the request is
+ * mailed to support). Bank payments have their own dialog and their own
+ * rule for who opens (lib/payments/allowance.ts).
  */
-function UsageChargeRow({ line, paying, starting }: { line: CompanyUsageLine; paying: boolean; starting: boolean }) {
+function UsageChargeRow({ line, paying, starting, onOpened }: { line: CompanyUsageLine; paying: boolean; starting: boolean; onOpened: () => void }) {
   const t = useTranslations('settings_billing')
   const { role } = useCompany()
   const { canWrite, lockedTitle } = useViewerLock()
   const { formatDateLong } = useFormat()
-  const [requesting, setRequesting] = useState(false)
+  const [opening, setOpening] = useState(false)
   const price = formatCurrency((line.unit_price_ore ?? 0) / 100)
-  const canRequest = paying && !line.accepted && role !== null
+  const offered = paying && !line.accepted && role !== null
+  // Accepting a price for the company is an owner's or an admin's (the server holds the same rule); bank payments keep their own.
+  const opens = line.kind === 'bank_payment' || role === 'owner' || role === 'admin'
   // A kind included once stops at its amount in all, not at what this month has left of it.
   const included = line.included_once ?? line.included ?? 0
 
@@ -149,25 +163,33 @@ function UsageChargeRow({ line, paying, starting }: { line: CompanyUsageLine; pa
             : t('usage_charge_needs_subscription', { included, price })
           : line.accepted && line.accepted_at
             ? t('usage_charge_on', { price, included, date: formatDateLong(line.accepted_at) })
-            : t('usage_charge_off', { included, price })}
+            : opens
+              ? t('usage_charge_off', { included, price })
+              : t('usage_charge_off_ask', { included, price })}
       </SettingsRowNote>
-      {canRequest && (
+      {offered && (
         <SettingsRowEnd>
-          <Button variant="outline" onClick={() => setRequesting(true)} disabled={!canWrite} title={lockedTitle}>
-            {t('usage_charge_request')}
+          <Button variant="outline" onClick={() => setOpening(true)} disabled={!canWrite} title={lockedTitle}>
+            {opens ? t('usage_charge_open', { included }) : t('usage_charge_ask', { included })}
           </Button>
         </SettingsRowEnd>
       )}
-      {requesting &&
+      {opening &&
         (line.kind === 'bank_payment' ? (
-          <RequestMorePaymentsDialog included={line.included} onOpenChange={setRequesting} />
+          <RequestMorePaymentsDialog included={line.included} offer={{ unitPriceOre: line.unit_price_ore ?? 0 }} onOpenChange={setOpening} onOpened={onOpened} />
         ) : (
           <UsageLimitDialog
             kind={line.kind}
             included={included}
             unitPriceOre={line.unit_price_ore ?? 0}
-            open={requesting}
-            onOpenChange={setRequesting}
+            reached={false}
+            open={opening}
+            onOpenChange={setOpening}
+            // The panel reads the usage again and the row shows the charge open, with its date: that is the confirmation.
+            onOpened={() => {
+              setOpening(false)
+              onOpened()
+            }}
           />
         ))}
     </SettingsRow>
@@ -185,7 +207,8 @@ function includedCell(line: CompanyUsageLine, t: Translate): string {
 function priceCell(line: CompanyUsageLine, t: Translate): string {
   if (line.unit_price_ore === null) return '–'
   if (line.unit_price_ore === 0) return t('usage_included')
-  return t('usage_unit_price', { price: formatCurrency(line.unit_price_ore / 100) })
+  const price = formatCurrency(line.unit_price_ore / 100)
+  return line.kind === 'peppol_addon' ? t('usage_unit_price_month', { price }) : t('usage_unit_price', { price })
 }
 
 /** "oktober" / "October" for 2026-10, in the viewer's language. */

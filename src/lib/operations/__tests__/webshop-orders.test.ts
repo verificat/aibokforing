@@ -9,7 +9,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { createLogger } from '@/lib/logger'
-import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersGet, webshopOrdersList } from '../webshop-orders'
+import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersCreateInvoice, webshopOrdersGet, webshopOrdersList } from '../webshop-orders'
 import { webshopOrderBookingStatus } from '@/lib/webshop-orders/booking-status'
 import { webshopOrderWarnings } from '@/lib/webshop-orders/service'
 import { resolveOrderFx } from '@/lib/webshop-orders/book-order'
@@ -50,11 +50,15 @@ function order(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     customer_email: null,
     customer_orgnr: null,
     customer_country: 'SE',
+    customer_country_taxed: false,
+    customer_address_country: null,
     customer_address_line1: null,
     customer_address_line2: null,
     customer_postal_code: null,
     customer_city: null,
+    customer_vat_number: null,
     ships_nothing: false,
+    ships_everything: false,
     payment_method: 'shopify_payments',
     payment_method_title: null,
     gateway_reference: null,
@@ -107,6 +111,13 @@ describe('webshop-orders: contract', () => {
     expect(webshopOrdersBook.mcp?.stage?.pendingType).toBe('book_webshop_order')
   })
 
+  it('names the refusals of the same order from Kustom and from the shop feed to an agent (#3810)', () => {
+    for (const code of ['WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE', 'WEBSHOP_ORDER_BOOKED_FROM_BOTH_SOURCES', 'WEBSHOP_ORDER_BOOKS_FROM_SHOP_FEED']) {
+      expect(webshopOrdersBook.errorCodes).toContain(code)
+      expect(webshopOrdersCreateInvoice.errorCodes).toContain(code)
+    }
+  })
+
   it('books a day as a high-risk, irreversible bookkeeping:write staged as book_webshop_day, pinning the reviewed rows', () => {
     expect(webshopOrdersBookDay.kind).toBe('write')
     expect(webshopOrdersBookDay.scope).toBe('bookkeeping:write')
@@ -153,8 +164,8 @@ describe('webshop-orders: contract', () => {
       order_number: '#1042',
       journal_entry: { entry_date: '2026-10-14', fiscal_period_id: 'fp-1', description: 'Order #1042' },
     }
-    expect(stage.title({}, preview)).toBe('Bokför order #1042')
-    expect(stage.title({}, undefined)).toBe('Bokför webshoporder')
+    expect(stage.title({}, preview).text).toBe('Bokför order #1042')
+    expect(stage.title({}, undefined).text).toBe('Bokför webshoporder')
     expect(stage.pinParams!({ webshop_order_id: 'o', lines: [] }, preview)).toEqual({
       webshop_order_id: 'o',
       lines: [],
@@ -215,7 +226,10 @@ describe('webshopOrderWarnings', () => {
       'country_outside_sweden',
       'unsupported_vat_rate',
     ])
-    expect(codes(order({ vat_breakdown: [] }))).toEqual(['vat_breakdown_missing'])
+    const lines = [{ name: 'Vara', quantity: 1, total: 100, total_tax: 25, vat_rate: 25 }]
+    expect(codes(order({ vat_breakdown: [], line_items: lines }))).toEqual(['vat_breakdown_missing'])
+    // Without lines that name the rate the suggestion leaves revenue and VAT out.
+    expect(codes(order({ vat_breakdown: [] }))).toEqual(['vat_breakdown_missing', 'vat_breakdown_gap'])
   })
 
   it('drops the outside-Sweden hints for buckets the store\'s country rules book (crm#1032)', () => {

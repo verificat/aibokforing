@@ -3,6 +3,7 @@ import { detectEncoding, decodeBuffer, parseSIEFile } from '@/lib/import/sie-par
 import { suggestSIEMappings } from '@/lib/import/sie-preview-mappings'
 import { BAS_REFERENCE } from '@/lib/bookkeeping/bas-data'
 import { withRouteContext } from '@/lib/api/with-route-context'
+import { readFormOr400 } from '@/lib/api/read-form'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { SIEJobMappingsSchema, SIEJobOptionsSchema } from '@/lib/api/schemas'
 import { submitSIEJob, SIEJobValidationError } from '@/lib/import/sie-jobs'
@@ -12,6 +13,7 @@ import { SIE_LIMITS } from '@/lib/import/sie-job-contract'
 import { loadMappings } from '@/lib/import/sie-import'
 import { readSIERequestFile } from '@/lib/import/sie-intake'
 import { hasSIEFileExtension } from '@/lib/import/sie-file-extensions'
+import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
 
 export const maxDuration = 300
 
@@ -19,7 +21,9 @@ export const maxDuration = 300
 export const POST = withRouteContext('sie_import.execute', async (request,ctx) => {
   const {supabase,companyId,user,log,requestId} = ctx
   try {
-    const form = await request.formData()
+    const read = await readFormOr400(request,log,requestId)
+    if (!read.ok) return read.response
+    const form = read.form
     const file = await readSIERequestFile(form,supabase,companyId)
     if (!(file instanceof File)) return errorResponseFromCode('SIE_PARSE_NO_FILE',log,{requestId})
     if (!hasSIEFileExtension(file.name)) return errorResponseFromCode('SIE_PARSE_INVALID_TYPE',log,{requestId})
@@ -62,6 +66,11 @@ export const POST = withRouteContext('sie_import.execute', async (request,ctx) =
     // travel with the structured code so the client can name them instead of
     // the registry's generic sentence.
     if (error instanceof SIEJobValidationError) return sieJobValidationResponse(error,log,requestId)
+    // The database refused the session's own write (42501), not the file:
+    // the active company was switched in another tab after the door let the
+    // upload in. The job is created last, so nothing started; the tab is told
+    // as for any write from another company's tab, not that it lacks rights.
+    if (refusedByCompanyContext(error)) return errorResponseFromCode('ACTIVE_COMPANY_CHANGED',log,{requestId})
     return errorResponse(error,log,{requestId})
   }
 },{requireWrite:true})

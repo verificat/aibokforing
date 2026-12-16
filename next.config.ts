@@ -113,9 +113,12 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: projectRoot,
     // Browser bundles get a copy of the error registry without the
-    // agent-facing remediation texts; server code, tests and tsc read the
-    // real module. Rationale in the loader. The leading **/ is needed: a
-    // project-relative glob did not match in Next 16.3 (checked on a build).
+    // agent-facing remediation texts, in two parts: the code names in the
+    // first load, the sentences in a chunk fetched after the page (the same
+    // file imported with ?texts, which this rule also matches). Server code,
+    // tests and tsc read the real module. Rationale in the loader. The
+    // leading **/ is needed: a project-relative glob did not match in Next
+    // 16.3 (checked on a build).
     rules: {
       '**/src/lib/errors/structured-errors.ts': {
         condition: { all: ['browser', { not: 'foreign' }] },
@@ -226,16 +229,21 @@ const nextConfig: NextConfig = {
         destination: '/settings/company',
         permanent: false,
       },
+      // The export rows were a tab of the import page until 2026-12; an
+      // address from before still carries ?view=export. The fragment that
+      // names a row (#sie-export, #full-archive) follows the redirect, and
+      // ?history=sie, which named the import history, stays on the import page.
+      {
+        source: '/import',
+        has: [{ type: 'query', key: 'view', value: 'export' }],
+        missing: [{ type: 'query', key: 'history' }],
+        destination: '/export',
+        permanent: false,
+      },
       // The Stripe connect/sync surface moved to the import page (2026-07).
       {
         source: '/settings/payments',
         destination: '/import?mode=stripe',
-        permanent: false,
-      },
-      // The Inköp landing until 2026-09-09: the invoice list says more.
-      {
-        source: '/purchases',
-        destination: '/supplier-invoices',
         permanent: false,
       },
       // The Avstämning account list merged into Konton (2026-10-18): the bare

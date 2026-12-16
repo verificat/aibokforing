@@ -73,6 +73,7 @@ const BALANCE_ACCOUNT_OPTIONS: Record<AccrualDirection, Array<{ value: string; l
 export default function AccrualPeriodControl({
   direction,
   amount,
+  limitAmount,
   currency,
   exchangeRate,
   value,
@@ -87,8 +88,14 @@ export default function AccrualPeriodControl({
   fiscalYearEnd = null,
 }: {
   direction: AccrualDirection
-  /** Net line amount (ex VAT), in `currency`: drives the preview and the K2 hint. */
+  /** Net line amount (ex VAT), in `currency`: drives the preview and, without `limitAmount`, the K2 hint. */
   amount: number
+  /**
+   * The amount the K2 hint is measured on, in `currency`, where the caller
+   * has the whole invoice: its rows together, since the limit is tested per
+   * faktura (K2 2.4), never per line. Missing, the line's own `amount`.
+   */
+  limitAmount?: number
   /** ISO code of `amount`. Missing is treated as SEK (the editors' default). */
   currency?: string | null
   /**
@@ -204,7 +211,8 @@ export default function AccrualPeriodControl({
   // compare the raw foreign amount against a SEK threshold.
   const thresholdSek = accrualThresholdSek({ entityType, framework, fiscalYearStart, fiscalYearEnd })
   const showMaterialityHint =
-    thresholdSek !== null && shouldShowK2AccrualHint({ amount, currency, exchangeRate, thresholdSek })
+    thresholdSek !== null &&
+    shouldShowK2AccrualHint({ amount: limitAmount ?? amount, currency, exchangeRate, thresholdSek })
   const materialityHintKey = accrualHintKey(entityType)
 
   // Against the value this render shows, never a form row (#112).
@@ -313,7 +321,7 @@ export default function AccrualPeriodControl({
 }
 
 /** '2026-11-30' → 'november 2026' (sv) / 'November 2026' (en). */
-function formatPeriodMonth(date: string, locale: string): string {
+export function formatPeriodMonth(date: string, locale: string): string {
   const year = Number(date.slice(0, 4))
   const month = Number(date.slice(5, 7))
   return new Intl.DateTimeFormat(locale === 'en' ? 'en-US' : 'sv-SE', {

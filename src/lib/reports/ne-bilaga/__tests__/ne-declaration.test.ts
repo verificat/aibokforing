@@ -44,7 +44,7 @@ const PRE_CLOSING_ROWS: TrialBalanceRow[] = [
   row('6110', 'Kontorsmateriel', 30_000),
 ]
 
-function makeSupabase() {
+function makeSupabase(address?: { postal_code: string | null; city: string | null }) {
   return {
     from: (table: string) => {
       if (table === 'fiscal_periods') {
@@ -81,6 +81,7 @@ function makeSupabase() {
                   postal_code: '11122',
                   city: 'Stockholm',
                   email: 'test@example.com',
+                  ...address,
                 },
                 error: null,
               }),
@@ -134,7 +135,7 @@ describe('generateNEDeclaration: sida 2 R12-R14 from the tax adjustments', () =>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const result = await generateNEDeclaration(makeSupabase() as any, COMPANY_ID, PERIOD_ID)
 
-    // 4 000,60 + 120 kr, öre truncated (SFL 22 kap. 1 §).
+    // 4 000,60 + 120 kr, öre truncated (hela kronor on the NE-bilaga).
     expect(result.sida2).toEqual({ R12: result.rutor.R11, R13: 4_120, R14: 49 })
     expect(result.sida2Breakdown.R13.items.map((item) => item.accountNumber)).toEqual(['6072', '8423'])
     expect(result.sida2Breakdown.R14.items.map((item) => item.accountNumber)).toEqual(['8314'])
@@ -271,6 +272,19 @@ describe('generateNEDeclaration: R11 equals the booked result', () => {
     expect(() => generateNESRUSubmission(result)).toThrow(/8470/)
   })
 
+  it('leaves INFO.SRU out for a firm without postort instead of writing a placeholder, and still gives the file', async () => {
+    // The NE is imported in the e-tjänst Inkomstdeklaration 1 from
+    // BLANKETTER.SRU alone (#4774), so the address does not refuse it.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result = await generateNEDeclaration(makeSupabase({ postal_code: '11122', city: null }) as any, COMPANY_ID, PERIOD_ID)
+
+    expect(result.sruBlockers).toEqual([])
+    expect(result.warnings).toContainEqual(expect.stringContaining('Företagsuppgifterna saknar postort. INFO.SRU lämnas därför utanför ZIP-filen.'))
+    const submission = generateNESRUSubmission(result)
+    expect(submission.infoSru).toBeNull()
+    expect(submission.blanketterSru).toContain('#BLANKETT NE-')
+  })
+
   it('refuses even when unmapped accounts cancel out, since the rutor still miss them', async () => {
     vi.mocked(generateTrialBalance).mockResolvedValue({
       rows: [
@@ -290,7 +304,7 @@ describe('generateNEDeclaration: R11 equals the booked result', () => {
     expect(result.sruBlockers[0]).not.toContain('R11 blir')
   })
 
-  it('truncates öre toward zero in every ruta (SFL 22 kap. 1 §), not to the nearest krona', async () => {
+  it('truncates öre toward zero in every ruta (the NE-bilaga takes hela kronor), not to the nearest krona', async () => {
     vi.mocked(generateTrialBalance).mockResolvedValue({
       rows: [
         row('3001', 'Försäljning', -100_000.75),
@@ -471,12 +485,14 @@ describe('generateNEDeclaration: balansräkning (B1-B16)', () => {
 
     const result = await generateNEDeclaration(makeSupabase() as never, COMPANY_ID, PERIOD_ID)
 
-    expect(result.balans).toMatchObject({ B4: 30_000, B9: 120_000, B15: 10_000, B16: 20_000, B10: 120_000 })
+    // The file declares a förenklat årsbokslut, so the momsskuld is B14 (SKV 282).
+    expect(result.balans).toMatchObject({ B4: 30_000, B9: 120_000, B14: 20_000, B15: 10_000, B16: 0, B10: 120_000 })
     expect(result.rutor.R11).toBe(30_000)
     expect(result.warnings.join(' ')).not.toMatch(/balansräkning/)
     const sru = generateNESRUSubmission(result).blanketterSru
     expect(sru).toContain('#UPPGIFT 7300 120000')
     expect(sru).toContain('#UPPGIFT 7600 30000')
+    expect(sru).toContain('#UPPGIFT 7381 20000')
   })
 
   it('warns by name about a balance account the table leaves out', async () => {
@@ -489,7 +505,10 @@ describe('generateNEDeclaration: balansräkning (B1-B16)', () => {
 
     const result = await generateNEDeclaration(makeSupabase() as never, COMPANY_ID, PERIOD_ID)
 
-    expect(result.warnings).toContainEqual(expect.stringContaining('Konto 2510 Skatteskulder'))
+    const warning = result.warnings.find((w) => w.includes('Konto 2510 Skatteskulder'))
+    expect(warning).toBeDefined()
+    expect(warning).not.toMatch(/ska vara tom/)
+    expect(warning).toContain('B14 Skatteskulder tar skulder för moms, punktskatt, arbetsgivaravgifter och personalskatt')
     expect(result.sruBlockers).toEqual([])
   })
 })

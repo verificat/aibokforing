@@ -92,6 +92,7 @@ export function buildFinancialFixedAssetsNote(rows: readonly Row[], noteNumber: 
   )
   if (financial.length === 0) return null
   const blocks: string[] = []
+  const posts: string[] = []
   for (const mapping of K2_BR_MAPPINGS) {
     const label = POST_LABELS[mapping.concept]
     if (!label) continue
@@ -118,9 +119,51 @@ export function buildFinancialFixedAssetsNote(rows: readonly Row[], noteNumber: 
     }
     lines.push(`  Utgående redovisat värde: ${fmt(cost.closing + impairment.closing)}`)
     blocks.push(lines.join('\n'))
+    posts.push(mapping.concept)
   }
   if (blocks.length === 0) return null
-  return { number: noteNumber, title: 'Finansiella anläggningstillgångar', body: blocks.join('\n\n') }
+  return { number: noteNumber, title: 'Finansiella anläggningstillgångar', body: blocks.join('\n\n'), posts }
+}
+
+/**
+ * Whether the year's ledger holds nedskrivningar of immateriella or
+ * materiella anläggningstillgångar (ÅRL 4 kap. 5 §, K3 kapitel 27): an
+ * impairment account of 1000-1299 at the start of the year or moved in it.
+ * The register books its write-downs on the same accounts, so these are the
+ * nedskrivningar the notes on anläggningstillgångar disclose. Finansiella
+ * anläggningstillgångar (13xx) are not read here: chapter 11 values its own
+ * (27.1 c), and andelar i dotter-, intresse- och gemensamt styrda företag
+ * are holdsShareImpairments'.
+ */
+export function holdsFixedAssetImpairments(rows: readonly Row[]): boolean {
+  return rows.some((row) => row.account_number >= '1000' && row.account_number < '1300' && isImpairment(row) && moved(row))
+}
+
+/**
+ * The balance sheet posts of the finansiella anläggningstillgångar K3
+ * kapitel 27 covers: andelar i dotter-, intresse- och gemensamt styrda
+ * företag (27.1 c). Ägarintressen i övriga företag and every other
+ * finansiell anläggningstillgång are chapter 11's.
+ */
+const CHAPTER_27_SHARE_POSTS = ['AndelarKoncernforetag', 'AndelarIntresseforetagGemensamtStyrdaForetag']
+
+/**
+ * Whether the year's ledger holds nedskrivningar of andelar i dotter-,
+ * intresse- or gemensamt styrda företag (ÅRL 4 kap. 5 §, K3 27.1 c): an
+ * impairment account of those posts (BAS 1318, 1332, 1334) at the start of
+ * the year or moved in it. A write-down booked straight on the cost account
+ * is not seen, as for 1000-1299.
+ */
+export function holdsShareImpairments(rows: readonly Row[]): boolean {
+  const ranges = K2_BR_MAPPINGS.filter((mapping) => CHAPTER_27_SHARE_POSTS.includes(mapping.concept)).flatMap(
+    (mapping) => mapping.ranges,
+  )
+  return rows.some(
+    (row) =>
+      isImpairment(row)
+      && moved(row)
+      && ranges.some((range) => row.account_number >= range.start && row.account_number <= range.end),
+  )
 }
 
 /** What the register booked on one write-down account in the year, by account number. */
@@ -132,6 +175,7 @@ function isTangibleImpairmentAccount(row: Row): boolean {
 
 /** One write-down account's nedskrivningar booked outside the register (positive amounts). */
 interface OutsideRegister {
+  account: string
   name: string
   opening: number
   written: number
@@ -151,12 +195,12 @@ function outsideRegister(rows: readonly Row[], registered: RegisteredWriteDowns)
     if (!isTangibleImpairmentAccount(row)) continue
     const remainder = remainderOf(row, registered)
     if (isNothing(remainder) || !addsUpAsWriteDown(remainder)) continue
-    out.push({ name: row.account_name, ...remainder })
+    out.push({ account: row.account_number, name: row.account_name, ...remainder })
   }
   return out
 }
 
-type Remainder = Omit<OutsideRegister, 'name'>
+type Remainder = Omit<OutsideRegister, 'account' | 'name'>
 
 const emptyRow = (account: string): Row => ({
   account_number: account,
@@ -338,20 +382,39 @@ export interface PostGrossMovement {
 const DEPRECIATION_NAME = /avskrivning/i
 const COMBINED_NAME = /av-\s*och\s*nedskrivning/i
 
+/** The register's accounts of accumulated avskrivningar and of nedskrivningar. */
+interface RegisterAccounts {
+  accumulated: ReadonlySet<string>
+  writeDown: ReadonlySet<string>
+}
+
+/**
+ * What one of a post's accounts of 1000-1299 holds. An account holds
+ * accumulated avskrivningar when the register depreciates an asset on it or
+ * its name says so, and nedskrivningar when its name says so or the register
+ * wrote down on it; one that holds both, or is named for both, cannot be
+ * told apart; every other account of the post holds anskaffningsvärden.
+ */
+function accountKindOf(row: Row, registerAccounts: RegisterAccounts): 'cost' | 'accumulated' | 'writeDown' | 'combined' {
+  const name = row.account_name ?? ''
+  const writeDown = isImpairment(row) || registerAccounts.writeDown.has(row.account_number)
+  const accumulated = registerAccounts.accumulated.has(row.account_number) || DEPRECIATION_NAME.test(name)
+  if ((writeDown && accumulated) || COMBINED_NAME.test(name)) return 'combined'
+  if (writeDown) return 'writeDown'
+  return accumulated ? 'accumulated' : 'cost'
+}
+
 /**
  * The year's movement on each post's accounts of 1000-1299, split in
- * anskaffningsvärden and accumulated avskrivningar: the evidence a stated
- * omräkningsdifferens needs (statedTranslationIssues in
- * k2-fixed-asset-note.ts). An account holds accumulated avskrivningar when
- * the register depreciates an asset on it or its name says so; a write-down
- * account (by name, or one the register wrote down on) is neither, its
- * movements are read on their own; every other account of the post holds
- * anskaffningsvärden.
+ * anskaffningsvärden and accumulated avskrivningar (accountKindOf): the
+ * evidence a stated omräkningsdifferens needs (statedTranslationIssues in
+ * k2-fixed-asset-note.ts). A write-down account's movements are read on
+ * their own.
  */
 export function grossMovementsByPost(
   rows: readonly Row[],
   postOfAccount: (account: string) => string | null,
-  registerAccounts: { accumulated: ReadonlySet<string>; writeDown: ReadonlySet<string> },
+  registerAccounts: RegisterAccounts,
 ): Map<string, PostGrossMovement> {
   const movements = new Map<string, PostGrossMovement>()
   for (const row of rows) {
@@ -360,14 +423,12 @@ export function grossMovementsByPost(
     if (!post) continue
     const movement = movements.get(post) ?? { cost: 0, depreciation: 0 }
     movements.set(post, movement)
-    const name = row.account_name ?? ''
-    const writeDown = isImpairment(row) || registerAccounts.writeDown.has(row.account_number)
-    const accumulated = registerAccounts.accumulated.has(row.account_number) || DEPRECIATION_NAME.test(name)
-    if ((writeDown && accumulated) || COMBINED_NAME.test(name)) {
+    const kind = accountKindOf(row, registerAccounts)
+    if (kind === 'combined') {
       movement.depreciation = null
-    } else if (writeDown) {
+    } else if (kind === 'writeDown') {
       continue
-    } else if (accumulated) {
+    } else if (kind === 'accumulated') {
       if (movement.depreciation !== null) {
         movement.depreciation = roundOre(movement.depreciation + (row.period_credit || 0) - (row.period_debit || 0))
       }
@@ -376,6 +437,56 @@ export function grossMovementsByPost(
     }
   }
   return movements
+}
+
+/** What the accounts of one balance sheet post held at the start of the year, gross. */
+export interface PostGrossOpening {
+  /** Net debit on the post's anskaffningskonton. */
+  cost: number
+  /** Net credit on its accounts of accumulated avskrivningar; null when one of its accounts also holds nedskrivningar. */
+  depreciation: number | null
+  /** Net credit on its write-down accounts; null as `depreciation`. */
+  impairment: number | null
+  /** Net credit on all its accounts of avskrivningar and nedskrivningar. */
+  contra: number
+}
+
+/**
+ * Each post's accounts of 1000-1299 at the start of the year, split as
+ * grossMovementsByPost splits the year's movements (accountKindOf), with the
+ * write-down accounts on their own: the books a note's opening anskaffnings-
+ * värden, avskrivningar and nedskrivningar are compared with
+ * (fixedAssetGrossOpeningDifferences in k2-fixed-asset-note.ts).
+ */
+export function grossOpeningsByPost(
+  rows: readonly Row[],
+  postOfAccount: (account: string) => string | null,
+  registerAccounts: RegisterAccounts,
+): Map<string, PostGrossOpening> {
+  const openings = new Map<string, PostGrossOpening>()
+  for (const row of rows) {
+    if (row.account_number < '1000' || row.account_number >= '1300') continue
+    const post = postOfAccount(row.account_number)
+    if (!post) continue
+    const opening = openings.get(post) ?? { cost: 0, depreciation: 0, impairment: 0, contra: 0 }
+    openings.set(post, opening)
+    const debit = net(row.opening_debit, row.opening_credit)
+    const kind = accountKindOf(row, registerAccounts)
+    if (kind === 'cost') {
+      opening.cost = roundOre(opening.cost + debit)
+      continue
+    }
+    opening.contra = roundOre(opening.contra - debit)
+    if (kind === 'combined') {
+      opening.depreciation = null
+      opening.impairment = null
+    } else if (kind === 'accumulated') {
+      if (opening.depreciation !== null) opening.depreciation = roundOre(opening.depreciation - debit)
+    } else if (opening.impairment !== null) {
+      opening.impairment = roundOre(opening.impairment - debit)
+    }
+  }
+  return openings
 }
 
 /**
@@ -395,14 +506,18 @@ export function tangibleImpairmentBalance(
 /**
  * The note on nedskrivningar of immateriella and materiella
  * anläggningstillgångar booked outside the register, or null without any.
+ * `postOfAccount` names the balance sheet post of each write-down account:
+ * the posts the note is about (NoteEntry.posts).
  */
 export function buildTangibleImpairmentNote(
   rows: readonly Row[],
   noteNumber: number,
   registered: RegisteredWriteDowns = new Map(),
+  postOfAccount?: (account: string) => string | null,
 ): NoteEntry | null {
   const outside = outsideRegister(rows, registered)
   if (outside.length === 0) return null
+  const posts = [...new Set(outside.flatMap((row) => postOfAccount?.(row.account) ?? []))]
   const blocks = outside.map((row) =>
     [
       row.name,
@@ -424,5 +539,6 @@ export function buildTangibleImpairmentNote(
         : []),
       blocks.join('\n\n'),
     ].join('\n'),
+    ...(posts.length > 0 ? { posts } : {}),
   }
 }

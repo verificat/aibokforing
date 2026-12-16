@@ -1,4 +1,5 @@
 import type { EntityType } from '@/types'
+import type { NeSida2Ruta } from './sida2-fields'
 
 // NE-bilaga rutor (NE appendix boxes). Which BAS accounts feed each one:
 // NE_ACCOUNT_RANGES in ne-engine.ts (BAS kopplingstabell NE_EJ_K1).
@@ -19,8 +20,10 @@ export interface NEDeclarationRutor {
 /**
  * NE-bilaga balansräkning (sammandrag), B1-B16, at the end of the
  * räkenskapsår. Which BAS accounts feed each one: NE_BALANCE_RANGES in
- * ne-engine.ts (BAS kopplingstabell NE_EJ_K1). B10 is the form's
- * "Eget kapital (tillgångar - skulder)": assets less B11-B16.
+ * ne-engine.ts (BAS kopplingstabell NE_EJ_K1), with the förenklat
+ * årsbokslut's moms, punktskatt and arbetsgivar debts in B14 or B8
+ * (NE_FORENKLAT_TAX_GROUPS, SKV 282). B10 is the form's "Eget kapital
+ * (tillgångar - skulder)": assets less B11-B16.
  */
 export interface NEBalansRutor {
   B1: number   // Immateriella anläggningstillgångar
@@ -36,7 +39,7 @@ export interface NEBalansRutor {
   B11: number  // Obeskattade reserver
   B12: number  // Avsättningar
   B13: number  // Låneskulder
-  B14: number  // Skatteskulder (BAS: nothing is reported here for an enskild firma)
+  B14: number  // Skatteskulder: momsskuld, arbetsgivaravgifter and personalskatt (förenklat årsbokslut; empty under NE_EJ_K1)
   B15: number  // Leverantörsskulder
   B16: number  // Övriga skulder
 }
@@ -138,6 +141,13 @@ export interface NEDeclaration {
     items: Array<{ accountNumber: string | null; description: string; amount: number }>
     total: number
   }>
+  // Sida 2 after R29 as the owner confirmed it in the year-end step, only the
+  // figures still equal to what the preview gives (lib/bokslut/enskild-firma/
+  // ne-sida2-confirmed.ts); absent or empty: none, and the file stops at R14.
+  sida2Confirmed?: Array<{ ruta: NeSida2Ruta; amount: number }>
+  // Sida 1 uppgifter as the owner answered them in the year-end step (fält
+  // 7020, 7021, 7023, 8046/8047); absent: not read, and the file has none.
+  sida1?: NESida1Answers
   // Company info for SRU (orgNumber for enskild firma is the owner's personnummer)
   companyInfo: {
     companyName: string
@@ -161,8 +171,23 @@ export interface NEDeclaration {
 
 // A complete SRU submission: two files (INFO.SRU + BLANKETTER.SRU), ISO 8859-1 encoded by the route.
 export interface SRUSubmission {
-  infoSru: string
+  /** Null without a fileable postnummer and postort: the e-tjänst import reads BLANKETTER.SRU alone. */
+  infoSru: string | null
   blanketterSru: string
   generatedAt: string
 }
 
+/**
+ * NE sida 1 uppgifter the owner gives (Skatteverket's NE, Allmänna
+ * uppgifter): never assumed, so an unanswered one is left out of the file.
+ */
+export interface NESida1Answers {
+  /** Fält 7020 Verksamhetens art, at most 80 characters. */
+  verksamhetensArt?: string
+  /** Fält 7021: the owner chose passiv näringsverksamhet as the egenavgift category. */
+  passiv: boolean
+  /** Fält 7023: true, a vanligt årsbokslut (X); false, förenklat (empty); absent, not answered. */
+  vanligtArsbokslut?: boolean
+  /** Fält 8046 (true) or 8047 (false): an uppdragstagare helped; absent, not answered. */
+  uppdragstagare?: boolean
+}

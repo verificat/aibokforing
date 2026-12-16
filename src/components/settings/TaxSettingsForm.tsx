@@ -2,7 +2,7 @@
 
 import { useTranslations } from 'next-intl'
 import { useState } from 'react'
-import { byEntityType, isEntityType } from '@/lib/company/entity-type'
+import { byEntityType, filesIncomeReturn, fiscalYearLockedToCalendar, incomeReturnDependsOnIncome, isEntityType } from '@/lib/company/entity-type'
 import { Switch } from '@/components/ui/switch'
 import { HelpPopover } from '@/components/ui/help-popover'
 import {
@@ -16,9 +16,14 @@ import {
 } from '@/components/settings/SettingsRows'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { useFormat } from '@/lib/hooks/use-format'
-import { registrationShownAsFact, type RegistryRegistrations } from '@/lib/company/registry-registrations'
+import {
+  registrationMissingFromSetting,
+  registrationShownAsFact,
+  type RegistryRegistrations,
+} from '@/lib/company/registry-registrations'
 import { formatAmount } from '@/lib/utils'
 import type { KuSignalTrigger } from '@/lib/tax/ku-signal'
+import { kontrolluppgifterOutsideAccounted } from '@/lib/tax/kontrolluppgifter-outside-accounted'
 import type { CompanySettings } from '@/types'
 
 interface TaxSettingsFormProps {
@@ -39,6 +44,8 @@ interface TaxSettingsFormProps {
   registryFormLabel?: string | null
   /** What the registry snapshot says about F-skatt and moms, and when it was read. */
   registryRegistrations?: RegistryRegistrations | null
+  /** Kontoplan-derived signal: an account carries the VMB momskod, so the förenklad VMB question applies. */
+  vmbAccountsDetected?: boolean
 }
 
 /**
@@ -65,10 +72,36 @@ function RegistryFact({ readAt, onChange }: { readAt: string | null; onChange: (
 }
 
 /**
+ * A registration the register names while the switch above says no
+ * (registrationMissingFromSetting): said under the switch with the snapshot's
+ * date, since invoices act on the switch. The switch stays the person's to set.
+ */
+function RegistryDisagreement({
+  messageKey,
+  readAt,
+}: {
+  messageKey: 'registry_says_vat' | 'registry_says_f_skatt'
+  readAt: string | null
+}) {
+  const t = useTranslations('settings_tax_form')
+  const { formatDateLong } = useFormat()
+  return (
+    <SettingsRowNote className="basis-full text-attn">
+      {readAt ? t(`${messageKey}_dated`, { date: formatDateLong(readAt) }) : t(messageKey)}
+    </SettingsRowNote>
+  )
+}
+
+/**
  * Ledger/invoice-derived suggestion (EU sales, KU, ROT/RUT) as one visible
  * warning-tone sentence. The full body, including the legal deadlines and
  * late-fee amounts, lives behind the "?" so the signal stays a single line.
  */
+/** The message key suffix of a KU type: "KU70" reads ku_outside_subject_ku70. */
+function lowerKu<K extends string>(ku: K): Lowercase<K> {
+  return ku.toLowerCase() as Lowercase<K>
+}
+
 function SignalLine({ text, help }: { text: string; help: React.ReactNode }) {
   return (
     <p className="flex items-center gap-2 border-b-hairline px-1 py-3 text-xs leading-relaxed text-attn">
@@ -86,9 +119,22 @@ export function TaxSettingsForm({
   rotRutSignalDetected = false,
   registryFormLabel = null,
   registryRegistrations = null,
+  vmbAccountsDetected = false,
 }: TaxSettingsFormProps) {
   const t = useTranslations('settings_tax_form')
   const [vatRegistered, setVatRegistered] = useState(settings.vat_registered ?? false)
+  const [smallBusinessExemption, setSmallBusinessExemption] = useState(settings.vat_small_business_exemption ?? false)
+  // A save that registers the company turns the exemption off on the server:
+  // follow the stored value when a save changes the exemption or the
+  // registration, so turning registration off later neither shows nor resends
+  // what the server cleared. Turning registration on clears it here too.
+  const storedExemption = settings.vat_small_business_exemption ?? false
+  const storedPair = `${settings.vat_registered ?? false}:${storedExemption}`
+  const [followedPair, setFollowedPair] = useState(storedPair)
+  if (storedPair !== followedPair) {
+    setFollowedPair(storedPair)
+    setSmallBusinessExemption(storedExemption)
+  }
   const [fSkatt, setFSkatt] = useState(settings.f_skatt ?? true)
   // A switch once opened stays a switch: the snapshot loads after the form,
   // and a fact must never stand over a value the person changed.
@@ -101,6 +147,7 @@ export function TaxSettingsForm({
     settings.vat_taxable_base_over_40m ?? false,
   )
   const [hasEuTrade, setHasEuTrade] = useState(settings.vat_has_eu_trade ?? false)
+  const [byraanstand, setByraanstand] = useState(settings.vat_byraanstand ?? false)
   const [psEnabled, setPsEnabled] = useState(settings.periodisk_sammanstallning_enabled ?? false)
   const [kuEnabled, setKuEnabled] = useState(settings.kontrolluppgifter_enabled ?? false)
   const [rotRutEnabled, setRotRutEnabled] = useState(settings.rot_rut_enabled ?? false)
@@ -113,6 +160,19 @@ export function TaxSettingsForm({
   )
 
   const isEnskildFirma = settings.entity_type === 'enskild_firma'
+  // The kontrolluppgifter this form may owe that Accounted does not make,
+  // named in the reminder's help with Skatteverket's sentence on when.
+  const kuOutside = isEntityType(settings.entity_type) ? kontrolluppgifterOutsideAccounted(settings.entity_type) : []
+  // Befrielse from särskild uppgift (SKV 2501) exists for the forms that
+  // file INK3.
+  const filesInk3 = isEntityType(settings.entity_type) && filesIncomeReturn(settings.entity_type) === 'INK3'
+  // A form whose inkomstdeklaration depends on its income (SFL 30 kap. 4 §)
+  // answers whether it files one; no answer is assumed.
+  const answersIncomeReturn = isEntityType(settings.entity_type) && incomeReturnDependsOnIncome(settings.entity_type)
+  // Byråanstånd moves the helårsmoms due with the income return (SFL 26 kap.
+  // 33 a §, the form bound to the calendar year) to 26 June, without EU
+  // trade only (36 kap. 6 §).
+  const helarsmomsWithIncomeReturn = isEntityType(settings.entity_type) && fiscalYearLockedToCalendar(settings.entity_type)
 
   return (
     <div>
@@ -150,13 +210,18 @@ export function TaxSettingsForm({
             />
           )}
           <input type="hidden" name="f_skatt" value={fSkatt ? 'true' : 'false'} />
+          {registrationMissingFromSetting(fSkatt, registryRegistrations?.fTax) && (
+            <RegistryDisagreement messageKey="registry_says_f_skatt" readAt={registryRegistrations?.readAt ?? null} />
+          )}
         </SettingsRow>
 
         <SettingsRow
           label={t('vat_registered_label')}
           htmlFor={vatFact ? undefined : 'vat_registered'}
           help={t('vat_registered_help')}
-          borderless={vatRegistered}
+          // A block opens below either way: the VAT block when registered,
+          // the small-business exemption when not.
+          borderless
         >
           {vatFact ? (
             <RegistryFact readAt={registryRegistrations?.readAt ?? null} onChange={() => setVatAsked(true)} />
@@ -168,12 +233,40 @@ export function TaxSettingsForm({
               onCheckedChange={(value) => {
                 const checked = value === true
                 setVatRegistered(checked)
+                // Registered means not momsbefriad, as the row's trigger
+                // holds: the switch never comes back on by itself.
+                if (checked) setSmallBusinessExemption(false)
                 if (checked && vatTaxableBaseOver40m) setMomsPeriod('monthly')
               }}
             />
           )}
           <input type="hidden" name="vat_registered" value={vatRegistered ? 'true' : 'false'} />
+          {registrationMissingFromSetting(vatRegistered, registryRegistrations?.vat) && (
+            <RegistryDisagreement messageKey="registry_says_vat" readAt={registryRegistrations?.readAt ?? null} />
+          )}
         </SettingsRow>
+
+        {/* Momsbefriad (ML 18 kap.): only for a seller outside the VAT
+            register. It decides the VAT notice on the invoices
+            (deriveInvoiceVatHeader). */}
+        <SettingsReveal open={!vatRegistered} indent>
+          <SettingsRow
+            label={t('vat_small_business_exemption_label')}
+            htmlFor="vat_small_business_exemption"
+            help={t('vat_small_business_exemption_help')}
+          >
+            <Switch
+              id="vat_small_business_exemption"
+              checked={smallBusinessExemption}
+              onCheckedChange={(value) => setSmallBusinessExemption(value === true)}
+            />
+            <input
+              type="hidden"
+              name="vat_small_business_exemption"
+              value={smallBusinessExemption ? 'true' : 'false'}
+            />
+          </SettingsRow>
+        </SettingsReveal>
 
         {euSalesDetected && vatRegistered && (!hasEuTrade || !psEnabled) && (
           <SignalLine
@@ -274,6 +367,22 @@ export function TaxSettingsForm({
             <input type="hidden" name="vat_has_eu_trade" value={hasEuTrade ? 'true' : 'false'} />
           </SettingsRow>
 
+          {momsPeriod === 'yearly' && !hasEuTrade && helarsmomsWithIncomeReturn && (
+            <SettingsRow
+              label={t('vat_byraanstand_label')}
+              htmlFor="vat_byraanstand"
+              help={t('vat_byraanstand_help')}
+              borderless
+            >
+              <Switch
+                id="vat_byraanstand"
+                checked={byraanstand}
+                onCheckedChange={(value) => setByraanstand(value === true)}
+              />
+              <input type="hidden" name="vat_byraanstand" value={byraanstand ? 'true' : 'false'} />
+            </SettingsRow>
+          )}
+
           {momsPeriod === 'yearly' && !hasEuTrade && !isEnskildFirma && (
             <SettingsRow
               label={t('vat_filing_method_label')}
@@ -344,6 +453,27 @@ export function TaxSettingsForm({
               </SettingsRow>
             </SettingsReveal>
           </SettingsReveal>
+
+          {/* Förenklad vinstmarginalbeskattning (ML 20 kap. 14-15 §§): asked
+              of a company with a VMB account, or one that has answered, and
+              no answer is assumed. Sent only when changed. */}
+          {(vmbAccountsDetected || settings.vat_vmb_forenklad != null) && (
+            <SettingsRow
+              label={t('vat_vmb_forenklad_label')}
+              htmlFor="vat_vmb_forenklad"
+              help={t('vat_vmb_forenklad_help')}
+            >
+              <SettingsSelect
+                id="vat_vmb_forenklad"
+                name="vat_vmb_forenklad"
+                defaultValue={String(settings.vat_vmb_forenklad ?? '')}
+              >
+                <option value="">{t('vat_vmb_forenklad_unanswered')}</option>
+                <option value="true">{t('vat_vmb_forenklad_yes')}</option>
+                <option value="false">{t('vat_vmb_forenklad_no')}</option>
+              </SettingsSelect>
+            </SettingsRow>
+          )}
         </SettingsReveal>
       </SettingsGroup>
 
@@ -362,7 +492,7 @@ export function TaxSettingsForm({
             id="tax_contact_phone"
             name="tax_contact_phone"
             defaultValue={settings.tax_contact_phone || ''}
-            placeholder="08-123 45 67"
+            placeholder="08-1234567"
           />
         </SettingsRow>
         <SettingsRow label={t('tax_contact_email_label')} htmlFor="tax_contact_email" align="baseline">
@@ -400,7 +530,23 @@ export function TaxSettingsForm({
         <SettingsRow
           label={t('kontrolluppgifter_label')}
           htmlFor="kontrolluppgifter_enabled"
-          help={t('kontrolluppgifter_help')}
+          help={
+            <div className="space-y-2">
+              <p>{t('kontrolluppgifter_help')}</p>
+              {kuOutside.length > 0 && (
+                <>
+                  <p>{t('kontrolluppgifter_outside_lead')}</p>
+                  <ul className="space-y-1">
+                    {kuOutside.map((entry) => (
+                      <li key={entry.ku}>
+                        <span className="font-medium">{entry.ku}</span> ({t(`ku_outside_subject_${lowerKu(entry.ku)}`)}): &quot;{entry.trigger}&quot;
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+            </div>
+          }
         >
           <Switch
             id="kontrolluppgifter_enabled"
@@ -469,6 +615,39 @@ export function TaxSettingsForm({
             className="max-w-44 flex-none tabular-nums"
           />
         </SettingsRow>
+        {answersIncomeReturn && (
+          <SettingsRow
+            label={t('income_return_required_label')}
+            htmlFor="income_return_required"
+            help={t('income_return_required_help')}
+          >
+            <SettingsSelect
+              id="income_return_required"
+              name="income_return_required"
+              defaultValue={String(settings.income_return_required ?? '')}
+            >
+              <option value="">{t('income_return_required_unanswered')}</option>
+              <option value="true">{t('income_return_required_yes')}</option>
+              <option value="false">{t('income_return_required_no')}</option>
+            </SettingsSelect>
+          </SettingsRow>
+        )}
+        {filesInk3 && (
+          <SettingsRow
+            label={t('ink3_exempt_through_label')}
+            htmlFor="ink3_exempt_through"
+            help={t('ink3_exempt_through_help')}
+            align="baseline"
+          >
+            <SettingsInput
+              id="ink3_exempt_through"
+              name="ink3_exempt_through"
+              type="date"
+              defaultValue={settings.ink3_exempt_through || ''}
+              className="max-w-44 flex-none tabular-nums"
+            />
+          </SettingsRow>
+        )}
       </SettingsGroup>
 
       {/* Long-tail deadlines: explicit opt-in only */}

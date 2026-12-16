@@ -418,6 +418,17 @@ export interface ReverseChargePurchase {
    * on an account that reports ruta 20-24 itself (reverseChargeOnAccount).
    */
   basisBase?: number
+  /**
+   * The part of the fiktiv moms the buyer may not deduct, in SEK: a limited
+   * deduction under omvänd skattskyldighet (ML 2023:200 13 kap. 29 §, for
+   * example blandad verksamhet). The output leg (26x4, ruta 30-32) stays the
+   * whole fiktiv moms, which the buyer owes in full (16 kap.); the input leg
+   * (2645|2647, ruta 48) takes the fiktiv moms less this part. The caller
+   * books this part as cost on the purchase's cost account, so the set
+   * returned is one debit short by exactly this amount. Defaults to 0; held
+   * between 0 and the fiktiv moms.
+   */
+  nonDeductibleVat?: number
 }
 
 /**
@@ -436,12 +447,28 @@ export interface ReverseChargePurchase {
  * there while the 45xx account feeds the declaration box.
  *
  * Domestic goods (ruta 23, 4415-4417) have no kind: no producer books them.
+ *
+ * A base below zero is a price reduction of such a purchase (a supplier's
+ * credit note keyed in as an invoice whose rows net below zero): the same set
+ * for the amount, every line on the other side. The buyer who reported the
+ * fiktiv moms lowers it (ML 2023:200 7 kap. 43-44 §§) and takes back the
+ * deduction to match (7 kap. 48 §), and the basis leaves ruta 20-24, as a
+ * credit note of the purchase (Kreditera) books it. `basisBase` and
+ * `nonDeductibleVat` carry the base's sign.
  */
 export function generateReverseChargePurchaseLines(purchase: ReverseChargePurchase): CreateJournalEntryLineInput[] {
+  if (purchase.base < 0) {
+    return generateReverseChargePurchaseLines({
+      ...purchase,
+      base: -purchase.base,
+      basisBase: purchase.basisBase === undefined ? undefined : -purchase.basisBase,
+      nonDeductibleVat: purchase.nonDeductibleVat === undefined ? undefined : -purchase.nonDeductibleVat,
+    }).map((line) => ({ ...line, debit_amount: line.credit_amount, credit_amount: line.debit_amount }))
+  }
   if (!(purchase.base > 0)) return []
   const rate = purchase.rate ?? 0.25
   return [
-    ...fiktivMomsLines(purchase.base, rate, purchase.kind === 'domestic_services'),
+    ...fiktivMomsLines(purchase.base, rate, purchase.kind === 'domestic_services', purchase.nonDeductibleVat ?? 0),
     ...basisPairLines(purchase.basisBase ?? purchase.base, rate, purchase.kind),
   ]
 }
@@ -497,13 +524,20 @@ function pickBasisAccount(
  * generateReverseChargePurchaseLines.
  * For EU/non-EU purchases: Debit 2645 + Credit 26x4 (offsetting entries)
  * For domestic reverse charge: Debit 2647 + Credit 26x4 (offsetting entries)
+ * With a non-deductible part the input debit is the moms less that part, and
+ * no input line at all when that part is the whole moms.
  */
 function fiktivMomsLines(
   baseAmount: number,
   vatRate: number,
   isDomestic: boolean,
+  nonDeductibleVat: number,
 ): CreateJournalEntryLineInput[] {
   const vatAmount = netVat(baseAmount, vatRate)
+  // A base of a few öre has no moms (0,01 kr at 25 %): no pair, since a line
+  // with nothing on either side is no line, and the basis pair still books.
+  if (vatAmount === 0) return []
+  const deductibleVat = roundOre(vatAmount - Math.min(Math.max(roundOre(nonDeductibleVat), 0), vatAmount))
 
   // Determine output account based on rate
   let outputAccount: string
@@ -526,12 +560,14 @@ function fiktivMomsLines(
   const context = isDomestic ? 'omvänd skattskyldighet i Sverige' : 'omvänd skattskyldighet'
 
   return [
-    {
-      account_number: inputAccount,
-      debit_amount: vatAmount,
-      credit_amount: 0,
-      line_description: `Fiktiv ingående moms ${vatRate * 100}% (${context})`,
-    },
+    ...(deductibleVat > 0 || deductibleVat === vatAmount
+      ? [{
+          account_number: inputAccount,
+          debit_amount: deductibleVat,
+          credit_amount: 0,
+          line_description: `Fiktiv ingående moms ${vatRate * 100}% (${context})`,
+        }]
+      : []),
     {
       account_number: outputAccount,
       debit_amount: 0,
@@ -591,9 +627,12 @@ export function vatAccountNature(account: string | null | undefined): BankRowNat
  * `reversal` is money running against it. `treatment` is the one the booking
  * resolved (vatTreatmentForRegistration has already run). `vatAmount` is the
  * underlag's moms in SEK, in place of the rate's. `reverseChargeKind` picks
- * the basis box of a reverse-charge purchase.
+ * the basis box of a reverse-charge purchase. `inputVatShare` is the share of
+ * a purchase's rate-based moms that is ingående moms (a template's
+ * input_vat_share); the rest stays in the cost, which takes the gross less
+ * the moms line.
  */
-export function bankRowVatLines({ treatment, absSek, nature, reversal, vatAmount, reverseChargeKind }: {
+export function bankRowVatLines({ treatment, absSek, nature, reversal, vatAmount, reverseChargeKind, inputVatShare }: {
   treatment: string | null | undefined
   /** The row's gross in SEK: journal lines are always SEK. */
   absSek: number
@@ -601,6 +640,7 @@ export function bankRowVatLines({ treatment, absSek, nature, reversal, vatAmount
   reversal: boolean
   vatAmount?: number
   reverseChargeKind?: ReverseChargeKind | null
+  inputVatShare?: number
 }): VatJournalLine[] {
   if (treatment === 'reverse_charge') {
     if (nature === 'income') return []
@@ -617,10 +657,11 @@ export function bankRowVatLines({ treatment, absSek, nature, reversal, vatAmount
   if (!isRateBearing(treatment)) return []
 
   const rate = getVatRate(treatment)
-  const amount = vatAmount ?? grossVat(absSek, rate)
+  const purchase = nature === 'expense'
+  const share = purchase ? inputVatShare : undefined
+  const amount = inputVatAtShare(vatAmount ?? grossVat(absSek, rate), share)
   if (!(amount > 0)) return []
 
-  const purchase = nature === 'expense'
   const onDebit = purchase !== reversal
   const label = purchase
     ? (reversal ? 'Återföring ingående moms' : 'Ingående moms')
@@ -629,8 +670,22 @@ export function bankRowVatLines({ treatment, absSek, nature, reversal, vatAmount
     account_number: purchase ? resolveAccountRole(PINNED_JURISDICTION, 'input_vat') : getOutputVatAccount(treatment),
     debit_amount: onDebit ? amount : 0,
     credit_amount: onDebit ? 0 : amount,
-    description: vatAmount === undefined ? `${label} ${rate * 100}%` : `${label} (enligt underlag)`,
+    description: (vatAmount === undefined ? `${label} ${rate * 100}%` : `${label} (enligt underlag)`) + inputVatShareText(share),
   }]
+}
+
+/**
+ * A purchase's moms at the share of it that is ingående moms (a template's
+ * input_vat_share: half on a personbil's leasing or hire), in whole öre. The
+ * moms itself when no share below 1 is given.
+ */
+export function inputVatAtShare(vat: number, share: number | undefined): number {
+  return share === undefined || share >= 1 ? vat : roundOre(vat * share)
+}
+
+/** What a moms line booked at part of its moms says after its own text. */
+export function inputVatShareText(share: number | undefined): string {
+  return share === undefined || share >= 1 ? '' : `, ${share * 100} % avdragsgill`
 }
 
 /**

@@ -73,20 +73,21 @@ describe('ticApiFetch budget and shared cache', () => {
 
   it('answers a shared-cache hit without budget or upstream call', async () => {
     budget.readTicResponseCache.mockResolvedValue({ hit: true, value: { cached: true } })
-    await expect(ticApiFetch('/companies/1/status', { purpose: 'composer' })).resolves.toEqual({ cached: true })
+    await expect(ticApiFetch('/companies/1/status', { purpose: 'refresh' })).resolves.toEqual({ cached: true })
     expect(budget.reserveTicCall).not.toHaveBeenCalled()
     expect(fetch).not.toHaveBeenCalled()
     // ...and keeps it in process: the second read touches nothing.
-    await ticApiFetch('/companies/1/status', { purpose: 'composer' })
+    await ticApiFetch('/companies/1/status', { purpose: 'refresh' })
     expect(budget.readTicResponseCache).toHaveBeenCalledTimes(1)
   })
 
   it('refuses with RATE_LIMIT_EXCEEDED when the budget denies, without calling TIC', async () => {
     budget.reserveTicCall.mockResolvedValue({ ok: false, scope: 'purpose' })
-    await expect(ticApiFetch('/companies/1/status', { purpose: 'composer' })).rejects.toMatchObject({
+    await expect(ticApiFetch('/companies/1/status', { purpose: 'refresh' })).rejects.toMatchObject({
       name: 'TICAPIError',
       statusCode: 429,
       code: 'RATE_LIMIT_EXCEEDED',
+      budgetScope: 'purpose',
     })
     expect(fetch).not.toHaveBeenCalled()
   })
@@ -102,7 +103,8 @@ describe('ticApiFetch budget and shared cache', () => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response('no', { status: 404 }))
     await expect(ticApiFetch('/a')).resolves.toBeNull()
     vi.mocked(fetch).mockResolvedValueOnce(new Response('slow down', { status: 429 }))
-    await expect(ticApiFetch('/b')).rejects.toMatchObject({ code: 'RATE_LIMIT_EXCEEDED' })
+    // TIC's own 429 is not our budget: no scope to name.
+    await expect(ticApiFetch('/b')).rejects.toMatchObject({ code: 'RATE_LIMIT_EXCEEDED', budgetScope: undefined })
     vi.mocked(fetch).mockResolvedValueOnce(new Response('boom', { status: 500, statusText: 'Server Error' }))
     await expect(ticApiFetch('/c')).rejects.toMatchObject({ statusCode: 500 })
     expect(budget.writeTicResponseCache).not.toHaveBeenCalled()
@@ -134,9 +136,9 @@ describe('ticApiFetch budget and shared cache', () => {
         ? new Response(JSON.stringify(companyHit()), { status: 200 })
         : new Response('[]', { status: 200 }),
     )
-    await buildCompanyProfile('5560000001', { warn: vi.fn() }, { purpose: 'composer' })
+    await buildCompanyProfile('5560000001', { warn: vi.fn() }, { purpose: 'refresh' })
     expect(budget.reserveTicCall).toHaveBeenCalledTimes(7)
-    for (const [ctx] of budget.reserveTicCall.mock.calls) expect(ctx).toEqual({ purpose: 'composer' })
+    for (const [ctx] of budget.reserveTicCall.mock.calls) expect(ctx).toEqual({ purpose: 'refresh' })
 
     __resetTicCacheForTest()
     budget.reserveTicCall.mockClear()

@@ -38,8 +38,9 @@ import {
   type PeriodiskSammanstallningReport,
   type PsPeriodType,
 } from '@/lib/reports/periodisk-sammanstallning'
-import { buildPeriodiskSammanstallningCsv, PsCsvBuildError } from '@/lib/reports/periodisk-sammanstallning-csv'
+import { buildPeriodiskSammanstallningCsv, PsCsvBuildError, psFilerProblem } from '@/lib/reports/periodisk-sammanstallning-csv'
 import { calculateVatDeclaration } from '@/lib/reports/vat-declaration'
+import { companyVatNumber } from '@/lib/vat/vat-number'
 import { buildESkdFile } from '@/lib/reports/vat-eskd-file'
 import { generateKassaflodesanalysWithStatement, type KassaflodesanalysFullReport } from '@/lib/reports/kassaflodesanalys'
 import { generateBokslutsbilagor } from '@/lib/reports/bokslutsbilagor'
@@ -139,10 +140,11 @@ function declarationFailure(ctx: OperationContext, err: unknown, report: string)
  * format=sru download: INFO.SRU and BLANKETTER.SRU, ISO 8859-1 (UTF-8
  * mojibakes å/ä/ö and is rejected at upload).
  */
-export async function buildSruZip(submission: { infoSru: string; blanketterSru: string }): Promise<Uint8Array> {
+export async function buildSruZip(submission: { infoSru: string | null; blanketterSru: string }): Promise<Uint8Array> {
   const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
-  zip.file('INFO.SRU', encodeISO88591(submission.infoSru))
+  // Null only for the NE without an address (its import reads BLANKETTER.SRU alone).
+  if (submission.infoSru !== null) zip.file('INFO.SRU', encodeISO88591(submission.infoSru))
   zip.file('BLANKETTER.SRU', encodeISO88591(submission.blanketterSru))
   return new Uint8Array(await zip.generateAsync({ type: 'arraybuffer' }))
 }
@@ -186,23 +188,37 @@ export async function getInk2SruFile(ctx: OperationContext, periodId: string): P
 // NE-bilaga (enskild firma)
 // ─────────────────────────────────────────────────────────────────
 
+/**
+ * A step a door adds to the NE declaration before it is answered or filed:
+ * the year-end block's confirmed sida 2 figures (lib/bokslut/enskild-firma/
+ * ne-sida2-confirmed.ts, neSida2Step). Passed in, so this kernel module never
+ * imports the block (lib/modules/README.md).
+ */
+export type NeDeclarationStep = (ctx: OperationContext, periodId: string, declaration: NEDeclaration) => Promise<NEDeclaration>
+
 export async function getNeDeclaration(
   ctx: OperationContext,
   periodId: string,
+  step?: NeDeclarationStep,
 ): Promise<OperationOutcome<NEDeclaration>> {
   const period = await loadReportPeriod(ctx, periodId)
   if (!period.ok) return period
   try {
     if (filesIncomeReturn(await companyEntityType(ctx)) !== 'NE') return { ok: false, code: 'TAX_DECL_NE_WRONG_LEGAL_FORM' }
-    return { ok: true, data: await generateNEDeclaration(ctx.supabase, ctx.companyId, periodId) }
+    const declaration = await generateNEDeclaration(ctx.supabase, ctx.companyId, periodId)
+    return { ok: true, data: step ? await step(ctx, periodId, declaration) : declaration }
   } catch (err) {
     return declarationFailure(ctx, err, 'ne-bilaga')
   }
 }
 
 /** The NE SRU zip. Built from the UNMASKED declaration: the file is the filing. */
-export async function getNeSruFile(ctx: OperationContext, periodId: string): Promise<OperationOutcome<ReportFile>> {
-  const declaration = await getNeDeclaration(ctx, periodId)
+export async function getNeSruFile(
+  ctx: OperationContext,
+  periodId: string,
+  step?: NeDeclarationStep,
+): Promise<OperationOutcome<ReportFile>> {
+  const declaration = await getNeDeclaration(ctx, periodId, step)
   if (!declaration.ok || declaration.dryRun) return declaration as Failure
   try {
     const bytes = await buildSruZip(generateNESRUSubmission(declaration.data))
@@ -284,9 +300,11 @@ export async function getPeriodiskSammanstallning(
 }
 
 /**
- * The SKV 574008 CSV for upload to Skatteverket. Refused while the tax
- * contact on company_settings is incomplete or the report has blocking
- * warnings, as the dashboard download is.
+ * The SKV 574008 CSV for upload to Skatteverket. Refused before the report is
+ * built while line 2 would make the e-tjänst turn the file away (no
+ * momsregistreringsnummer, a tax contact missing or outside Skatteverket's
+ * limits), and refused while the report has blocking warnings, as the
+ * dashboard download is.
  */
 export async function getPeriodiskSammanstallningCsv(
   ctx: OperationContext,
@@ -294,41 +312,41 @@ export async function getPeriodiskSammanstallningCsv(
 ): Promise<OperationOutcome<ReportFile>> {
   const { data: settings } = await ctx.supabase
     .from('company_settings')
-    .select('org_number, tax_contact_name, tax_contact_phone, tax_contact_email')
+    .select('vat_number, tax_contact_name, tax_contact_phone, tax_contact_email')
     .eq('company_id', ctx.companyId)
     .single()
-  if (
-    !settings?.org_number ||
-    !settings?.tax_contact_name ||
-    !settings?.tax_contact_phone ||
-    !settings?.tax_contact_email
-  ) {
-    return { ok: false, code: 'PS_REPORT_MISSING_FILER_INFO' }
-  }
 
   let report: PeriodiskSammanstallningReport
   try {
+    // Line 2 opens with the company's 12-digit momsregistreringsnummer: the
+    // one on the settings, else the one its organisationsnummer gives.
+    const filer = {
+      vatNumber: companyVatNumber(settings?.vat_number, await readCompanyOrgNumber(ctx.supabase, ctx.companyId)) ?? '',
+      contactName: settings?.tax_contact_name ?? '',
+      contactPhone: settings?.tax_contact_phone ?? '',
+      contactEmail: settings?.tax_contact_email ?? null,
+    }
+    const problem = psFilerProblem(filer)
+    if (problem) {
+      const code = problem.field === 'vat_number'
+        ? 'PS_REPORT_MISSING_VAT_NUMBER'
+        : problem.reason === 'INVALID_FILER_INFO' ? 'PS_REPORT_INVALID_FILER_INFO' : 'PS_REPORT_MISSING_FILER_INFO'
+      return { ok: false, code, details: { field: problem.field }, messageSv: problem.sv, messageEn: problem.en }
+    }
+
     report = await generatePeriodiskSammanstallning(
       ctx.supabase, ctx.companyId, input.period_type, input.year, input.period,
     )
-    const csv = buildPeriodiskSammanstallningCsv(report, {
-      organizationNumber: settings.org_number,
-      contactName: settings.tax_contact_name,
-      contactPhone: settings.tax_contact_phone,
-      contactEmail: settings.tax_contact_email,
-    })
+    const csv = buildPeriodiskSammanstallningCsv(report, filer)
     return {
       ok: true,
       data: { filename: csv.filename, contentType: csv.mimeType, bytes: new Uint8Array(csv.content) },
     }
   } catch (err) {
-    if (err instanceof PsCsvBuildError) {
-      if (err.reason === 'BLOCKING_WARNINGS') {
-        return { ok: false, code: 'PS_REPORT_CSV_BLOCKED_BY_ERRORS', details: { message: getUserErrorMessage(err) } }
-      }
-      if (err.reason === 'MISSING_FILER_INFO') {
-        return { ok: false, code: 'PS_REPORT_MISSING_FILER_INFO', details: { message: getUserErrorMessage(err) } }
-      }
+    if (err instanceof PsCsvBuildError && err.reason === 'BLOCKING_WARNINGS') {
+      // Each finding is the report's own, so the caller sees which customer
+      // or verifikat to correct without reading the report as well.
+      return { ok: false, code: 'PS_REPORT_CSV_BLOCKED_BY_ERRORS', details: { message: getUserErrorMessage(err), errors: err.findings } }
     }
     ctx.log.error('periodisk sammanställning CSV failed', err as Error, { ...input })
     return {

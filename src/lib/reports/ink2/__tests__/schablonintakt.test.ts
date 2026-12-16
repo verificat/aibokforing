@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { computePeriodiseringsfondSchablonintakt, wholeMonthsInTaxYear } from '../schablonintakt'
+import { describe, expect, it, vi } from 'vitest'
+import { computePeriodiseringsfondSchablonintakt, schablonintaktForTaxYear, wholeMonthsInTaxYear } from '../schablonintakt'
 import type { TrialBalanceRow } from '@/types'
 
 /** A trial balance row from credit-positive opening and closing balances. */
@@ -117,7 +117,8 @@ describe('computePeriodiseringsfondSchablonintakt (INK2S 4.6a)', () => {
     expect(result.warnings).toHaveLength(1)
     expect(result.warnings[0]).toMatch(/17000 kr vid beskattningsårets ingång/)
     expect(result.warnings[0]).toMatch(/börjar den första dagen i en månad, slutar den sista dagen i en månad/)
-    expect(result.warnings[0]).toMatch(/punkt 4\.6a i Skatteverkets e-tjänst/)
+    expect(result.warnings[0]).toMatch(/SRU-filen saknar punkt 4\.6a/)
+    expect(result.warnings[0]).toMatch(/e-tjänst Inkomstdeklaration 2, 3 och 4, med schablonintäkten i punkt 4\.6a/)
   })
 
   it('computes nothing when statslåneräntan for the closing year is not in the table, and names it', () => {
@@ -128,7 +129,8 @@ describe('computePeriodiseringsfondSchablonintakt (INK2S 4.6a)', () => {
     expect(result.warnings).toHaveLength(1)
     expect(result.warnings[0]).toMatch(/100000 kr vid beskattningsårets ingång, men statslåneräntan den 30 november 2027/)
     expect(result.warnings[0]).toMatch(/slutar 2028, är inte inlagd/)
-    expect(result.warnings[0]).toMatch(/punkt 4\.6a i Skatteverkets e-tjänst/)
+    expect(result.warnings[0]).toMatch(/SRU-filen saknar punkt 4\.6a/)
+    expect(result.warnings[0]).toMatch(/e-tjänst Inkomstdeklaration 2, 3 och 4, med schablonintäkten i punkt 4\.6a/)
   })
 
   it('computes nothing for a year that started before 2019, when the rule was another', () => {
@@ -169,5 +171,15 @@ describe('wholeMonthsInTaxYear', () => {
     ['2025-1-1', '2025-12-31'],
   ])('%s to %s is not a year of whole months', (start, end) => {
     expect(wholeMonthsInTaxYear(start, end)).toBeNull()
+  })
+})
+
+describe('schablonintaktForTaxYear: the rule INK2S 4.6a, INK3S 7.5a and the bokslut share', () => {
+  it('settles a year of whole months from 2019 on, and asks for no rate for a year it does not settle', () => {
+    const rateOf = vi.fn(() => 0.0255)
+    expect(schablonintaktForTaxYear(100_000, '2026-01-15', '2026-12-31', rateOf)).toEqual({ settled: false, reason: 'not_whole_months' })
+    expect(schablonintaktForTaxYear(100_000, '2018-12-01', '2020-05-31', rateOf)).toEqual({ settled: false, reason: 'before_current_rule' })
+    expect(rateOf).not.toHaveBeenCalled()
+    expect(schablonintaktForTaxYear(100_000, '2025-07-01', '2026-12-31', rateOf)).toEqual({ settled: true, amount: 3_825, months: 18 })
   })
 })

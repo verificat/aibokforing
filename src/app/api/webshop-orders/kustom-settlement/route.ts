@@ -3,34 +3,29 @@ import { withRouteContext } from '@/lib/api/with-route-context'
 import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { decodeFileContent } from '@/lib/import/shared/encoding'
 import { createServiceClient } from '@/lib/supabase/server'
-import { upsertWebshopOrders } from '@/lib/webshop-orders/ingest'
-import {
-  kustomImport,
-  kustomOrderNumbers,
-  parseKustomSettlementReport,
-} from '@/lib/webshop-orders/kustom-settlement'
+import { importKustomSettlementReport } from '@/lib/webshop-orders/kustom-settlement-import'
+
+/** A month's report holds a busy shop's every sale and return, and each of its payouts. */
+export const maxDuration = 300
 
 const MAX_BYTES = 10 * 1024 * 1024
-
-/** The shop feeds a Kustom Checkout sale can also arrive through. */
-const SHOP_FEEDS = ['woocommerce', 'shopify']
-
-/** Order numbers per lookup: a short IN list, far below PostgREST's 1,000-row cap. */
-const LOOKUP_CHUNK = 100
 
 /**
  * POST /api/webshop-orders/kustom-settlement
  *
- * Reads one Kustom settlement report (FormData `file`) onto the Orders page:
- * its sales as orders and its returns as refunds, through the same
- * upsertWebshopOrders write the Zettle, Shopify and WooCommerce feeds use.
- * Books nothing. The same file read twice changes nothing (rows are keyed by
- * Kustom's capture and refund ids). Answers with the payout as the report
- * states it, so the user can book the payout's bank row against 1686.
+ * Reads a Kustom settlement report (FormData `file`) onto the Orders page:
+ * one payout's report, or the portal's report for a date range with one block
+ * per payout. Its sales become orders and its returns refunds, through the
+ * same upsertWebshopOrders write the Zettle, Shopify and WooCommerce feeds
+ * use. Books nothing. The same file read twice changes nothing: rows are
+ * keyed by Kustom's capture and refund ids and a payout by its reference,
+ * whichever of the two reports brought them. Each payout is stored (webshop_payouts), so its bank row is proposed as one
+ * verifikat: the bank net, Kustom's fees and the clearing account gross.
+ * Answers with the payouts as the report states them, in file order.
  *
- * A sale the shop's own feed (WooCommerce, Shopify) already has, by order
- * number, is held rather than imported bookable: booking both would double
- * the revenue and the VAT.
+ * A sale the shop's own feed (WooCommerce, Shopify, the API) already has, by
+ * order number, is held rather than imported bookable: booking both would
+ * double the revenue and the VAT.
  *
  * Inserts into webshop_orders are service-role only (no member INSERT policy,
  * 20260811073315); the write is scoped to the caller's active company, which
@@ -41,8 +36,8 @@ export const POST = withRouteContext(
   async (request, ctx) => {
     const { supabase, companyId, user, log, requestId } = ctx
 
-    const formData = await request.formData()
-    const file = formData.get('file')
+    const formData = await request.formData().catch(() => null) // unreadable multipart has no file: the 400 below
+    const file = formData?.get('file')
     if (!(file instanceof File)) {
       return errorResponseFromCode('KUSTOM_SETTLEMENT_NO_FILE', log, { requestId })
     }
@@ -51,46 +46,12 @@ export const POST = withRouteContext(
     }
 
     const opLog = log.child({ filename: file.name, sizeBytes: file.size })
-    const outcome = parseKustomSettlementReport(decodeFileContent(await file.arrayBuffer()))
+    const outcome = await importKustomSettlementReport(
+      { supabase, companyId, userId: user.id, log: opLog, service: () => createServiceClient() },
+      decodeFileContent(await file.arrayBuffer()),
+    )
     if (!outcome.ok) return errorResponseFromCode(outcome.code, opLog, { requestId })
-
-    const numbers = kustomOrderNumbers(outcome.file)
-    const knownElsewhere = new Set<string>()
-    for (let i = 0; i < numbers.length; i += LOOKUP_CHUNK) {
-      const { data, error } = await supabase
-        .from('webshop_orders')
-        .select('order_number')
-        .eq('company_id', companyId)
-        .in('platform', SHOP_FEEDS)
-        .in('order_number', numbers.slice(i, i + LOOKUP_CHUNK))
-      if (error) {
-        opLog.error('kustom settlement shop-feed lookup failed', { error: error.message })
-        return errorResponseFromCode('KUSTOM_SETTLEMENT_IMPORT_FAILED', opLog, { requestId })
-      }
-      for (const row of (data ?? []) as Array<{ order_number: string }>) knownElsewhere.add(row.order_number)
-    }
-
-    const { payout, rows, salesHeld, returnsHeld, returnsLeftOut } = kustomImport(outcome.file, knownElsewhere)
-    const result = await upsertWebshopOrders(createServiceClient(), companyId, user.id, rows)
-    if (result.errors > 0) {
-      opLog.error('kustom settlement rows not saved', { errors: result.errors, firstError: result.firstError })
-      return errorResponseFromCode('KUSTOM_SETTLEMENT_IMPORT_FAILED', opLog, { requestId })
-    }
-
-    return NextResponse.json({
-      data: {
-        payout,
-        sales: rows.filter((r) => r.row_type === 'order').length,
-        refunds: rows.filter((r) => r.row_type === 'refund').length,
-        inserted: result.inserted,
-        updated: result.updated,
-        unchanged: result.unchanged,
-        frozen_flagged: result.frozenFlagged,
-        sales_held: salesHeld,
-        returns_held: returnsHeld,
-        returns_left_out: returnsLeftOut,
-      },
-    })
+    return NextResponse.json({ data: outcome.data })
   },
   { requireWrite: true },
 )

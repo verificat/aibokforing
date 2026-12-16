@@ -42,6 +42,8 @@ export interface ToBookBankRow {
   potential_supplier_invoice_id?: string | null
   potential_rot_rut_payout_request_id?: string | null
   potential_journal_entry_id?: string | null
+  /** The matcher's confidence in its verifikat proposal (0..1); numeric, so it may arrive as text. */
+  potential_match_confidence?: number | string | null
 }
 
 /** Where the next page of open bank rows starts, as the route answers it. */
@@ -123,7 +125,9 @@ export type ToBookUnderlag = 'attached' | 'found' | 'missing' | 'document' | 'sk
  * an open customer or supplier invoice the row pays, Skatteverket's ROT/RUT
  * payout, the repayment of a person's utlägg, a booked salary run's net pay,
  * the verifikat the matcher suggests, or verifikat already in the ledger
- * that add up to the row (imported bookkeeping).
+ * that add up to the row (imported bookkeeping). A salary run the bank has
+ * paid and nobody has booked yet (salary_to_book) has no verifikat to match:
+ * the row leads to the run, which is booked first.
  */
 export type ToBookSuggestion =
   | { kind: 'invoice'; number: string | null }
@@ -131,6 +135,7 @@ export type ToBookSuggestion =
   | { kind: 'rot_rut' }
   | { kind: 'expense_payout'; name: string | null }
   | { kind: 'salary'; journalEntryId: string; period: string }
+  | { kind: 'salary_to_book'; href: string; period: string }
   | { kind: 'voucher'; journalEntryId: string; voucher: string }
   | { kind: 'ledger' }
 
@@ -141,6 +146,7 @@ export interface ToBookSuggestionSources {
   rotRut?: ReadonlySet<string>
   expensePayouts?: ReadonlyMap<string, { name: string | null }>
   salary?: ReadonlyMap<string, { journalEntryId: string; period: string }>
+  salaryToBook?: ReadonlyMap<string, { href: string; period: string }>
   vouchers?: ReadonlyMap<string, { journalEntryId: string; voucher: string }>
   /** Rows the ledger already explains (GET /api/transactions/migration-coverage). */
   ledger?: ReadonlySet<string>
@@ -149,7 +155,10 @@ export interface ToBookSuggestionSources {
 /**
  * The one suggestion a bank row shows. The order is the one Bankrader's row
  * uses for its button: an invoice before a ROT/RUT payout before an utlägg
- * repayment before a salary run, then the verifikat suggestions.
+ * repayment before a booked salary run, then the verifikat suggestions. A
+ * salary run to book comes last: a verifikat that already explains the row
+ * may be that salary, booked by hand, and booking the run as well would
+ * count it twice.
  */
 export function pickToBookSuggestion(transactionId: string, found: ToBookSuggestionSources): ToBookSuggestion | null {
   const invoice = found.invoices?.get(transactionId)
@@ -164,6 +173,8 @@ export function pickToBookSuggestion(transactionId: string, found: ToBookSuggest
   const voucher = found.vouchers?.get(transactionId)
   if (voucher) return { kind: 'voucher', journalEntryId: voucher.journalEntryId, voucher: voucher.voucher }
   if (found.ledger?.has(transactionId)) return { kind: 'ledger' }
+  const salaryToBook = found.salaryToBook?.get(transactionId)
+  if (salaryToBook) return { kind: 'salary_to_book', href: salaryToBook.href, period: salaryToBook.period }
   return null
 }
 
@@ -354,9 +365,10 @@ export function opensInBookingScreen(row: ToBookRow): boolean {
  * Where a row opens. A bank row with a suggestion opens where that match is
  * confirmed: an invoice, a ROT/RUT payout and an utlägg repayment in
  * Bankrader's match dialogs, a verifikat (a salary run's, the matcher's, or
- * the ledger's own) in the existing-verifikat matcher, here on the list.
+ * the ledger's own) in the existing-verifikat matcher, here on the list. A
+ * salary run to book opens on the run's own page.
  */
-export type ToBookDoor = 'screen' | 'inbox' | 'bank_rows' | 'match_voucher' | 'skattekonto'
+export type ToBookDoor = 'screen' | 'inbox' | 'bank_rows' | 'match_voucher' | 'salary_run' | 'skattekonto'
 
 export function toBookRowDoor(row: ToBookRow): ToBookDoor {
   if (row.kind === 'skattekonto') return 'skattekonto'
@@ -371,6 +383,8 @@ export function toBookRowDoor(row: ToBookRow): ToBookDoor {
     case 'voucher':
     case 'ledger':
       return 'match_voucher'
+    case 'salary_to_book':
+      return 'salary_run'
   }
   return opensInBookingScreen(row) ? 'screen' : 'inbox'
 }
@@ -449,4 +463,47 @@ export function toBookFilterOfBack(back: string | null): ToBookFilter | null {
   const path = at === -1 ? back : back.slice(0, at)
   if (path !== TO_BOOK_PATH) return null
   return toBookFilterFromSlug(new URLSearchParams(at === -1 ? '' : back.slice(at + 1)).get(TO_BOOK_FILTER_PARAM))
+}
+
+/** Bankrader's page, as the booking screen's return address names it. */
+const BANK_ROWS_PATH = '/transactions'
+
+/** Where the rows the booking screen steps through come from: Att bokföra's list, or Bankrader. */
+export type BookingWalkFrom = 'to_book' | 'bank_rows'
+
+/**
+ * The rows the booking screen steps through (J, K, and the next row after
+ * Bokför), read off its return address, or null when it has none. Opened
+ * from Att bokföra: the list's rows under its filter. Opened from Bankrader,
+ * whatever its view, filter or search: Att bokföra's rows (Alla), so the
+ * same bank rows in the same order, while the way back stays Bankrader.
+ * Opened from anywhere else (Hem, Verifikat, an address without a return
+ * page, one that is not a page the screen returns to): nothing to step to.
+ */
+export function bookingWalkOfBack(back: string | null): { filter: ToBookFilter; from: BookingWalkFrom } | null {
+  const filter = toBookFilterOfBack(back)
+  if (filter !== null) return { filter, from: 'to_book' }
+  const path = safeReturnPath(back)
+  return path !== null && path.split(/[?#]/)[0] === BANK_ROWS_PATH ? { filter: 'all', from: 'bank_rows' } : null
+}
+
+const NO_ROWS: readonly ToBookRow[] = []
+
+/**
+ * The rows the booking screen's walk is built from (its position, the rows
+ * before and after, where Bokför leads). From Att bokföra: the rows as read,
+ * which the list read in full before it opened the screen. From Bankrader:
+ * only rows read while every read that decides where a row opens had
+ * answered (`settled`): the rows read now when they are, else the last rows
+ * that were, else none. Rows read since (the bank rows read again after a
+ * booking, their suggestions still out) never enter the walk, so it never
+ * steps to a row Att bokföra opens where its match is confirmed.
+ */
+export function bookingWalkRows(
+  from: BookingWalkFrom,
+  read: { rows: readonly ToBookRow[]; settled: boolean },
+  lastSettled: readonly ToBookRow[] | null,
+): readonly ToBookRow[] {
+  if (from === 'to_book') return read.rows
+  return read.settled ? read.rows : (lastSettled ?? NO_ROWS)
 }

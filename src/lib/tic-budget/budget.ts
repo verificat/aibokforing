@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { addMonthsIso, todayIsoStockholm } from '@/lib/dates/iso'
+import { addDaysIso, addMonthsIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { createLogger } from '@/lib/logger'
 import { ticBudgetServiceClient } from './service-client'
 
@@ -32,10 +32,10 @@ export const TIC_PROVIDER = 'tic'
 /** Why a Lens call is made. Threaded from the caller; 'other' when unknown. */
 export const TIC_CALL_PURPOSES = [
   'onboarding_lookup',
-  'composer',
   'refresh',
   'mcp_lookup',
   'profile',
+  'group_tree',
   'other',
 ] as const
 
@@ -66,14 +66,17 @@ const PRIORITY_PURPOSES: ReadonlySet<TicCallPurpose> = new Set(['onboarding_look
 
 /**
  * Default caps per purpose for a 3,000-call cycle. Onboarding lookup has no
- * purpose cap (it is bounded by the total). The rest add up to the total
- * minus the onboarding reserve (2,500), so the reserve is never eaten.
+ * purpose cap (it is bounded by the total). The rest stay within the total
+ * minus the onboarding reserve (2,500), so the reserve is never eaten. A cap
+ * is a reservation too: what its purpose leaves unspent, the others are still
+ * refused, so a purpose that loses its last caller loses its cap.
  */
 const DEFAULT_PURPOSE_CAPS: Record<Exclude<TicCallPurpose, 'onboarding_lookup'>, number> = {
-  composer: 1200,
-  refresh: 600,
-  mcp_lookup: 300,
+  refresh: 1000,
+  mcp_lookup: 700,
   profile: 200,
+  // The group map's ownership trees: one call per tree, kept 30 days (lib/commitments/ownership-tree.ts).
+  group_tree: 400,
   other: 200,
 }
 
@@ -116,14 +119,32 @@ export function ticCycleStart(now: Date = new Date(), resetDay = ticBudgetCaps()
   return day >= resetDay ? thisMonthReset : addMonthsIso(thisMonthReset, -1)
 }
 
+/**
+ * The day (YYYY-MM-DD, Stockholm calendar) a refused cap frees again, at
+ * 00:00 Swedish time: a subject's daily cap the next day (reserve_external_call
+ * counts the day in Europe/Stockholm), a purpose or the total cap on the
+ * first day of the next cycle.
+ */
+export function ticCapFreesOn(
+  scope: TicRefusalScope,
+  now: Date = new Date(),
+  resetDay = ticBudgetCaps().cycleResetDay,
+): string {
+  if (scope === 'subject') return addDaysIso(todayIsoStockholm(now), 1)
+  return addMonthsIso(ticCycleStart(now, resetDay), 1)
+}
+
 /** The total a purpose may spend up to: the whole cycle for a priority purpose, the rest stop short of the reserve. */
 export function ticTotalCapFor(purpose: TicCallPurpose, caps: TicBudgetCaps = ticBudgetCaps()): number {
   return PRIORITY_PURPOSES.has(purpose) ? caps.total : caps.total - caps.onboardingReserve
 }
 
+/** Which cap refused a call: the cycle total, the purpose's share, or the subject's day. */
+export type TicRefusalScope = 'total' | 'purpose' | 'subject'
+
 export type TicReservation =
   | { ok: true; failedOpen?: boolean }
-  | { ok: false; scope: 'total' | 'purpose' | 'subject' }
+  | { ok: false; scope: TicRefusalScope }
 
 /** PostgREST / Postgres codes for "the RPC or its table is not there yet". */
 const MISSING_CODES = new Set(['PGRST202', '42883', '42P01', 'PGRST205'])

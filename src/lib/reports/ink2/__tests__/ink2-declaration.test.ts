@@ -20,9 +20,24 @@ vi.mock('@/lib/reports/trial-balance', () => ({
 vi.mock('@/lib/bokslut/tax-provision/tax-adjustment-service', () => ({
   // INK2S 4.9 (lib/bokslut/assets/building-tax-service): no buildings here.
   loadBuildingTaxAdjustment: vi.fn(async () => ({ net: 0, lines: [], warnings: [] })),
+  // INK2S 4.17 and 4.18: no buildings or markanläggningar either.
+  loadAccumulatedTaxDeductions: vi.fn(async () => ({
+    buildings: { amount: 0, assets: [], withoutPlan: [] },
+    landImprovements: { amount: 0, assets: [], withoutPlan: [] },
+  })),
   loadTaxAdjustmentSnapshot: vi.fn(),
   MEMBERSHIP_FEE_ACCOUNT: '3901',
 }))
+
+// INK2S 4.7: the sales are read from journal lines, planted per test here.
+vi.mock('../share-sales', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../share-sales')>()
+  return {
+    ...actual,
+    loadBookedShareSales: vi.fn(async () => actual.NO_BOOKED_SHARE_SALES),
+    loadShareLossBroughtForward: vi.fn(async () => 0),
+  }
+})
 
 vi.mock('../prior-year-deficit', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../prior-year-deficit')>()
@@ -31,10 +46,11 @@ vi.mock('../prior-year-deficit', async (importOriginal) => {
 
 import { generateINK2Declaration } from '../ink2-engine'
 import { priorYearDeficit } from '../prior-year-deficit'
+import { loadBookedShareSales, loadShareLossBroughtForward } from '../share-sales'
 import { generateSRUSubmission } from '../sru-generator'
 import { validateInk2BlanketterSru } from '@/tests/sru-validators'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
-import { loadBuildingTaxAdjustment, loadTaxAdjustmentSnapshot } from '@/lib/bokslut/tax-provision/tax-adjustment-service'
+import { loadAccumulatedTaxDeductions, loadBuildingTaxAdjustment, loadTaxAdjustmentSnapshot } from '@/lib/bokslut/tax-provision/tax-adjustment-service'
 import type { TrialBalanceRow } from '@/types'
 import type { INK2Declaration } from '../types'
 import { Ink2SruBlockedError } from '../sru-generator'
@@ -109,6 +125,12 @@ function makeSupabase(options?: {
   periodStart?: string
   periodEnd?: string
   accountSruCodes?: Record<string, string | null>
+  address?: { postal_code: string | null; city: string | null }
+  /** INK2 inputs saved for the period; by default both upplysningar answered nej. */
+  fieldValues?: Record<string, unknown> | null
+  /** Answers per share sale saved for the period (INK2S 4.7). */
+  shareSales?: Record<string, string>
+  entityType?: string
 }): SupabaseStub {
   const closingEntryId =
     options?.closingEntryId === undefined ? CLOSING_ENTRY_ID : options.closingEntryId
@@ -144,11 +166,12 @@ function makeSupabase(options?: {
                 data: {
                   company_name: 'Testbolaget AB',
                   org_number: '5560000000',
-                  entity_type: 'aktiebolag',
+                  entity_type: options?.entityType ?? 'aktiebolag',
                   address_line1: 'Testgatan 1',
                   postal_code: '11122',
                   city: 'Stockholm',
                   email: 'test@example.com',
+                  ...options?.address,
                 },
                 error: null,
               }),
@@ -165,6 +188,20 @@ function makeSupabase(options?: {
             eq: () => ({
               order: () => ({
                 range: async () => ({ data, error: null }),
+              }),
+            }),
+          }),
+        }
+      }
+      if (table === 'ink2_declaration_inputs') {
+        const data = options?.fieldValues === null
+          ? null
+          : { field_values: options?.fieldValues ?? { '8041': true, '8045': true }, share_sales: options?.shareSales ?? {} }
+        return {
+          select: () => ({
+            eq: () => ({
+              eq: () => ({
+                maybeSingle: async () => ({ data, error: null }),
               }),
             }),
           }),
@@ -531,7 +568,8 @@ describe('generateINK2Declaration: prior-year deficit (INK2S 4.14 a)', () => {
             ...(lossRegister ? { lossRegister } : {}),
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           } as any)
-          const declaration = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID, { priorYearCheck: false })
+          // No upplysningar answered: the file is the one from before they existed.
+          const declaration = await generateINK2Declaration(anySupabase(makeSupabase({ fieldValues: null })), COMPANY_ID, PERIOD_ID, { priorYearCheck: false })
           files.push(sruOf(declaration).blanketterSru)
         }
       }
@@ -1463,6 +1501,54 @@ describe('generateINK2Declaration: the SRU file is refused when the form does no
     expect(() => generateSRUSubmission(result)).toThrow(Ink2SruBlockedError)
   })
 
+  it('refuses a company without postnummer and postort instead of writing placeholders in INFO.SRU', async () => {
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ address: { postal_code: null, city: null } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.sruBlockers).toEqual([expect.stringContaining('Företagsuppgifterna saknar postnummer och postort.')])
+    expect(result.warnings[0]).toBe(result.sruBlockers[0])
+    expect(() => generateSRUSubmission(result)).toThrow(Ink2SruBlockedError)
+  })
+
+  it('refuses a net credit on 8811 instead of filing a negative 3.22 (7525, Numeriskt_B)', async () => {
+    // An återföring booked on 8811 (avsättning) instead of 8819: 8811 nets
+    // to a 40 000 credit. The books still tie; only the field cannot be filed.
+    // The 140 000 swing lands on the bank and, once closed, on 2099.
+    const reversedOn8811 = (rows: TrialBalanceRow[], preClosing: boolean) =>
+      rows.map((r) => {
+        if (r.account_number === '8811') return row('8811', r.account_name, preClosing ? -40_000 : 0)
+        if (r.account_number === '1930') return row('1930', r.account_name, 750_000)
+        if (r.account_number === '2099') return row('2099', r.account_name, preClosing ? 0 : -582_000)
+        return r
+      })
+    stubTrialBalances(reversedOn8811(CLOSED_ROWS, false), reversedOn8811(PRE_CLOSING_ROWS, true))
+
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.ink2r['7525']).toBe(-40_000)
+    expect(result.ink2r['7420']).toBe(0)
+    expect(result.totals.aretsResultat).toBe(582_000)
+    expect(result.sruBlockers).toEqual([
+      expect.stringContaining('Punkt 3.22 Avsättning till periodiseringsfond blir -40000 kr: konto 8811 har ett kreditsaldo netto'),
+    ])
+    expect(result.sruBlockers[0]).toContain('konto 8819')
+    expect(result.warnings[0]).toBe(result.sruBlockers[0])
+    expect(() => generateSRUSubmission(result)).toThrow(Ink2SruBlockedError)
+  })
+
+  it('refuses a postnummer that is not five digits', async () => {
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ address: { postal_code: '1112', city: 'Stockholm' } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.sruBlockers).toEqual([expect.stringContaining('Postnumret 1112 i företagsuppgifterna är inte fem siffror.')])
+  })
+
   it('files the books that tie', async () => {
     const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
 
@@ -1470,3 +1556,273 @@ describe('generateINK2Declaration: the SRU file is refused when the form does no
     expect(generateSRUSubmission(result).blanketterSru).toContain('#UPPGIFT 7104')
   })
 })
+
+describe('generateINK2Declaration: upplysningar om årsredovisningen (INK2S 8040/8041, 8044/8045)', () => {
+  // SFL 31 kap. 9 §; SKV 294, "Upplysning om årsredovisning". Both are the
+  // company's answers: the file carries one box of each answered pair and
+  // nothing for an unanswered one.
+  it('files the answered boxes, one of each pair', async () => {
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ fieldValues: { '8040': true, '8044': true } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.arsredovisningUpplysningar).toEqual({ uppdragstagare: true, revision: true })
+    const blanketter = generateSRUSubmission(result).blanketterSru
+    expect(blanketter).toContain('#UPPGIFT 8040 X')
+    expect(blanketter).toContain('#UPPGIFT 8044 X')
+    expect(blanketter).not.toMatch(/#UPPGIFT 804[15] /)
+  })
+
+  it('files neither box of an unanswered pair and says so, without refusing the file', async () => {
+    const result = await generateINK2Declaration(anySupabase(makeSupabase({ fieldValues: null })), COMPANY_ID, PERIOD_ID)
+
+    expect(result.arsredovisningUpplysningar).toEqual({ uppdragstagare: null, revision: null })
+    expect(result.warnings).toContainEqual(expect.stringContaining('Upplysningarna om årsredovisningen är inte besvarade'))
+    expect(result.sruBlockers).toEqual([])
+    expect(generateSRUSubmission(result).blanketterSru).not.toMatch(/#UPPGIFT 804[0145] /)
+  })
+
+  it('files no revision box for an ekonomisk förening that has not answered: the product decides no default', async () => {
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ entityType: 'ekonomisk_forening', fieldValues: { '8041': true } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.arsredovisningUpplysningar.revision).toBeNull()
+    expect(generateSRUSubmission(result).blanketterSru).not.toMatch(/#UPPGIFT 804[45] /)
+  })
+})
+
+describe('generateINK2Declaration: 4.21 Pensionskostnader (8022), confirmed by the user', () => {
+  // SKV 294: "Vid punkt 4.21 ska du ange företagets samtliga pensionskostnader.
+  // Du ska dock inte ta med den särskilda löneskatten."
+  const withPension = [
+    ...PRE_CLOSING_ROWS,
+    row('7411', 'Premier för kollektiva pensionsförsäkringar', 12_000),
+    row('7533', 'Särskild löneskatt för pensionskostnader', 2_911),
+  ]
+
+  it('proposes the pension costs without the särskild löneskatt and files nothing until they are confirmed', async () => {
+    stubTrialBalances(CLOSED_ROWS, withPension)
+
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.confirmedFigures).toContainEqual(
+      expect.objectContaining({ code: '8022', proposal: 12_000, accounts: ['7411'], confirmed: null }),
+    )
+    expect(result.warnings).toContainEqual(
+      expect.stringContaining('Punkt 4.21 Pensionskostnader (som ingår i p. 3.8) är inte bekräftad. Bokföringen ger 12000 kr'),
+    )
+    expect(sruOf(result).blanketterSru).not.toContain('#UPPGIFT 8022 ')
+  })
+
+  it('files the amount the user confirmed or changed', async () => {
+    stubTrialBalances(CLOSED_ROWS, withPension)
+
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ fieldValues: { '8041': true, '8045': true, '8022': 10_000 } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.warnings.join(' ')).not.toContain('Punkt 4.21')
+    expect(sruOf(result).blanketterSru).toContain('#UPPGIFT 8022 10000')
+  })
+
+  it('asks nothing for a year without pension costs', async () => {
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.confirmedFigures.find((figure) => figure.code === '8022')).toMatchObject({ proposal: 0, confirmed: null })
+    expect(result.warnings.join(' ')).not.toContain('Punkt 4.21')
+    expect(sruOf(result).blanketterSru).not.toContain('#UPPGIFT 8022 ')
+  })
+})
+
+describe('generateINK2Declaration: what the books show the declaration needs outside the file', () => {
+  it('warns a company with a building about the pre-filled property underlag, without refusing the file', async () => {
+    // 100 000 kr of the bank moved to 1110 Byggnader.
+    const withBuilding = (rows: TrialBalanceRow[]) => [
+      ...rows.map((r) => (r.account_number === '1930' ? row('1930', r.account_name, 510_000) : r)),
+      row('1110', 'Byggnader', 100_000),
+    ]
+    stubTrialBalances(withBuilding(CLOSED_ROWS), withBuilding(PRE_CLOSING_ROWS))
+
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.warnings).toContainEqual(expect.stringContaining('Konto 1110 visar byggnader eller mark.'))
+    expect(result.sruBlockers).toEqual([])
+  })
+})
+
+describe('generateINK2Declaration: 4.20 Lån från aktieägare (8026), confirmed by the user', () => {
+  // SKV 294: "De belopp som ska anges är i princip de som enligt
+  // BAS-kontoplanen bokförs på kontona 2393 ... och 2893 ...".
+  const withOwnerLoan = (rows: TrialBalanceRow[]) => [
+    ...rows.map((r) => (r.account_number === '1930' ? row('1930', r.account_name, 650_000) : r)),
+    row('2893', 'Skulder till närstående personer, kortfristig del', -40_000),
+  ]
+
+  it('proposes the year-end debt on 2393 and 2893 and files nothing until it is confirmed', async () => {
+    stubTrialBalances(withOwnerLoan(CLOSED_ROWS), withOwnerLoan(PRE_CLOSING_ROWS))
+
+    const result = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+
+    expect(result.confirmedFigures[0]).toMatchObject({ code: '8026', ruta: '4.20', proposal: 40_000, accounts: ['2893'], confirmed: null })
+    expect(result.warnings).toContainEqual(expect.stringContaining('Punkt 4.20 Lån från aktieägare (fysisk person) vid räkenskapsårets utgång är inte bekräftad.'))
+    expect(sruOf(result).blanketterSru).not.toContain('#UPPGIFT 8026 ')
+  })
+
+  it('files the amount the user confirmed or changed', async () => {
+    stubTrialBalances(withOwnerLoan(CLOSED_ROWS), withOwnerLoan(PRE_CLOSING_ROWS))
+
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ fieldValues: { '8041': true, '8045': true, '8026': 25_000 } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.warnings.join(' ')).not.toContain('Punkt 4.20')
+    expect(sruOf(result).blanketterSru).toContain('#UPPGIFT 8026 25000')
+  })
+
+  it('does not ask an ekonomisk förening, which has no aktieägare', async () => {
+    stubTrialBalances(withOwnerLoan(CLOSED_ROWS), withOwnerLoan(PRE_CLOSING_ROWS))
+
+    const result = await generateINK2Declaration(
+      anySupabase(makeSupabase({ entityType: 'ekonomisk_forening' })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+
+    expect(result.confirmedFigures.map((figure) => figure.code)).toEqual(['8022'])
+    expect(result.warnings.join(' ')).not.toContain('Punkt 4.20')
+  })
+})
+
+describe('generateINK2Declaration: 4.17 värdeminskningsavdrag på byggnader (8020), confirmed by the user', () => {
+  it('proposes the deductions on the tax plans and files the amount the user confirmed', async () => {
+    vi.mocked(loadAccumulatedTaxDeductions).mockResolvedValueOnce({
+      buildings: { amount: 140_000, assets: ['Kontorshus'], withoutPlan: [] },
+      landImprovements: { amount: 0, assets: [], withoutPlan: [] },
+    })
+    const unconfirmed = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+    expect(unconfirmed.confirmedFigures[0]).toMatchObject({ code: '8020', proposal: 140_000, confirmed: null })
+    expect(sruOf(unconfirmed).blanketterSru).not.toContain('#UPPGIFT 8020 ')
+
+    vi.mocked(loadAccumulatedTaxDeductions).mockResolvedValueOnce({
+      buildings: { amount: 140_000, assets: ['Kontorshus'], withoutPlan: [] },
+      landImprovements: { amount: 0, assets: [], withoutPlan: [] },
+    })
+    const confirmed = await generateINK2Declaration(
+      anySupabase(makeSupabase({ fieldValues: { '8041': true, '8045': true, '8020': 138_000 } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+    expect(confirmed.warnings.join(' ')).not.toContain('Punkt 4.17')
+    expect(sruOf(confirmed).blanketterSru).toContain('#UPPGIFT 8020 138000')
+  })
+})
+
+describe('generateINK2Declaration: sales of shares (INK2S 4.7)', () => {
+  // A vinst of 50 000 kr on 8221 Resultat vid försäljning av andelar i andra företag.
+  const SALE_ROWS = [row('8221', 'Resultat vid försäljning av andelar i andra företag', -50_000)]
+  const SALE = {
+    entryId: 'aa000000-0000-4000-8000-000000000001',
+    voucher: 'A7',
+    date: '2025-06-10',
+    description: 'Försäljning av aktier i Dotter AB',
+    accounts: ['8221'],
+    result: 50_000,
+  }
+
+  beforeEach(() => {
+    stubTrialBalances(CLOSED_ROWS, [...PRE_CLOSING_ROWS, ...SALE_ROWS])
+    vi.mocked(loadBookedShareSales).mockResolvedValue({ sales: [SALE], accounts: ['8221'], unexplained: 0 })
+  })
+
+  it('reads the sales from the pre-closing books of the period', async () => {
+    await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+    expect(loadBookedShareSales).toHaveBeenCalledWith(
+      expect.anything(),
+      COMPANY_ID,
+      expect.objectContaining({ id: PERIOD_ID }),
+      [...PRE_CLOSING_ROWS, ...SALE_ROWS],
+    )
+  })
+
+  it('keeps the file back while the sale is unanswered and adjusts nothing for it', async () => {
+    const declaration = await generateINK2Declaration(anySupabase(makeSupabase()), COMPANY_ID, PERIOD_ID)
+    expect(declaration.ink2s['7755']).toBe(0)
+    // 442 000 + 50 000 årets resultat, 60 000 skatt and 4 000 ej avdragsgilla kostnader.
+    expect(declaration.ink2s['7670']).toBe(556_000)
+    expect(declaration.shareSales.sales).toEqual([{ ...SALE, answer: null }])
+    expect(declaration.sruBlockers.some((b) => b.includes('Punkt 4.7 Avyttring av delägarrätter') && b.includes('A7'))).toBe(true)
+    expect(() => generateSRUSubmission(declaration)).toThrow(Ink2SruBlockedError)
+  })
+
+  it('takes the vinst on näringsbetingade aktier out of the taxable result at 4.7 a and files it', async () => {
+    const declaration = await generateINK2Declaration(
+      anySupabase(makeSupabase({ shareSales: { [SALE.entryId]: 'naringsbetingad' } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+    expect(declaration.ink2s).toMatchObject({ '7650': 492_000, '7755': 50_000, '7658': 0, '7670': 506_000 })
+    expect(declaration.ink2['7104']).toBe(506_000)
+    expect(declaration.sruBlockers.some((b) => b.includes('4.7'))).toBe(false)
+    const sru = sruOf(declaration).blanketterSru
+    const ink2s = sru.slice(sru.indexOf('#BLANKETT INK2S-'))
+    expect(ink2s).toContain('#UPPGIFT 7755 50000')
+    expect(ink2s.indexOf('#UPPGIFT 7755')).toBeLessThan(ink2s.indexOf('#UPPGIFT 7670'))
+  })
+
+  it('files the confirmed taxable vinst on kapitalplaceringsaktier at 4.7 e', async () => {
+    const declaration = await generateINK2Declaration(
+      anySupabase(
+        makeSupabase({
+          shareSales: { [SALE.entryId]: 'kapitalplacering' },
+          fieldValues: { '8041': true, '8045': true, '7658': 45_000, '7757': 0 },
+        }),
+      ),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+    // 492 000 + 60 000 + 4 000, less the booked vinst (4.7 a), plus the taxable vinst (4.7 e).
+    expect(declaration.ink2s).toMatchObject({ '7755': 50_000, '7658': 45_000, '7757': 0, '7670': 551_000 })
+    expect(declaration.shareSales.figures.map((f) => [f.code, f.proposal, f.confirmed])).toEqual([
+      ['7658', 50_000, 45_000],
+      ['7757', 0, 0],
+    ])
+    expect(sruOf(declaration).blanketterSru).toContain('#UPPGIFT 7658 45000')
+  })
+
+  it('adds the förlust earlier years did not deduct to the 4.7 f proposal of a taxed sale (IL 48 kap. 26 §)', async () => {
+    vi.mocked(loadShareLossBroughtForward).mockResolvedValueOnce(20_000)
+    const declaration = await generateINK2Declaration(
+      anySupabase(makeSupabase({ shareSales: { [SALE.entryId]: 'kapitalplacering' } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+    expect(loadShareLossBroughtForward).toHaveBeenCalledWith(
+      expect.anything(),
+      COMPANY_ID,
+      expect.objectContaining({ id: PERIOD_ID, period_start: '2025-01-01' }),
+    )
+    expect(declaration.shareSales.figures.map((f) => [f.code, f.proposal])).toEqual([
+      ['7658', 50_000],
+      ['7757', 20_000],
+    ])
+  })
+
+  it('reads no earlier years for a sale that is not taxed', async () => {
+    await generateINK2Declaration(
+      anySupabase(makeSupabase({ shareSales: { [SALE.entryId]: 'naringsbetingad' } })),
+      COMPANY_ID,
+      PERIOD_ID,
+    )
+    expect(loadShareLossBroughtForward).not.toHaveBeenCalled()
+  })
+})
+

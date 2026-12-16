@@ -188,6 +188,73 @@ describe('anchorCustomerInvoiceDocument', () => {
     expect(supabase.from).toHaveBeenCalledTimes(1)
   })
 
+  // "Mejla fakturan": a render emailed after the invoice was marked sent by
+  // hand is a copy, never anchored as the invoice's underlag.
+  it('never anchors a copy emailed after the invoice was marked sent by hand', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: { id: 'inv-1', journal_entry_id: 'je-reg' } },
+      {
+        data: [
+          {
+            id: 'del-copy',
+            status: 'sent',
+            document_attachment_id: 'doc-copy',
+            sent_at: '2026-11-27T10:00:00Z',
+            created_at: '2026-11-27T09:59:58Z',
+          },
+          {
+            id: 'del-mark',
+            status: 'marked_sent',
+            document_attachment_id: null,
+            sent_at: '2026-11-26T09:00:00Z',
+            created_at: '2026-11-26T09:00:00Z',
+          },
+        ],
+      },
+    ])
+
+    expect(await anchorCustomerInvoiceDocument(sb(supabase), 'company-1', 'inv-1', 'user-1')).toBeNull()
+    // Neither the copy's row nor any verifikat was read.
+    expect(supabase.from).toHaveBeenCalledTimes(1)
+  })
+
+  // A migrated invoice marked sent here before the document import ran: the
+  // previous system's PDF is recorded after the mark, and it is the issued
+  // original, never a copy.
+  it('anchors the original imported from the previous system although the import ran after a manual mark', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: { id: 'inv-1', journal_entry_id: 'je-reg' } },
+      {
+        data: [
+          {
+            id: 'del-import',
+            channel: 'import',
+            status: 'sent',
+            document_attachment_id: 'doc-original',
+            sent_at: '2026-11-22T14:00:00Z',
+            created_at: '2026-11-22T14:00:00Z',
+          },
+          {
+            id: 'del-mark',
+            channel: 'manual',
+            status: 'marked_sent',
+            document_attachment_id: null,
+            sent_at: '2026-11-21T09:00:00Z',
+            created_at: '2026-11-21T09:00:00Z',
+          },
+        ],
+      },
+      { data: { id: 'doc-original', journal_entry_id: null, is_current_version: true } },
+      { data: [] },
+      { data: [{ id: 'je-reg', status: 'posted', fiscal_period: openPeriod }] },
+      { data: [{ id: 'doc-original' }] },
+    ])
+
+    expect(await anchorCustomerInvoiceDocument(sb(supabase), 'company-1', 'inv-1', 'user-1')).toBe('je-reg')
+  })
+
   it('does nothing for an invoice outside the company', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     enqueueMany([{ data: null }])

@@ -17,6 +17,8 @@ import {
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
 import { vatTreatmentForRegistration, type VatRegistration } from './vat-registration'
+import { FOOD_SIX_PERCENT_FROM, FOOD_SIX_PERCENT_UNTIL, foodVatRate } from './food-vat-rate'
+import { PERSONBIL_HIRE_VAT_SHARE } from './personbil-hire-vat'
 
 // ============================================================
 // Types
@@ -62,6 +64,13 @@ export interface BookingTemplate {
   vat_treatment: VatTreatment | null
   vat_rate: number
   deductibility: 'full' | 'non_deductible' | 'conditional'
+  /**
+   * The share of a purchase's moms booked as ingående moms; the rest stays
+   * on the cost account. Unset, all of it. Half on leasing or hiring a
+   * personbil (PERSONBIL_HIRE_VAT_SHARE). The underlag's moms (vat_amount)
+   * is split the same way (applyVatAmountOverride).
+   */
+  input_vat_share?: number
   deductibility_note_sv?: string
   special_rules_sv?: string
   mcc_codes: number[]
@@ -77,6 +86,17 @@ export interface BookingTemplate {
    * or MCC say.
    */
   excluded_keywords?: readonly string[]
+  /**
+   * Words that only add to a keyword already in the text, matched like
+   * keywords: on their own they name nothing this template books ("moms").
+   */
+  supporting_keywords?: readonly string[]
+  /**
+   * Keywords that point at this template only on the dates \`on\` accepts,
+   * matched like keywords against the transaction's own date: the livsmedel
+   * words go to the 6 % or the 12 % sale by the date of the sale.
+   */
+  dated_keywords?: { readonly keywords: readonly string[]; readonly on: (date: string) => boolean }
   risk_level: RiskLevel
   requires_review: boolean
   impact_score: number
@@ -130,6 +150,13 @@ const GIFT_WORDS: readonly string[] = [
   'gåva', 'gåvor', 'julklapp', 'presentkort', '=present', '=presenter', '=gift', '=gifts', 'gift card',
 ]
 
+/**
+ * Bank-text words for a sale of livsmedel. Both reduced-rate sale templates
+ * carry them as dated keywords, so a food sale is proposed at the rate of its
+ * own date (lib/bookkeeping/food-vat-rate.ts).
+ */
+const FOOD_SALE_KEYWORDS: readonly string[] = ['livsmedel', 'mat', 'food']
+
 export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
   // --- PREMISES (3) ---
   {
@@ -170,7 +197,11 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     deductibility: 'full',
     special_rules_sv: 'Gäller när hyresvärden är frivilligt momsregistrerad',
     mcc_codes: [],
-    keywords: ['hyra', 'lokal', 'moms', 'kontorshyra'],
+    keywords: ['hyra', 'lokal', 'kontorshyra'],
+    // "moms" names no purchase: on its own (VAT money moved, a VAT payment)
+    // it was proposed as rent with 25 % ingående moms.
+    supporting_keywords: ['moms'],
+    excluded_keywords: ['momsfri', 'utan moms'],
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 8,
@@ -241,8 +272,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
     deductibility: 'conditional',
+    input_vat_share: PERSONBIL_HIRE_VAT_SHARE,
     deductibility_note_sv: 'Max 50% momsavdrag för personbil',
-    special_rules_sv: 'Personbil: halvt momsavdrag. Lastbil/lätt lastbil: fullt avdrag.',
+    special_rules_sv: 'Personbil som används mer än ringa i verksamheten: halva momsen på hyran dras av, resten blir kostnad. Används den bara ringa i verksamheten dras ingen moms av. Ingår service eller drift i avgiften är momsen på den delen helt avdragsgill. Fullt avdrag på hyran bara för en lastbil som inte räknas som personbil (till exempel med flak, eller skåp med separat förarhytt) och för en bil som hyrs ut, körs som taxi, för transport av avlidna eller i trafikskola: välj då konto (5625 för lastbil) och moms själv.',
     mcc_codes: [7513],
     keywords: ['leasing', 'billeasing', 'car lease', 'leasingavgift'],
     risk_level: 'LOW',
@@ -724,7 +756,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     common: false,
   },
 
-  // --- INSURANCE (3) ---
+  // --- INSURANCE (2) ---
   {
     id: 'insurance_business',
     name_sv: 'Företagsförsäkring',
@@ -748,31 +780,6 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     fallback_category: 'expense_other',
     description_sv: 'Företags-, ansvars- och fordonsförsäkring (momsfritt)',
     common: true,
-  },
-  {
-    id: 'insurance_pension_ef',
-    name_sv: 'Pensionsförsäkring (EF)',
-    name_en: 'Pension insurance (EF)',
-    group: 'insurance',
-    direction: 'expense',
-    entity_applicability: 'enskild_firma',
-    debit_account: '6530',
-    credit_account: '1930',
-    vat_treatment: 'exempt',
-    vat_rate: 0,
-    deductibility: 'conditional',
-    deductibility_note_sv: 'Avdragsgill i NE-deklarationen, inte i bokföringen direkt',
-    special_rules_sv: 'EF: Pensionssparande dras av i NE-blanketten, inte som kostnad i rörelsen.',
-    mcc_codes: [],
-    keywords: ['pension', 'pensionsförsäkring', 'itp', 'avanza pension', 'spp'],
-    risk_level: 'MEDIUM',
-    requires_review: true,
-    impact_score: 4,
-    auto_match_confidence: 0.75,
-    default_private: false,
-    fallback_category: 'expense_other',
-    description_sv: 'Pensionssparande för enskild firma (granska avdragsregel)',
-    common: false,
   },
   {
     id: 'insurance_pension_ab',
@@ -1390,8 +1397,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
   },
   {
     id: 'revenue_reduced_12',
-    name_sv: 'Försäljning 12% moms (livsmedel/logi)',
-    name_en: 'Revenue 12% VAT (food/accommodation)',
+    name_sv: 'Försäljning 12% moms (restaurang/logi)',
+    name_en: 'Revenue 12% VAT (restaurant/accommodation)',
     group: 'revenue',
     direction: 'income',
     entity_applicability: 'all',
@@ -1401,20 +1408,21 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_rate: 0.12,
     deductibility: 'full',
     mcc_codes: [],
-    keywords: ['livsmedel', 'mat', 'food', 'restaurang', 'logi'],
+    keywords: ['restaurang', 'catering', '=logi'],
+    dated_keywords: { keywords: FOOD_SALE_KEYWORDS, on: (date) => foodVatRate(date) === 0.12 },
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 6,
     auto_match_confidence: 0.75,
     default_private: false,
     fallback_category: 'income_products',
-    description_sv: 'Intäkter från livsmedelsförsäljning eller logi med 12% moms',
+    description_sv: `Intäkter från restaurang, catering eller logi med 12% moms, och från livsmedel sålda före ${FOOD_SIX_PERCENT_FROM} eller efter ${FOOD_SIX_PERCENT_UNTIL}`,
     common: true,
   },
   {
     id: 'revenue_reduced_6',
-    name_sv: 'Försäljning 6% moms (böcker/kultur/transport)',
-    name_en: 'Revenue 6% VAT (books/culture/transport)',
+    name_sv: `Försäljning 6% moms (böcker/kultur/transport/livsmedel t.o.m. ${FOOD_SIX_PERCENT_UNTIL.slice(0, 4)})`,
+    name_en: `Revenue 6% VAT (books/culture/transport/food through ${FOOD_SIX_PERCENT_UNTIL.slice(0, 4)})`,
     group: 'revenue',
     direction: 'income',
     entity_applicability: 'all',
@@ -1431,13 +1439,17 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     // 'dans' or 'entré' would also match dance courses, artist fees and
     // generic entrance charges, which are not all reduced-rate. (#1483)
     keywords: ['bok', 'böcker', 'tidning', 'tidskrift', 'e-bok', 'persontransport', 'taxi', 'buss', 'tåg', 'kultur', 'konsert', 'teater', 'museum', 'bio', 'idrott', 'danstillställning', 'dansband', 'danskväll', 'books', 'culture', 'transport'],
+    dated_keywords: { keywords: FOOD_SALE_KEYWORDS, on: (date) => foodVatRate(date) === 0.06 },
+    // Restaurang- och cateringtjänster are 12 % on every date (ML 9 kap 5 §),
+    // also when the text names the food.
+    excluded_keywords: ['restaurang', 'catering'],
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 5,
     auto_match_confidence: 0.75,
     default_private: false,
     fallback_category: 'income_services',
-    description_sv: 'Intäkter med 6% moms (böcker, persontransport, kultur, idrott, danstillställningar fr.o.m. 2026-07-01)',
+    description_sv: `Intäkter med 6% moms (böcker, persontransport, kultur, idrott, danstillställningar fr.o.m. 2026-07-01, livsmedel ${FOOD_SIX_PERCENT_FROM} till ${FOOD_SIX_PERCENT_UNTIL})`,
     common: true,
   },
   {
@@ -1563,7 +1575,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     common: true,
   },
 
-  // --- PRIVATE TRANSFERS (5) ---
+  // --- PRIVATE TRANSFERS (6) ---
   {
     id: 'private_withdrawal_ef',
     name_sv: 'Eget uttag (EF)',
@@ -1680,6 +1692,41 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: true,
     fallback_category: 'private',
     description_sv: 'Privat kostnad betald från företagskonto',
+    common: false,
+  },
+  {
+    // The owner's own pension premium or pensionssparkonto payment is an
+    // eget uttag in the books, and its avdrag is made only in NE R38
+    // (Skatteverket, "Fylla i NE-bilagan, Skattemässiga justeringar":
+    // "Utgifter för eget pensionssparande ska du ha bokfört mot eget kapital,
+    // som eget uttag. Du gör avdraget genom att fylla i beloppet i R38.").
+    // Booked as a cost it was deducted twice: in the booked result and again
+    // in R38. The id stays so rules that name it keep working. Listed after
+    // the plain withdrawal so an account lookup on 2013 (templatesForAccount)
+    // still finds that first. No 'itp': ITP is an employee's tjänstepension,
+    // never the owner's own.
+    id: 'insurance_pension_ef',
+    name_sv: 'Eget pensionssparande (EF)',
+    name_en: 'Own pension savings (EF)',
+    group: 'private_transfers',
+    direction: 'expense',
+    entity_applicability: 'enskild_firma',
+    debit_account: '2013',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'conditional',
+    deductibility_note_sv: 'Avdraget görs i NE-bilagan, ruta R38, inte i bokföringen.',
+    special_rules_sv: 'Bokförs som eget uttag. Avdraget görs i NE-bilagan, ruta R38, inte i bokföringen. Beloppet förs även till Inkomstdeklaration 1 punkt 10.6. Inget avdrag vid passiv näringsverksamhet.',
+    mcc_codes: [],
+    keywords: ['pension', 'pensionsförsäkring', 'avanza pension', 'spp'],
+    risk_level: 'MEDIUM',
+    requires_review: true,
+    impact_score: 4,
+    auto_match_confidence: 0.75,
+    default_private: true,
+    fallback_category: 'private',
+    description_sv: 'Ägarens egen pensionsförsäkring eller pensionssparkonto (eget uttag, avdrag i NE R38)',
     common: false,
   },
 
@@ -2061,8 +2108,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
     deductibility: 'conditional',
+    input_vat_share: PERSONBIL_HIRE_VAT_SHARE,
     deductibility_note_sv: 'Max 50 % momsavdrag vid hyra av personbil',
-    special_rules_sv: 'Personbil: halvt momsavdrag, som vid leasing. Lastbil och lätt lastbil: fullt avdrag.',
+    special_rules_sv: 'Personbil som används mer än ringa i verksamheten: halva momsen på hyran dras av, resten blir kostnad, som vid leasing. Används den bara ringa i verksamheten dras ingen moms av. Momsen på drivmedel dras av helt. Fullt avdrag på hyran bara för en lastbil som inte räknas som personbil (till exempel med flak, eller skåp med separat förarhytt) och för en bil som hyrs ut, körs som taxi, för transport av avlidna eller i trafikskola: välj då konto och moms själv.',
     mcc_codes: [7512, 3355, 3357, 3366, 3381, 3387, 3389, 3393, 3405],
     keywords: ['hyrbil', 'hyra bil', 'biluthyrning', 'rental car', 'car rental', 'europcar', 'hertz', 'sixt', 'enterprise rent', 'kinto', 'recordgo', 'mabi'],
     risk_level: 'LOW',
@@ -2582,6 +2630,17 @@ function keywordMatches(searchText: string, paddedWords: string, keyword: string
 }
 
 /**
+ * Whether a word is in a text by the rule above (keywordMatches), for a text
+ * that is no bank line: a fact the company saved
+ * (lib/transactions/memory-account.ts). Both are compared in lower case.
+ */
+export function keywordMatcher(text: string): (keyword: string) => boolean {
+  const searchText = text.toLowerCase()
+  const paddedWords = paddedWordsOf(searchText)
+  return (keyword) => keywordMatches(searchText, paddedWords, keyword.toLowerCase())
+}
+
+/**
  * Multi-signal matching against a transaction.
  * Returns top matches sorted by confidence descending.
  */
@@ -2627,15 +2686,25 @@ export function findMatchingTemplates(
     // Keyword matches in description + merchant: +0.3 (proportional).
     // Short keywords match whole words only: "el" inside "vercel" or
     // "hotel" made El & Uppvärmning the top proposal for a hosting bill.
-    if (t.keywords.length > 0) {
+    // The livsmedel words count only on the dates their rate applies. The
+    // bank row's date stands in for the sale's beskattningsgrundande
+    // händelse; a row without a date (a receipt being typed) counts none.
+    const keywords = transaction.date && t.dated_keywords?.on(transaction.date)
+      ? [...t.keywords, ...t.dated_keywords.keywords]
+      : t.keywords
+    // The divisor counts every keyword the template has, dated ones
+    // included, so a template scores the same on every date.
+    const keywordCount = t.keywords.length + (t.dated_keywords?.keywords.length ?? 0)
+    if (keywords.length > 0) {
       let matchedKeywords = 0
-      for (const kw of t.keywords) {
+      for (const kw of keywords) {
         if (inText(kw)) {
           matchedKeywords++
         }
       }
       if (matchedKeywords > 0) {
-        score += 0.3 * Math.min(matchedKeywords / Math.min(t.keywords.length, 3), 1)
+        matchedKeywords += (t.supporting_keywords ?? []).filter(inText).length
+        score += 0.3 * Math.min(matchedKeywords / Math.min(keywordCount, 3), 1)
       }
     }
 
@@ -2711,6 +2780,8 @@ export function buildMappingResultFromTemplate(
         nature: isExpense ? 'expense' : 'income',
         reversal: false,
         reverseChargeKind: reverseChargeKindForSupplierType(template.reverse_charge_supplier_type ?? 'eu_business'),
+        // Half on a personbil's leasing or hire: the rest stays in the cost.
+        inputVatShare: template.input_vat_share,
       })
     : []
 

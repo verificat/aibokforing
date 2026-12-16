@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { createLogger } from '@/lib/logger'
 import { detectBookingDuplicate } from '@/lib/transactions/booking-duplicate-detection'
-import { bankNetMismatch, bulkBookTransactions, type BulkBookInput } from '../bulk-book'
+import { bankNetMismatch, bulkBookTransactions, foreignBankNetRefusal, type BulkBookInput } from '../bulk-book'
 
 const covered = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/bookkeeping/ledger-coverage', () => ({ ledgerCoverage: covered }))
@@ -54,9 +54,9 @@ const line = (account_number: string, debit_amount: number, credit_amount: numbe
   currency: 'SEK',
 })
 
-function run(supabase: unknown, body: Partial<BulkBookInput>) {
+function run(supabase: unknown, body: Partial<BulkBookInput>, door: { forApproval?: true } = {}) {
   return bulkBookTransactions(
-    { supabase: supabase as never, companyId: 'company-1', userId: 'user-1', log: createLogger('test') },
+    { supabase: supabase as never, companyId: 'company-1', userId: 'user-1', log: createLogger('test'), ...door },
     { tx_ids: [TX_OUT], ...body } as BulkBookInput,
     { dryRun: true },
   )
@@ -123,6 +123,50 @@ describe('bankNetMismatch: the RPC bank net', () => {
       { account_number: '6570', debit_amount: '12.34', credit_amount: '0' },
     ]
     expect(bankNetMismatch([{ ledger: '1930', amount: -12.34 }], lines)).toBeNull()
+  })
+})
+
+describe('foreignBankNetRefusal: a link of rows in another currency', () => {
+  const usdLine = (account: string, debit: number, credit: number, usd: number) => ({
+    account_number: account,
+    debit_amount: debit,
+    credit_amount: credit,
+    currency: 'USD',
+    amount_in_currency: usd,
+  })
+  const day = [usdLine('1932', 73.5, 0, 7), usdLine('3105', 0, 73.5, 7)]
+
+  it('passes rows that sum to the line in USD', () => {
+    expect(
+      foreignBankNetRefusal(
+        [
+          { id: 'a', ledger: '1932', amount: 4.25 },
+          { id: 'b', ledger: '1932', amount: 2.75 },
+        ],
+        day,
+        'USD',
+      ),
+    ).toBeNull()
+  })
+
+  it('refuses a row with more decimals than its link slice holds, as the RPC does, though the sum matches', () => {
+    // allocated_amount is numeric(15,2): 1.234, 2.344 and 3.422 would be
+    // stored as 1.23, 2.34 and 3.42, 6.99 against the line's 7.
+    const refusal = foreignBankNetRefusal(
+      [
+        { id: 'a', ledger: '1932', amount: 1.234 },
+        { id: 'b', ledger: '1932', amount: 2.344 },
+        { id: 'c', ledger: '1932', amount: 3.422 },
+      ],
+      day,
+      'USD',
+    )
+    expect(refusal).toMatchObject({
+      ok: false,
+      code: 'BULK_BOOK_TX_AMOUNT_DECIMALS',
+      details: { tx_id: 'a', amount: 1.234, currency: 'USD', link_existing: true },
+    })
+    expect(messageOf(refusal)).toContain('fler än två decimaler')
   })
 })
 
@@ -456,6 +500,39 @@ describe('bulk booking dry run (what staging runs)', () => {
       ok: false,
       code: 'BULK_BOOK_INVALID_ACCOUNT',
       details: { invalid_accounts: ['2645', '6570'], inactive_accounts: ['6570'], not_in_chart: ['2645'] },
+    })
+  })
+
+  // A standard BAS account the chart lacks: a proposal names it and the
+  // approval adds it; a call that books directly is refused (above).
+  it('names a BAS account the chart lacks on a proposal, and refuses it on a direct call', async () => {
+    const answers = () => {
+      const queued = createQueuedMockSupabase()
+      queued.enqueue({ data: [transferOut], error: null })
+      queued.enqueue({ data: [], error: null }) // posted verifikat booked from the row: none
+      queued.enqueue({ data: [{ account_number: '1930', is_active: true }], error: null }) // chart_of_accounts
+      queued.enqueue({ data: [], error: null }) // account_dimension_rules
+      queued.enqueue({ data: { ledger_account: '1930', currency: 'SEK' }, error: null }) // the row's cash account
+      queued.enqueue({ data: [{ account_number: '1930', account_name: 'Företagskonto' }], error: null }) // names
+      return queued
+    }
+    const body = { entry_description: 'Avgift', manual_lines: [line('6990', 5000, 0), line('1930', 0, 5000)] }
+
+    const proposal = answers()
+    expect(await run(proposal.supabase, body, { forApproval: true })).toMatchObject({
+      ok: true,
+      dryRun: true,
+      preview: {
+        will_activate_accounts: ['6990'],
+        lines: [{ account_number: '6990', account_name: 'Övriga externa kostnader' }, { account_number: '1930', account_name: 'Företagskonto' }],
+      },
+    })
+    expect(proposal.findCalls('chart_of_accounts', 'insert')).toHaveLength(0)
+
+    expect(await run(answers().supabase, body)).toMatchObject({
+      ok: false,
+      code: 'BULK_BOOK_INVALID_ACCOUNT',
+      details: { invalid_accounts: ['6990'], not_in_chart: ['6990'] },
     })
   })
 

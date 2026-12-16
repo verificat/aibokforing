@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 
-const { sweep, logError } = vi.hoisted(() => ({ sweep: vi.fn(), logError: vi.fn() }))
+const { sweep, logError, moveToBooks } = vi.hoisted(() => ({ sweep: vi.fn(), logError: vi.fn(), moveToBooks: vi.fn() }))
+vi.mock('@/lib/bank-sync/ledger-from-books', () => ({ moveBankAccountsToBooksLedgers: moveToBooks }))
 vi.mock('@/lib/reconciliation/unattended-sweep', async (load) => ({
   ...(await load<typeof import('@/lib/reconciliation/unattended-sweep')>()),
   runUnattendedReconciliationSweep: sweep,
@@ -65,6 +66,7 @@ describe('sweepBankRowsAfterSIEImport', () => {
     mock = createQueuedMockSupabase()
     supabase = mock.supabase as unknown as SupabaseClient
     sweep.mockResolvedValue(sweepResult)
+    moveToBooks.mockResolvedValue([])
   })
 
   it('claims, runs the matcher over the fiscal year as the executing user, and records the receipt', async () => {
@@ -97,6 +99,67 @@ describe('sweepBankRowsAfterSIEImport', () => {
       p_import_id: IMPORT,
       p_summary: receipt,
     })
+  })
+
+  it('sweeps after a mailed SIE file only the accounts and days its verifikat book, and moves no bank account', async () => {
+    // A register mails its days (lib/import/sie-mail-proposal.ts): no
+    // migration, so neither the whole year nor the books' ledger accounts,
+    // but a bank row one of its verifikat books is linked, not booked again.
+    mock.enqueueMany([
+      { data: true }, // claim_sie_import_bank_sweep
+      { data: [{ id: 'k1', entry_date: '2026-03-02' }, { id: 'k2', entry_date: '2026-03-04' }] }, // its posted verifikat
+      { data: [
+        { id: 'l1', journal_entry_id: 'k1', account_number: '1580' },
+        { id: 'l2', journal_entry_id: 'k1', account_number: '3001' },
+        { id: 'l3', journal_entry_id: 'k2', account_number: '1930' },
+      ] }, // their lines
+      { data: true }, // record_sie_import_bank_sweep
+    ])
+
+    const receipt = await sweepBankRowsAfterSIEImport(supabase, job({ mailed_file: true }))
+
+    expect(moveToBooks).not.toHaveBeenCalled()
+    expect(mock.findCalls('journal_entries', 'eq')).toEqual(expect.arrayContaining([
+      ['company_id', COMPANY], ['import_batch_id', IMPORT], ['status', 'posted'],
+    ]))
+    expect(sweep).toHaveBeenCalledWith(supabase, COMPANY, ACTOR, {
+      dateFrom: '2026-03-02',
+      dateTo: '2026-03-04',
+      ledgerAccounts: ['1580', '3001', '1930'],
+    })
+    expect(receipt).toMatchObject({ auto_linked: 3, date_from: '2026-03-02', date_to: '2026-03-04' })
+  })
+
+  it('runs no matcher after a mailed SIE file whose import posted nothing', async () => {
+    mock.enqueueMany([{ data: true }, { data: [] }, { data: true }])
+
+    const receipt = await sweepBankRowsAfterSIEImport(supabase, job({ mailed_file: true }))
+
+    expect(sweep).not.toHaveBeenCalled()
+    expect(receipt).toMatchObject({ skipped: 'no_verifikat', auto_linked: 0 })
+  })
+
+  it('first moves a bank account the imported books keep on another ledger account, then sweeps the whole history', async () => {
+    mock.enqueueMany([{ data: true }, { count: 300 }, { data: true }])
+    moveToBooks.mockResolvedValue([
+      { cashAccountId: 'ca-busy', from: '1931', to: '1930' },
+      { cashAccountId: 'ca-savings', from: '1930', to: '1931' },
+    ])
+
+    const receipt = await sweepBankRowsAfterSIEImport(supabase, job())
+
+    expect(moveToBooks).toHaveBeenCalledWith(supabase, { companyId: COMPANY, userId: ACTOR })
+    // The moved accounts' rows of other years were swept on the wrong ledger account too.
+    expect(sweep).toHaveBeenCalledWith(supabase, COMPANY, ACTOR, {})
+    expect(receipt).toMatchObject({ auto_linked: 3, suggested: 1, date_from: null, date_to: null })
+  })
+
+  it('reads nothing about the ledger accounts when the year holds no unlinked bank rows', async () => {
+    mock.enqueueMany([{ data: true }, { count: 0 }, { data: true }])
+
+    await sweepBankRowsAfterSIEImport(supabase, job())
+
+    expect(moveToBooks).not.toHaveBeenCalled()
   })
 
   it('counts only rows the matcher would consider: open work dated in the year', async () => {
@@ -252,7 +315,7 @@ describe('runPendingSIEBankSweeps', () => {
     // The every-minute listing never carries the manifest (O10).
     const [columns] = mock.findCall('sie_imports', 'select') as [string]
     expect(columns.split(',').map((column) => column.trim())).toEqual([
-      'id', 'company_id', 'user_id', 'execution_actor_id', 'job_state', 'job_kind',
+      'id', 'company_id', 'user_id', 'execution_actor_id', 'job_state', 'job_kind', 'mailed_file',
       'fiscal_year_start', 'fiscal_year_end', 'bank_sweep',
     ])
     expect(mock.findCalls('sie_imports', 'select')).toHaveLength(1)

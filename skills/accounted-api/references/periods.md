@@ -287,6 +287,7 @@ Sparse update of one kontoplan account: name, description, VAT defaults (code, b
 - At least one field must be sent: an empty body returns 400 ACCOUNT_NOTHING_TO_UPDATE.
 - default_vat_treatment must fit the class (400 ACCOUNT_VAT_TREATMENT_CLASS); null restores the BAS mapping.
 - vat_box only fits 26xx VAT accounts other than 2650; null restores the BAS momsruta.
+- The momsdeklaration reads an account by its settings as they are now, filed periods included: when a change of default_vat_treatment, default_vat_rate, vat_box or the name of a sales account (class 3) changes how it is read while the account has lines in a period already filed, the dry run's preview.warnings and the answer's warnings carry ACCOUNT_VAT_CHANGE_FILED_PERIODS naming those periods. The change is saved anyway.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1709,7 +1710,7 @@ Example response `200`:
 **Tick a deadline off, or put it back on the list.**
 `scope:bookkeeping:write · risk:low · idempotent · dry-run · reversible`
 
-Sets one deadline completed (is_completed true) or open again (false), as the checkbox under Deadlines in the app does. Only the tick changes: no verifikat, period or filing is touched and nothing is sent to Skatteverket. Asking for the state the deadline already has changes nothing (changed false). Dry-runnable.
+Sets one deadline completed (is_completed true) or open again (false), as the checkbox under Deadlines in the app does. Only the tick changes: no verifikat or period is touched and nothing is sent to Skatteverket. A ticked moms deadline is the filing record of its period, filed the day of the tick, so it can be ticked off only once its period has ended. Asking for the state the deadline already has changes nothing (changed false). Dry-runnable.
 
 **Use when:** The work a deadline stands for is done (or was ticked off by mistake) and it should leave (or return to) the open list.
 **Do not use for:** A moms or AGI filing made outside Accounted: record the filing instead (moms: POST /reports/vat-declaration/filings or accounted_mark_vat_period_filed; AGI: accounted_mark_agi_period_filed), which completes the deadline with the filing date. A deadline for an obligation the company does not have: remove it (accounted_delete_deadline).
@@ -1717,6 +1718,7 @@ Sets one deadline completed (is_completed true) or open again (false), as the ch
 **Pitfalls:**
 - DEADLINE_NOT_FOUND for an id that is not one of the company's listed deadlines (GET /deadlines, accounted_list_deadlines), including one the company removed.
 - DEADLINE_CONFIRMED_BY_SKATTEVERKET when is_completed false targets a deadline whose filing Skatteverket confirmed through the connection.
+- VAT_FILING_PERIOD_NOT_ENDED when is_completed true targets a moms deadline whose period has not ended yet.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1778,6 +1780,83 @@ Example response `200`:
       "notes": null
     },
     "changed": true
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `GET /api/v1/companies/{companyId}/deadlines/fyllnadsinbetalning`
+
+**Estimate the fyllnadsinbetalning for a räkenskapsår that has ended: the year's tax from the books against the debiterad F-skatt.**
+`scope:reports:read · risk:low · idempotent`
+
+For an aktiebolag or ekonomisk förening: bolagsskatt on the INK2 överskott plus särskild löneskatt on its underlag, less the year's debiterad F-skatt, and what to pay in so no kostnadsränta runs: the part over 30 000 kr by the 12th of the second month after the year, the rest by the 3rd of the fifth (SFL 65 kap. 4 § andra stycket). Without fiscal_period_id, the latest räkenskapsår that has ended whose later day is still ahead. estimate is null for a form that files no INK2, and when there is no such year. The figures the deadlines page shows.
+
+**Use when:** Asked whether, how much and by when to pay in extra to the skattekonto after a year has ended, to avoid kostnadsränta on the kvarskatt.
+**Do not use for:** A running year: no projection of the rest of a year is made (409). The tax itself as declared (the INK2), or what Skatteverket has decided (the skattekonto).
+
+**Pitfalls:**
+- preliminary true: the books as they stand before the year is closed; the figures move with every booking.
+- remaining negative: more F-skatt was debited than the estimated tax; nothing to pay in.
+- debited_f_skatt null: neither the skattekonto nor the settings say what was debited, so remaining is null.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `fiscal_period_id` | query | `string` | no | The räkenskapsår, one that has ended. Left out: the latest ended one whose later day is still ahead. |
+
+Response `200`:
+```ts
+{
+  data: {
+    estimate: { fiscal_year: { fiscal_period_id: string, name: string, start: string, end: string }, preliminary: boolean, bolagsskatt: number, sarskild_loneskatt: number | null, estimated_tax: number, debited_f_skatt: { amount: number, source: "skattekonto" | "stated" } | null, remaining: number | null, over_30000: { amount: number, due_date: string }, up_to_30000: { amount: number, due_date: string } } | null
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "estimate": {
+      "fiscal_year": {
+        "fiscal_period_id": "22222222-2222-4222-8222-222222222222",
+        "name": "Räkenskapsår 2026",
+        "start": "2026-01-01",
+        "end": "2026-12-31"
+      },
+      "preliminary": true,
+      "bolagsskatt": 103000,
+      "sarskild_loneskatt": 0,
+      "estimated_tax": 103000,
+      "debited_f_skatt": {
+        "amount": 60000,
+        "source": "stated"
+      },
+      "remaining": 43000,
+      "over_30000": {
+        "amount": 13000,
+        "due_date": "2027-02-12"
+      },
+      "up_to_30000": {
+        "amount": 30000,
+        "due_date": "2027-05-03"
+      }
+    }
   },
   "meta": {
     "request_id": "req_…",
@@ -2978,7 +3057,7 @@ Example response `200`:
 **Remove an empty first fiscal year.**
 `scope:bookkeeping:write · risk:high · idempotent · dry-run`
 
-Removes the company's earliest räkenskapsår when it holds nothing: no verifikat or draft of any status, no issued voucher number, no SIE import or other record pointing at it, not closed, locked, behind the lock date or filed. The next year becomes the first year, so its start may then move to the registration day (PATCH, 18-month cap). The removal is written to the audit log. Dry-runnable.
+Removes the company's earliest räkenskapsår when it holds nothing: no verifikat or draft of any status, no issued voucher number, no SIE import in place or in progress (undo it first), no other record pointing at it, not closed, locked, behind the lock date or filed. The next year becomes the first year, so its start may then move to the registration day (PATCH, 18-month cap). The removal is written to the audit log. Dry-runnable.
 
 **Use when:** An empty year lies before the company existed (seeded by an older onboarding) and keeps the real first year from starting on the registration day.
 **Do not use for:** Removing a year that holds verifikat (correct them, or reset the year first), a year after the first, or merging two years.
@@ -3168,7 +3247,7 @@ Generates the iXBRL document Bolagsverket's digital filing takes (K2, Bolagsverk
 **Do not use for:** The pre-flight result as JSON (GET .../arsredovisning/ixbrl/validate) or a printable copy (GET .../arsredovisning/pdf).
 
 **Pitfalls:**
-- K2 aktiebolag only.
+- K2 aktiebolag. A K3 year (K3 AB risbs 2021-10-31) only for an aktiebolag that K3 is switched on for, until K3 opens for every company; no other legal form.
 - The live draft is refused while an SIE import is unfinished (409); a frozen version stays readable.
 - proposed_dividend (whole SEK) applies to the live draft only.
 
@@ -3194,7 +3273,7 @@ Generates the K2 inline XBRL document (the live draft, or a frozen version with 
 **Do not use for:** The ÅRL/K2 completeness checks per stage (accounted_validate_arsredovisning), or the document itself (GET .../arsredovisning/ixbrl, v1 only).
 
 **Pitfalls:**
-- K2 aktiebolag only: the iXBRL generator does not produce K3 documents.
+- K2 aktiebolag. A K3 year only for an aktiebolag that K3 is switched on for, until K3 opens for every company: it is then checked with the K3 rules (ACC-K3-*), and any other K3 year is refused. Direct filing of K3 is a separate gate and stays closed.
 - A validation with issues still answers 200; read ok and error_count.
 - An unknown version_id answers 404 NOT_FOUND.
 
@@ -3266,10 +3345,10 @@ Example response `200`:
 **Edit the årsredovisning texts: förvaltningsberättelse, resultatdisposition, disclosure notes and K3 note texts.**
 `scope:bookkeeping:write · risk:medium · idempotent · dry-run · reversible`
 
-Saves the narrative overrides for a räkenskapsår's årsredovisning, as the dashboard's text step does. Only the fields sent change; null clears a field back to the generated text. Covers the förvaltningsberättelse (description, important_events), the resultatdisposition text and proposed_dividend, the årsstämma date and decision, the ÅRL 5 kap. disclosures (long-term debt, ställda säkerheter, eventualförpliktelser), koncernförhållanden, a manual medelantal anställda, K3 note texts (note_overrides replaces the whole object), the K3 kassaflödesanalys omission, the K3 disclosure answers (disclosure_answers by requirement id: {applies, text, choice, confirmed}; read the open ones from the validation issues and the k3_disclosures of the report), the kind of each equity verifikat the ledger cannot classify (equity_movement_overrides by journal_entry_id) and whether the K3 equity specification is its own statement (equity_statement_separate). disclosure_answers and equity_movement_overrides merge: only the keys sent change and null removes one. For a K2 årsredovisning, fixed_asset_note_rows states the few rows of the anläggningstillgångar note that neither the anläggningsregister nor the ledger can tell apart, per balance sheet post and in whole kronor: omräkningsdifferenser (cost.omrakningsdifferenser, depreciation.omrakningsdifferenser) and where a nedskrivning booked on the post's write-down accounts outside the register came from or went (impairment.fusion, impairment.forsaljningar, impairment.omklassificeringar, impairment.omrakningsdifferenser). The rest of the note is derived: each asset in the register says how it was acquired (acquisition_type on the asset), which puts it on the Inköp, Rörelseförvärv, Fusion or Omklassificeringar row. The rows merge one by one: a row sent replaces that row, null removes a row, a post or all of them. A save clears the narrative confirmation in the compliance profile. Allowed after the period is closed; refused once a Bolagsverket submission is registrerad. Idempotent. Dry-runnable.
+Saves the narrative overrides for a räkenskapsår's årsredovisning, as the dashboard's text step does. Only the fields sent change; null clears a field back to the generated text. Covers the förvaltningsberättelse (description, important_events), the resultatdisposition text and proposed_dividend, the årsstämma date and decision, the ÅRL 5 kap. disclosures (long-term debt, ställda säkerheter, eventualförpliktelser), koncernförhållanden, a manual medelantal anställda, K3 note texts (note_overrides replaces the whole object), the K3 kassaflödesanalys omission, the K3 disclosure answers (disclosure_answers by requirement id: {applies, text, choice, confirmed, amounts}; read the open ones from the validation issues and the k3_disclosures of the report; amounts holds kronor by the key of each amount the requirement lists there; a requirement marked voluntary prints nothing until applies is true; the text of fb.eget_kapital is an optional comment printed under the equity specification), the kind of each equity verifikat the ledger cannot classify (equity_movement_overrides by journal_entry_id; on a K3 årsredovisning also tackning_forlust for a transfer the report lists in equity_specification.current.loss_cover_transfers, which otherwise reads as booked; a K3 year refuses a kind its eget kapital matrix cannot show, with a warning) and whether the K3 equity specification is its own statement (equity_statement_separate). disclosure_answers and equity_movement_overrides merge: only the keys sent change and null removes one. For a K2 or a K3 årsredovisning, fixed_asset_note_rows states the few rows of the anläggningstillgångar note that neither the anläggningsregister nor the ledger can tell apart, per balance sheet post and in whole kronor: omräkningsdifferenser (cost.omrakningsdifferenser, depreciation.omrakningsdifferenser) and where a nedskrivning booked on the post's write-down accounts outside the register came from or went (impairment.fusion, impairment.forsaljningar, impairment.omklassificeringar, impairment.omrakningsdifferenser). The rest of the note is derived: each asset in the register says how it was acquired (acquisition_type on the asset), which puts it on the Inköp, Rörelseförvärv, Fusion or Omklassificeringar row. The rows merge one by one: a row sent replaces that row, null removes a row, a post or all of them. For a K3 årsredovisning whose comparison year came in as an SIE balance file (#IB, #UB and #RES, no verifikat), previous_year_equity_movements states the movements of that year's equity the file cannot show, per equity post (the concept, for example BalanseratResultat) and kind (utdelning, aktieagartillskott, nyemission, fondemission, ...), in whole kronor, an increase of the post positive. The year's result and the disposition of last year's result are read from the file; equity_specification.previous.balance_file.posts lists each post with what the file does not show of its change: unexplained_exact to the öre, and unexplained in whole kronor, which prints as Övriga förändringar until the post's stated rows sum to within less than a krona of unexplained_exact (the öre left are rounding, so less than a krona needs no rows). They merge row by row like fixed_asset_note_rows. For a K2 årsredovisning whose comparison year is closed but whose books are not what its adopted årsredovisning printed (a ledger changed after the report was adopted), comparison_figures states the comparison column post by post in place of the books: keys are the K2 concepts the report preview lists under comparison_figures.posts (with the books' figure beside each), values whole kronor as the report prints them (a cost negative); every sum is computed, completeness blocks a stated column that does not balance or whose Årets resultat differs between the statements, and it merges post by post (null removes a post, null for the field removes them all). Refused with 400 for a K3 year (details.rule k2_only), without a comparison year (no_comparison_year), for a comparison year still open (comparison_year_open) and for a concept that is no post (unknown_post, details.allowed lists the posts). A save clears the narrative confirmation in the compliance profile. Allowed after the period is closed; refused once a Bolagsverket submission is registrerad. Idempotent. Dry-runnable.
 
 **Use when:** Writing or correcting the texts of the årsredovisning before a version is frozen for signing.
-**Do not use for:** The compliance profile answers (PATCH .../arsredovisning/compliance), the figures (they come from the books), or freezing the document (POST .../arsredovisning/versions).
+**Do not use for:** The compliance profile answers (PATCH .../arsredovisning/compliance), the figures (they come from the books, apart from a K2 comparison column stated as comparison_figures), or freezing the document (POST .../arsredovisning/versions).
 
 **Pitfalls:**
 - A version already frozen keeps its text: freeze a new version after editing.
@@ -3279,8 +3358,10 @@ Saves the narrative overrides for a räkenskapsår's årsredovisning, as the das
 - Saving clears narrative_confirmed: confirm again with PATCH .../compliance {"narrative_confirmed": true}.
 - A disclosure_answers key must be a requirement id of the K3 disclosure matrix (for example not.handelser_efter_balansdagen); an unknown id is 400 VALIDATION_ERROR.
 - A K2 year reads one disclosure answer: not.lan_ledande (lån till ledande befattningshavare, ÅRL 5 kap. 18 §), whose text prints as its own note when applies is true; applies true without text is an error that keeps the document from being frozen. A K2 year does not use the other disclosure_answers.
-- fixed_asset_note_rows: amounts are positive as the taxonomy names the row, so an omräkningsdifferens that lowers anskaffningsvärden is negative and one that lowers accumulated avskrivningar or nedskrivningar is positive. Every stated row must be booked: an impairment.* row is taken out of what the post's write-down accounts moved beyond the register, an omräkningsdifferens is what its anskaffnings- or avskrivningskonton moved beyond it. Each post with stated rows must tie to its books at the end of the year and at its start, or the document cannot be frozen. Anskaffningsvärden and avskrivningar that came by rörelseförvärv, fusion or omklassificering are not stated: set acquisition_type on the asset. Refused with 400 for a K3 year, whose note is the register's.
-- fixed_asset_note_rows omräkningsdifferenser carry forward: the amount stays in the post's opening balances every later year, because it is still on the post's accounts and the register does not hold it. When the asset is sold or scrapped, state the opposite amount that year to take it out.
+- A K2 year takes no note of its own and no rewritten note text: its notes are the ones the K2 form defines, which the iXBRL filing is built from, and note_overrides is read only for a K3 year (stored for a K2 year, it prints nowhere). What a K2 note cannot hold goes in the förvaltningsberättelse: description or important_events.
+- fixed_asset_note_rows: amounts are positive as the taxonomy names the row, so an omräkningsdifferens that lowers anskaffningsvärden is negative and one that lowers accumulated avskrivningar or nedskrivningar is positive. Every stated row must be booked: an impairment.* row is taken out of what the post's write-down accounts moved beyond the register, an omräkningsdifferens is what its anskaffnings- or avskrivningskonton moved beyond it. Each post with stated rows must tie to its books at the end of the year and at its start, or the document cannot be frozen. Anskaffningsvärden and avskrivningar that came by rörelseförvärv, fusion or omklassificering are not stated: set acquisition_type on the asset. The post BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten (1010-1019) exists only in a K3 year: stated on it for a K2 year, 400 VALIDATION_ERROR.
+- fixed_asset_note_rows omräkningsdifferenser carry forward: the amount stays in the post's opening balances every later year, because it is still on the post's accounts and the register does not hold it. When the asset is sold or scrapped, state the opposite amount that year to take it out. In a K3 year, one stated on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter in a K2 year covers 1010-1019 too, which K3 reports as BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: it lands on the K3 post of the register's assets on those accounts that year when they were all on one of the two posts; when they were not, state on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten the part on 1010-1019 of all K2 years' rows on koncessioner together as k2.cost.omrakningsdifferenser and k2.depreciation.omrakningsdifferenser, positive as on the K2 rows; the part can exceed their total, or have the other sign, when the other koncessioner accounts moved the other way. Each row stands on its own: stated, it replaces the register's placement of its amounts for every K2 year, so it includes what the register placed, and the rest stays on koncessioner. A nonzero row when no K2 year stated an omräkningsdifferens on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter blocks the document. A row that splits the amounts wrong blocks through each post's tie to its books or, when both posts still tie on value, gets a warning that gives the post's opening anskaffningsvärden, avskrivningar and nedskrivningar against the books. A row holds for the later years until a later year states it; 0 is a statement, and null removes the year's row so an earlier one holds again. Rows stored on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten for a year now reported under K2 are not read.
+- previous_year_equity_movements: send every row of a post in one save. Each post sent must, once merged, have no rows left or rows whose sum is less than a krona from its unexplained_exact in equity_specification.previous.balance_file.posts (0 for a post not listed there), or the save is 400 VALIDATION_ERROR with details.rule does_not_tie. Refused with 400 for a K2 year (details.rule k3_only), for a comparison year not read from a balance file (not_balance_file) and for a decrease in a row K3's eget kapital matrix takes increases only in (matrix_refuses). The comparison year prints only when the specification is its own statement (equity_statement_separate).
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -3317,10 +3398,12 @@ Request body:
   note_overrides?: Record<string, string | null>,
   omit_kassaflodesanalys?: boolean,
   kassaflodesanalys_omission_confirmed?: boolean,
-  disclosure_answers?: Record<string, { applies?: boolean | null, text?: string | null, choice?: string | null, confirmed?: boolean } | null>,
-  equity_movement_overrides?: Record<string, "rattelse_av_fel" | "andrad_redovisningsprincip" | "uppskrivning" | "verkligt_varde" | "ovriga_direkt_mot_eget_kapital" | "utdelning" | "aktieagartillskott" | "aterbetalt_tillskott" | "nyemission" | "andra_vardeoverforingar" | "omforing" | null>,
+  disclosure_answers?: Record<string, { applies?: boolean | null, text?: string | null, choice?: string | null, confirmed?: boolean, amounts?: Record<string, number> | null } | null>,
+  equity_movement_overrides?: Record<string, "rattelse_av_fel" | "andrad_redovisningsprincip" | "uppskrivning" | "verkligt_varde" | "ovriga_direkt_mot_eget_kapital" | "utdelning" | "aktieagartillskott" | "aterbetalt_tillskott" | "nyemission" | "andra_vardeoverforingar" | "omforing" | "tackning_forlust" | "skatteeffekt" | null>,
   equity_statement_separate?: boolean,
   fixed_asset_note_rows?: Record<string, Record<string, number | null> | null> | null,
+  previous_year_equity_movements?: Record<string, Record<string, number | null> | null> | null,
+  comparison_figures?: Record<string, number | null> | null,
   flerarsoversikt_tkr?: boolean
 }
 ```
@@ -3417,7 +3500,7 @@ Response `200` (`application/pdf`).
 **The årsredovisning signer roster and its signatures.**
 `scope:reports:read · risk:low · idempotent`
 
-The current signer slots for the räkenskapsår: the unbound pending roster while one exists, otherwise the slots bound to the latest version with their status, signing date, method and evidence reference. The signature_id values are what PATCH and DELETE .../signatures/{signatureId} take; finalizing a version may create new slots bound to it. Read-only.
+The signer roster of the räkenskapsår, which is the list the next finalize binds: the unbound pending slots when the roster has changed since the last lock (they hold everyone, also the signers the locked version had), otherwise the slots bound to the latest version with their status, signing date, method and evidence reference. The signature_id values are what PATCH and DELETE .../signatures/{signatureId} take; the first roster change after a lock, and finalizing a version, give the slots new ids. Read-only.
 
 **Use when:** Before adding a signer (avoid duplicates) or to find the slot to record a signature on after a version is finalized.
 **Do not use for:** The report content (accounted_preview_arsredovisning) or the version list (accounted_list_arsredovisning_versions).
@@ -3482,14 +3565,16 @@ Example response `200`:
 **Add a board member or the VD to the årsredovisning signer roster.**
 `scope:bookkeeping:write · risk:medium · idempotent · dry-run · reversible`
 
-Adds a pending signer slot (role and name) to the roster for the räkenskapsår. ÅRL 2 kap. 7 § requires every ordinarie styrelseledamot and the VD, if any, to sign. This records who is to sign; it signs nothing and involves no BankID. Any roster change clears the signer roster confirmation. Answers 201 with the slot. Idempotent. Dry-runnable.
+Adds a pending signer slot (role and name) to the roster for the räkenskapsår. ÅRL 2 kap. 7 § requires every ordinarie styrelseledamot and the VD, if any, to sign. This records who is to sign; it signs nothing and involves no BankID. After a version has been locked, the first add starts the roster from the locked one, so the next finalize binds the locked version's signers and the one added. Any roster change clears the signer roster confirmation. Answers 201 with the slot. Idempotent. Dry-runnable.
 
 **Use when:** Setting up who signs, before finalizing a version (POST .../arsredovisning/versions action finalize).
 **Do not use for:** Recording that someone signed (PATCH .../signatures/{signatureId}) or filing with Bolagsverket.
 
 **Pitfalls:**
-- The same role and name twice on the unbound roster answers 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS.
-- signer_name is the name as registered at Bolagsverket; a personnummer is refused (400).
+- A role and name already on the roster (GET .../signatures: the unbound slots, or the slots of the last locked version while nothing has changed since) answers 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS.
+- A signer added after a version was locked is bound by the next finalize, never by the version already locked: confirm the roster and finalize again.
+- An add that leaves the whole roster equal to the locked one, role and name to the letter (the one signer removed after the lock is added back, and nothing else changed), puts the period back on the locked version: the unbound slots are dropped, and the answer is 200 with that person's slot on the locked version. Any other add answers 201.
+- signer_name is the first and last name as registered at Bolagsverket; a single word or a personnummer is refused (400).
 - Confirm the roster afterwards: PATCH .../compliance {"signer_roster_confirmed": true}.
 
 | Parameter | In | Type | Required | Notes |
@@ -3573,7 +3658,7 @@ Example response `200`:
 **Record that a signer signed the frozen årsredovisning version, or declined.**
 `scope:bookkeeping:write · risk:medium · idempotent · dry-run`
 
-status signed records the evidence of a signature made outside the product (a paper original or an advanced e-signature): the ready_for_signature version it is for, the method, where the original is kept (evidence_reference) and the signing time. status declined marks the slot declined. Only a pending slot of this period transitions, once. ÅRL requires each signer to date their signature; the date must fall between the version's finalization and today. Idempotent. Dry-runnable.
+status signed records the evidence of a signature made outside the product (a paper original or an advanced e-signature): the ready_for_signature version it is for, the method, where the original is kept (evidence_reference) and the signing time. status declined marks the slot declined. Only a pending slot of this period that a version has bound transitions, once. ÅRL requires each signer to date their signature; the date must fall between the version's finalization and today. Idempotent. Dry-runnable.
 
 **Use when:** The board has signed the printed or e-signed document and the signatures are to be registered.
 **Do not use for:** Adding signers (POST .../signatures), filing with Bolagsverket, or BankID signing in Accounted (POST .../versions/{versionId}/signing-request).
@@ -3581,12 +3666,15 @@ status signed records the evidence of a signature made outside the product (a pa
 **Pitfalls:**
 - A version that is not ready_for_signature answers 409 ARSREDOVISNING_VERSION_NOT_SIGNABLE.
 - A slot already signed or declined, bound to another version, or of another period answers 409 SIGNATURE_INVALID_TRANSITION.
+- A slot no version has bound (the roster changed after the last lock, or nothing is locked yet) answers 409 ARSREDOVISNING_SIGNER_ROSTER_CHANGED, for signed and declined alike: it is on the roster of the next finalize. Finalize a new version and record the signatures on its slots. To take someone off the roster, remove them (DELETE .../signatures/{signatureId}).
 - A signed_at before finalization or in the future answers 400 ARSREDOVISNING_SIGNATURE_DATE_INVALID.
 - evidence_reference is archive:<ref>, document:<id> or receipt:<ref>, not free text.
 - Recorded signatures cannot be undone: finalize a new version instead.
 - signing_method bankid answers 422 SIGNING_METHOD_RESERVED: it is set only when the board signs with BankID in Accounted. A BankID signature made in another service is advanced_e_signature.
 - A slot covered by an open or partly signed BankID signing request answers 409 ARSREDOVISNING_SIGNING_TRACK_MIXED: a version is signed one way.
+- A board slot is recorded in the medium the version's other board slots were signed in: paper_original next to paper_original, advanced_e_signature next to advanced_e_signature. The other medium answers 409 ARSREDOVISNING_BOARD_MEDIUM_MIXED: an årsredovisning is either on paper or electronic (ÅRL 2 kap. 5 och 7 §§).
 - A revisor's slot (the revisorspåteckning) is recorded only after every board slot of the version is signed (409 ARSREDOVISNING_PATECKNING_BEFORE_BOARD), in the board's medium: advanced_e_signature when the board signed electronically, paper_original when it signed on paper (409 ARSREDOVISNING_PATECKNING_MEDIUM_MIXED), and once the profile's auditor_opinion is answered (409 ARSREDOVISNING_PATECKNING_OPINION_MISSING). The opinion and auditor_firm_name are frozen on the slot as it is signed.
+- A version that a version locked later replaces answers 409 ARSREDOVISNING_VERSION_REPLACED: record the signature on the version in details.replaced_by_version_id.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -3672,16 +3760,20 @@ Example response `200`:
 
 ### `DELETE /api/v1/companies/{companyId}/fiscal-periods/{id}/arsredovisning/signatures/{signatureId}`
 
-**Remove a signer from the årsredovisning roster before a version binds it.**
+**Remove a signer from the årsredovisning roster.**
 `scope:bookkeeping:write · risk:low · idempotent · dry-run · reversible`
 
-Deletes a pending signer slot that no version has bound yet. Slots bound to a finalized version stay (they are part of what gets signed): finalize a new version with the corrected roster instead. Any roster change clears the signer roster confirmation. Idempotent. Dry-runnable.
+Takes a signer off the roster the next finalize binds. signature_id is a slot GET .../signatures lists. An unbound pending slot is deleted. For a slot the last locked version has bound, the roster first starts from that locked roster (its signers are copied into unbound slots, unless the roster has already changed since the lock) and that person's copy is deleted. A slot a version has bound is never changed: the locked version keeps its signers, and the change reaches the document when the roster is confirmed (PATCH .../compliance {"signer_roster_confirmed": true}) and a new version is finalized. Any roster change clears the signer roster confirmation. Idempotent. Dry-runnable.
 
-**Use when:** A signer was added by mistake or has left the board before the version is finalized.
+**Use when:** A signer was added by mistake or has left the board, before or after a version was finalized.
 **Do not use for:** Declining a bound slot (PATCH .../signatures/{signatureId} {"status": "declined"}).
 
 **Pitfalls:**
-- A bound, signed or declined slot answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED.
+- A signature_id that is not on the roster (unknown, already removed, of another period, signed or declined while unbound, or bound to a version older than the last locked one) answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED. GET .../signatures lists the roster.
+- A signer of a version filed or registered at Bolagsverket (that version's slot, or the person's copy on a roster changed since) answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED: the filed version keeps its signers. A signer added after the filing can still be removed.
+- The last signer on the roster cannot be removed while the last locked version has that person (409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED): an empty roster reads as the locked one, so they would still be on it. Add the person who signs instead first (POST .../signatures), then remove this one.
+- The first change after a lock gives the slots new ids. The id of the locked slot still removes that person while they are on the roster; list the roster again for the new ids.
+- A removal that leaves the whole roster equal to the locked one, role and name to the letter (the one signer added after the lock is removed again, and nothing else changed), drops the unbound slots: GET .../signatures then answers the locked version's slots again.
 - Takes no body.
 
 | Parameter | In | Type | Required | Notes |
@@ -3690,6 +3782,7 @@ Deletes a pending signer slot that no version has bound yet. Slots bound to a fi
 | `id` | path | `string` | yes |  |
 | `signatureId` | path | `string` | yes |  |
 | `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
 
 Response `200`:
 ```ts
@@ -3723,22 +3816,185 @@ Example response `200`:
 
 ---
 
+### `GET /api/v1/companies/{companyId}/fiscal-periods/{id}/arsredovisning/status`
+
+**Where the årsredovisning stands and the one thing to do next, up to registrering at Bolagsverket.**
+`scope:reports:read · risk:low · idempotent`
+
+The steps of the årsredovisning for a räkenskapsår, derived from what is stored as the dashboard derives them: bokslut, scope, content, board, lock, signatures, agm, filing. Each step is done, current or upcoming. next is the one thing to do now: the step, the action, who acts (agent: the tool named stages it and a person approves; person: only a person can, such as a BankID signature or the fastställelseintyg at Bolagsverket; bolagsverket: wait), the tool, and an instruction. Within the signatures step, next also covers the revisor's påteckning once the board has signed (record_pateckning) and a signer who declined (resolve_decline). The filing step is staged with accounted_file_arsredovisning when Accounted files with Bolagsverket itself (filing.connected_filing) and the board signed with BankID in Accounted; otherwise a person files. After the upload, next follows the Bolagsverket submission, and the revisionsberättelse an årsredovisning filed as arsredovisning_kompletteras waits for, until the årsredovisning is registered; then next is null and registered is true. Also answers the errors that block a step with their remediation, the version locked for signing and who signs its fastställelseintyg, its signers and their status, the BankID signing request, the årsstämma's date and decision with the date it is due by, the filing deadline, the årsredovisning's submission and the revisionsberättelse's, and app_url, the page in the app. Read-only.
+
+**Use when:** Before each step of the årsredovisning, and to tell the user what happens next or what they must do themselves.
+**Do not use for:** The report content (accounted_preview_arsredovisning), the full compliance check per stage (accounted_validate_arsredovisning) or the version list (accounted_list_arsredovisning_versions).
+
+**Pitfalls:**
+- by person means no tool can do it for the user: tell them what to do and where, then read the status again to follow up.
+- next.tool names the door that starts the step; a write stages a proposal that a person approves in Accounted.
+- blockers are the draft-stage errors the steps count; accounted_validate_arsredovisning with stage signing answers every check the lock runs.
+- filing.submission.environment other than prod is a Bolagsverket test filing.
+- Only the styrelseledamot or VD in version.certificate_signer can approve the filing: tell the user who that is before staging it.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+
+Response `200`:
+```ts
+{
+  data: {
+    fiscal_period_id: string,
+    period: { start: string, end: string },
+    framework: string | null,
+    year_closed: boolean,
+    steps: { key: "bokslut" | "scope" | "content" | "board" | "lock" | "signatures" | "agm" | "filing", state: "done" | "current" | "upcoming", detail: { kind: "none" | "done" | "errors" | "unsaved" | "draft" | "version" | "progress" | "k3_draft_only" } }[],
+    next: { step: "bokslut" | "scope" | "content" | "board" | "lock" | "signatures" | "agm" | "filing" | "registration", action: "close_year" | "save_scope" | "fix_company" | "save_text" | "fix_content" | "confirm_content" | "add_signer" | "confirm_roster" | "fix_blockers" | "k3_draft_only" | "lock_version" | "register_signatures" | "save_agm" | "record_agm" | "file" | "record_pateckning" | "resolve_decline" | "check_upload" | "sign_certificate" | "file_revisionsberattelse" | "sign_revisionsberattelse" | "await_registration" | "answer_bolagsverket" | "closed_unregistered", by: "agent" | "person" | "bolagsverket", tool: string | null, instruction: string } | null,
+    registered: boolean,
+    blockers: { code: string, step: "bokslut" | "scope" | "content" | "board" | "lock" | "signatures" | "agm" | "filing", message: string, remediation: string | null }[],
+    version: { annual_report_version_id: string, version_number: number, status: "draft" | "ready_for_signature" | "signed" | "filed" | "registered" | "superseded", finalized_at: string | null, certificate_signer: { first_name: string, last_name: string, role: string } | null } | null,
+    signers: { signature_id: string, role: string, signer_name: string, status: "pending" | "signed" | "declined", signed_at: string | null, signing_method: "paper_original" | "advanced_e_signature" | "bankid" | "bolagsverket" | null }[],
+    signing_request: { signing_request_id: string, status: "open" | "completed" | "declined" | "cancelled" | "expired", expires_at: string | null } | null,
+    agm: { date: string | null, disposition_outcome: "proposal_approved" | "alternative_decision" | null, disposition_decision: string | null, recorded: boolean, due_by: string },
+    filing: { due_by: string, digital_filing_eligible: boolean, connected_filing: { enabled: boolean, reason: string | null }, submission: { submission_id: string, annual_report_version_id: string | null, status: string, environment: string, handling_typ: string | null, uploaded_at: string | null, registered_at: string | null, error_message: string | null, bolagsverket_url: string | null, created_at: string } | null, revisionsberattelse: { submission_id: string, annual_report_version_id: string | null, status: string, environment: string, handling_typ: string | null, uploaded_at: string | null, registered_at: string | null, error_message: string | null, bolagsverket_url: string | null, created_at: string } | null },
+    app_url: string
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "fiscal_period_id": "7c2b…",
+    "period": {
+      "start": "2026-01-01",
+      "end": "2026-12-31"
+    },
+    "framework": "k2",
+    "year_closed": true,
+    "steps": [
+      {
+        "key": "bokslut",
+        "state": "done",
+        "detail": {
+          "kind": "done"
+        }
+      },
+      {
+        "key": "lock",
+        "state": "done",
+        "detail": {
+          "kind": "version",
+          "number": 2
+        }
+      },
+      {
+        "key": "signatures",
+        "state": "current",
+        "detail": {
+          "kind": "progress",
+          "done": 1,
+          "total": 2
+        }
+      }
+    ],
+    "next": {
+      "step": "signatures",
+      "action": "register_signatures",
+      "by": "person",
+      "tool": "accounted_get_signing_request",
+      "instruction": "The board signs with BankID, each through their own link (1 of 2 signed). …"
+    },
+    "registered": false,
+    "blockers": [],
+    "version": {
+      "annual_report_version_id": "4e7d…",
+      "version_number": 2,
+      "status": "ready_for_signature",
+      "finalized_at": "2027-03-02T09:00:00Z",
+      "certificate_signer": {
+        "first_name": "Anna",
+        "last_name": "Andersson",
+        "role": "Styrelseledamot"
+      }
+    },
+    "signers": [
+      {
+        "signature_id": "5b1c…",
+        "role": "Styrelseledamot",
+        "signer_name": "Anna Andersson",
+        "status": "signed",
+        "signed_at": "2027-03-03T10:12:00Z",
+        "signing_method": "bankid"
+      },
+      {
+        "signature_id": "6c2d…",
+        "role": "Styrelseledamot",
+        "signer_name": "Bo Berg",
+        "status": "pending",
+        "signed_at": null,
+        "signing_method": null
+      }
+    ],
+    "signing_request": {
+      "signing_request_id": "8e1d…",
+      "status": "open",
+      "expires_at": "2027-03-16T09:00:00Z"
+    },
+    "agm": {
+      "date": null,
+      "disposition_outcome": null,
+      "disposition_decision": null,
+      "recorded": false,
+      "due_by": "2027-06-30"
+    },
+    "filing": {
+      "due_by": "2027-07-31",
+      "digital_filing_eligible": true,
+      "connected_filing": {
+        "enabled": true,
+        "reason": null
+      },
+      "submission": null,
+      "revisionsberattelse": null
+    },
+    "app_url": "https://app.accounted.se/bookkeeping/year-end/arsredovisning?period=7c2b…"
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
 ### `POST /api/v1/companies/{companyId}/fiscal-periods/{id}/arsredovisning/versions`
 
 **Freeze an immutable årsredovisning version: a draft snapshot, or the version that gets signed.**
 `scope:bookkeeping:write · risk:high · idempotent · dry-run`
 
-Builds the årsredovisning from a complete read of the books (refused while an SIE import is unfinished) and stores it as an immutable version with its content hash. action snapshot stores a draft; action finalize requires every signing-stage check to pass, marks the version ready_for_signature, supersedes an earlier ready or signed version and binds the signer roster to it. certificate_signer names who signs the fastställelseintyg. expected_content_hash (from a dry run) makes the call refuse when the content has changed since. Answers 201 with the version. Idempotent. Dry-runnable: the dry run answers the content hash and the validation counts.
+Builds the årsredovisning from a complete read of the books (refused while an SIE import is unfinished) and stores it as an immutable version with its content hash. action snapshot stores a draft; action finalize requires every signing-stage check to pass, marks the version ready_for_signature, supersedes every earlier ready or signed version and binds the signer roster to it. certificate_signer names who signs the fastställelseintyg. expected_content_hash (from a dry run) makes the call refuse when the content has changed since. Answers 201 with the version. Idempotent. Dry-runnable: the dry run answers the content hash and the validation counts.
 
 **Use when:** The texts, compliance answers and signer roster are done and the document is to be signed (finalize), or a checkpoint of the draft is wanted (snapshot).
-**Do not use for:** Filing with Bolagsverket (dashboard only, BankID), recording signatures (PATCH .../signatures/{signatureId}) or reading the document (GET .../arsredovisning/pdf).
+**Do not use for:** Filing with Bolagsverket (accounted_file_arsredovisning, approved by the styrelseledamot or VD who signs the fastställelseintyg), recording signatures (PATCH .../signatures/{signatureId}) or reading the document (GET .../arsredovisning/pdf).
 
 **Pitfalls:**
 - Statements that do not tie, or (finalize) any signing-stage error, answer 409 ARSREDOVISNING_INCOMPLETE with the validation in details: run accounted_validate_arsredovisning with stage signing first.
 - finalize needs a confirmed signer roster (PATCH .../compliance {"signer_roster_confirmed": true}) and at least one signer.
 - Content changed since the hash you pass: 409 ARSREDOVISNING_CONTENT_CHANGED; dry-run again and review.
-- A new finalize supersedes the previous ready_for_signature version; signatures recorded on it do not carry over.
+- A new finalize supersedes every earlier ready_for_signature or signed version; signatures recorded on them do not carry over.
 - Refused while an SIE import is unfinished: complete or undo it first.
+- finalize of unchanged content answers the version out for signature (or signed) again. Content the same as an earlier version that was superseded or replaced answers 409 ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION and locks nothing: the confirmation times are part of the content, so confirm the signer roster again (PATCH .../compliance {"signer_roster_confirmed": true}), then finalize.
+- Content the same as a version filed or registered at Bolagsverket answers 409 ARSREDOVISNING_CONTENT_ALREADY_FILED and locks nothing: that version (details.version_number) is the one at Bolagsverket, and no new version is needed.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -3838,6 +4094,7 @@ For a ready_for_signature version. Renders the copy the board signs (no dates or
 - A name in the roster that differs from the signer's BankID name is refused at signing (SIGNING_NAME_MISMATCH): fix the name and lock a new version.
 - Locking a new version cancels this request; signatures already made stay on the old version.
 - SIGNING_CAPABILITY_BLOCKED: signing is part of the paid plan and the trial; the company has neither.
+- A version that a version locked later replaces answers 409 ARSREDOVISNING_VERSION_REPLACED: send the version in details.replaced_by_version_id.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -4058,7 +4315,7 @@ Example response `200`:
 **Run FX revaluation for the fiscal period.**
 `scope:bookkeeping:write · risk:high · idempotent · reversible`
 
-Re-rates open foreign-currency AR (1510) and AP (2440) at the closing date's Riksbanken rate and posts the SEK delta to 3960 (valutakursvinst) / 7960 (valutakursförlust). Returns 202 with operation_id. Idempotent per-period: the engine throws if a revaluation has already been posted for the same fiscal_period_id.
+Re-rates open foreign-currency AR (1510) and AP (2440) at the closing date's Riksbanken rate and posts the SEK delta to 3960 (valutakursvinst) / 7960 (valutakursförlust), and the kronor of each foreign-currency bank account that is reconciled through that date (its 19xx account) against 8331 / 8336. An account that is not reconciled is left out. Returns 202 with operation_id. Idempotent per-period: the engine throws if a revaluation has already been posted for the same fiscal_period_id.
 
 **Use when:** Before /year-end if your books have open foreign-currency receivables or payables. /year-end also runs this internally, so you only need to call it separately when you want the FX-only entry without the full closing.
 **Do not use for:** Re-running on the same period (CURRENCY_REVALUATION_ALREADY_EXISTS). Revaluing a closed period (the trigger blocks JE writes to closed periods).
@@ -4272,7 +4529,7 @@ Reads the closed period's trial balance, filters to BAS class 1-2 accounts with 
 **Pitfalls:**
 - Idempotency-Key is mandatory.
 - next_period_id must reference the SAME company and must NOT already have an IB: the period's linked IB or any posted source_type=opening_balance verifikat. Otherwise 409 CONFLICT with details.reason opening_balance_already_posted and details.existing_entry_id; nothing is posted. A reversed (stornoed) IB does not count.
-- Only class 1 (assets) and 2 (equity/liabilities) flow into the IB; class 3-8 are zeroed by the closing entry.
+- Only class 1 (assets) and 2 (equity/liabilities) flow into the IB; class 3-8 net to zero through 8999 Årets resultat in the closing entry.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -4926,7 +5183,7 @@ Example response `200`:
 **Execute year-end closing (currency revaluation + closing entry).**
 `scope:bookkeeping:write · risk:high · idempotent`
 
-Async-operation endpoint. Runs the year-end closing flow: currency revaluation (FX gains/losses to 3960/7960), then posts the closing entry that zeroes class 3-8 onto årets resultat (2099 for AB, the relevant eget-kapital account in the 2010-2019 range for enskild firma: the engine resolves which based on company.entity_type). It then locks and closes the period and posts the next year's opening balances itself. Returns 202 with operation_id: poll GET /api/v1/operations/{id}; the period.year_closed webhook fires when the closing completes.
+Async-operation endpoint. Runs the year-end closing flow: currency revaluation (FX gains/losses to 3960/7960), then posts the closing entry that books årets resultat on 8999 against the equity account (2099 for AB, the relevant eget-kapital account in the 2010-2019 range for enskild firma: the engine resolves which based on company.entity_type); the result accounts keep their balances. It then locks and closes the period and posts the next year's opening balances itself. Returns 202 with operation_id: poll GET /api/v1/operations/{id}; the period.year_closed webhook fires when the closing completes.
 
 **Use when:** The period has ended and GET /compliance/check?type=year_end_readiness passes. Run it on an UNLOCKED period: it posts the closing entry, then locks and closes the period and generates the next year's IB itself, so there is no separate /lock, /close or /opening-balances step.
 **Do not use for:** Re-running year-end (per-period idempotent: fails if closing_entry_id is already set). Locking or closing the period first (/close is only a recovery path for a year-end that stopped after its closing entry).
@@ -5903,6 +6160,7 @@ Reads the company's skattekonto saldo and transactions (booked and upcoming) fro
 **Pitfalls:**
 - Needs a live Skatteverket connection: 401 SKATTEVERKET_NOT_CONNECTED when the company has none or it expired (personal BankID sessions last about ten hours by design). Only a person can reconnect; do not retry until they confirm.
 - The paid Skatteverket capability is required: 403 SKATTEVERKET_CAPABILITY_BLOCKED otherwise.
+- A company without an organisationsnummer is refused with 400 SKV_ORG_NUMBER_MISSING before Skatteverket is called (the dry run does not check it). Only a person can add the number, under Settings → Company details (Inställningar → Företagsuppgifter).
 - Skatteverket only returns roughly the last 555 days; older history comes from a skattekonto file import.
 
 | Parameter | In | Type | Required | Notes |
@@ -5980,7 +6238,21 @@ Request body:
   redovisningsPeriod: string,
   summaSkatteavdr?: number,
   summaArbAvgSlf?: number,
-  totalSjuklonekostnad?: number
+  totalSjuklonekostnad?: number,
+  ulagSkatteavdrPensFors?: number,
+  skatteavdrPensFors?: number,
+  ulagSkatteavdrRantaUtd?: number,
+  skatteavdrRantaUtd?: number,
+  ulagSlfVinstandel?: number,
+  slfVinstandelFK486?: number,
+  ulagFoU?: number,
+  avdragFoU?: number,
+  ulagRegionaltStod?: number,
+  avdragRegionaltStod?: number,
+  annatDriftstod?: number,
+  ulagRederiRegress?: number,
+  avdragRederiRegress?: number,
+  ejFastDriftstalleISv?: boolean
 }
 ```
 
@@ -6060,28 +6332,87 @@ Request body:
 {
   agRegistreradId: string,
   redovisningsPeriod: string,
-  betalningsmottagarId: string,
   specifikationsnummer: number,
-  kontantErsattningUlagAG?: number,
+  betalningsmottagarId?: string,
+  fodelsetid?: string,
+  annatId?: string,
+  fornamn?: string,
+  efternamn?: string,
+  gatuadress?: string,
+  gatuadress2?: string,
+  postnummer?: string,
+  postort?: string,
+  landskodPostort?: string,
+  friAdress?: string,
+  orgNamn?: string,
+  fodelseort?: string,
+  landskodFodelseort?: string,
+  landskodMedborgare?: string,
+  tIN?: string,
+  landskodTIN?: string,
   avdrPrelSkatt?: number,
+  avdrSkattSINK?: number,
+  avdrSkattASINK?: number,
+  skattebefrEnlAvtal?: boolean,
+  lokalanstalld?: boolean,
+  ambassadanstISvMAvtal?: boolean,
+  ejskatteavdragEjbeskattningSv?: boolean,
+  kontantErsattningUlagAG?: number,
+  skatteplOvrigaFormanerUlagAG?: number,
   skatteplBilformanUlagAG?: number,
   drivmVidBilformanUlagAG?: number,
-  skatteplOvrigaFormanerUlagAG?: number,
+  betForDrivmVidBilformanUlagAG?: number,
+  avdragUtgiftArbetet?: number,
   bostadsformanSmahusUlagAG?: boolean,
   bostadsformanEjSmahusUlagAG?: boolean,
+  formanHarJusterats?: boolean,
+  andelStyrelsearvode?: number,
   kontantErsattningUlagEA?: number,
+  skatteplOvrigaFormanerUlagEA?: number,
   skatteplBilformanUlagEA?: number,
   drivmVidBilformanUlagEA?: number,
-  skatteplOvrigaFormanerUlagEA?: number,
   bostadsformanSmahusUlagEA?: boolean,
   bostadsformanEjSmahusUlagEA?: boolean,
   kontantErsattningEjUlagSA?: number,
+  skatteplOvrigaFormanerEjUlagSA?: number,
   skatteplBilformanEjUlagSA?: number,
   drivmVidBilformanEjUlagSA?: number,
-  skatteplOvrigaFormanerEjUlagSA?: number,
+  formanSomPensionEjUlagSA?: boolean,
   bostadsformanSmahusEjUlagSA?: boolean,
   bostadsformanEjSmahusEjUlagSA?: boolean,
-  formanHarJusterats?: boolean,
+  avrakningAvgiftsfriErs?: number,
+  andraKostnadsers?: number,
+  underlagRutarbete?: number,
+  underlagRotarbete?: number,
+  tjanstepension?: number,
+  ersEjSocAvgEjJobbavd?: number,
+  forskarskattenamnden?: number,
+  ersFormanBostadMmSINK?: number,
+  vissaAvdrag?: number,
+  hyresersattning?: number,
+  bilersattning?: boolean,
+  traktamente?: boolean,
+  personaloption?: boolean,
+  ersattningsKod1?: number,
+  ersattningsBelopp1?: number,
+  ersattningsKod2?: number,
+  ersattningsBelopp2?: number,
+  ersattningsKod3?: number,
+  ersattningsBelopp3?: number,
+  ersattningsKod4?: number,
+  ersattningsBelopp4?: number,
+  arbetsstallenummer?: number,
+  arbetsplatsensGatuadress?: string,
+  arbetsplatsensOrt?: string,
+  landskodArbetsland?: string,
+  utsandUnderTid?: "A" | "B" | "C",
+  konventionMed?: string,
+  ejFastDriftstalleIndivid?: boolean,
+  antalDagarSjoinkomst?: number,
+  narfartFjarrfart?: "N" | "F",
+  fartygssignal?: string,
+  fartygetsNamn?: string,
+  verksamhetensArt?: string,
   forstaAnstalld?: boolean,
   vaxaStod?: boolean,
   borttag?: boolean
@@ -6142,7 +6473,7 @@ Example response `200`:
 **Read a filed momsdeklaration (submitted and/or decided) from Skatteverket.**
 `scope:compliance:read · risk:low · idempotent`
 
-Fetches the momsdeklaration for one period as Skatteverket has it on file: `submitted` is the declaration as filed (SKV /inlamnat), `decided` is Skatteverket's beslut (SKV /beslutat). Either section is null when nothing is on file for the period (or when excluded via ?state=). Query params: period_type (monthly|quarterly|yearly), year, period (1-12 monthly, 1-4 quarterly, 1 yearly), optional state (submitted|decided|both, default both). Requires the company to have an active Skatteverket connection (any member's BankID connection, or a verified ombud grant). Live read against Skatteverket, not a cached copy.
+Fetches the momsdeklaration for one period as Skatteverket has it on file: `submitted` is the list of filings of the period (SKV /inlamnat, one entry per signed declaration: the original and each correction, each with its kvittensnummer, inlamnadTidpunkt and momsuppgift), `decided` is Skatteverket's beslut (SKV /beslutat). Either section is null when nothing is on file for the period (or when excluded via ?state=). Query params: period_type (monthly|quarterly|yearly), year, period (1-12 monthly, 1-4 quarterly, 1 yearly), optional state (submitted|decided|both, default both). Requires the company to have an active Skatteverket connection (any member's BankID connection, or a verified ombud grant). Live read against Skatteverket, not a cached copy.
 
 **Use when:** You want to verify what was actually filed for a VAT period, compare a period against last year's filed declaration, or check whether Skatteverket has decided a period.
 **Do not use for:** Computing the declaration from the books (use the VAT report), or filing: submission is a separate BankID-signed flow.
@@ -6151,6 +6482,8 @@ Fetches the momsdeklaration for one period as Skatteverket has it on file: `subm
 - This is a live Skatteverket read: it fails with SKATTEVERKET_NOT_CONNECTED (401) when the company has neither a member's BankID connection (made under Installningar) nor a verified ombud grant, and the response reflects SKV's state, not the books. Personal BankID sessions expire after ~1 hour by design, so an expired connection is normal: ask the user to reconnect; only a person can, so do not retry until they confirm.
 - submitted=null and decided=null with HTTP 200 means "nothing on file for the period": it is not an error.
 - A submitted declaration can lack a beslut for days: poll decided separately rather than assuming both appear together.
+- decided_read=unavailable (only with state=both, and only when submitted holds a filing) means Skatteverket answered the filing but not the beslut: decided is null because it is unknown, not because the period is undecided. Read it again with state=decided.
+- submitted lists every filing of the period, so a corrected period has more than one: the latest is the one with the newest inlamnadTidpunkt, and a correction counts as filed only once its own kvittensnummer appears.
 - redovisningsperiod is SKV's YYYYMM format (the period's LAST month): quarterly period 1 is 03, not 01.
 
 | Parameter | In | Type | Required | Notes |
@@ -6164,7 +6497,13 @@ Fetches the momsdeklaration for one period as Skatteverket has it on file: `subm
 Response `200`:
 ```ts
 {
-  data: { redovisare: string, redovisningsperiod: string, submitted?: unknown, decided?: unknown },
+  data: {
+    redovisare: string,
+    redovisningsperiod: string,
+    submitted?: unknown,
+    decided?: unknown,
+    decided_read?: "unavailable"
+  },
   meta: {
     request_id: string,
     api_version: string,
@@ -6183,9 +6522,21 @@ Example response `200`:
   "data": {
     "redovisare": "165560000167",
     "redovisningsperiod": "202603",
-    "submitted": {
-      "mervardesskattTillfalle": "2026-04-10"
-    },
+    "submitted": [
+      {
+        "kvittensnummer": "cedbf89f-a5ef-4cee-821f-a4cffcf6cc6c",
+        "redovisningsperiod": "202603",
+        "redovisare": "165560000167",
+        "inlamnadTidpunkt": "2026-04-10T09:14:39Z",
+        "inlamnadAv": "165560000167",
+        "momsuppgift": {
+          "momspliktigForsaljning": 120000,
+          "momsForsaljningUtgaendeHog": 30000,
+          "ingaendeMomsAvdrag": 8000,
+          "summaMoms": 22000
+        }
+      }
+    ],
     "decided": null
   },
   "meta": {

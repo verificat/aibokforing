@@ -20,6 +20,7 @@ import type { NoteOverrides } from './note-overrides'
 import type { DisclosureAnswers } from './disclosures/types'
 import type { EquityMovementKind } from './equity-kinds'
 import { normalizeFixedAssetNoteRows, type FixedAssetNoteRows } from './k2-fixed-asset-note'
+import type { PreviousYearEquityMovements } from './balance-file-equity'
 import { isMissingColumnError } from '@/lib/pending-operations/agent-reason'
 
 /** The user's classification of equity verifikat, by journal entry id. */
@@ -94,6 +95,12 @@ export interface NarrativeOverrides {
   /** State the flerårsöversikt's amounts in thousands of kronor (tkr) in
    *  the PDF and the iXBRL document; the statements stay in whole kronor. */
   flerarsoversikt_tkr: boolean
+  /** K3: the comparison year's movements in equity that an SIE balance file
+   *  cannot show, per post and row in whole kronor (balance-file-equity.ts). */
+  previous_year_equity_movements: PreviousYearEquityMovements
+  /** K2: the comparison figures stated in place of the books', by K2
+   *  concept, whole kronor as printed (comparison-figures.ts). */
+  comparison_figures: Record<string, number>
 }
 
 /**
@@ -144,6 +151,10 @@ export interface NarrativeRow {
   fixed_asset_note_rows?: FixedAssetNoteRows
   /** Absent until the column's migration has run (NEWER_COLUMNS). */
   flerarsoversikt_tkr?: boolean
+  /** Absent until the column's migration has run (NEWER_COLUMNS). */
+  previous_year_equity_movements?: PreviousYearEquityMovements
+  /** Absent until the column's migration has run (NEWER_COLUMNS). */
+  comparison_figures?: Record<string, number>
   updated_at: string
 }
 
@@ -174,6 +185,10 @@ const NEWER_COLUMNS: Array<{ column: string; needs: (payload: Record<string, unk
   // false is what a database without the column holds: only a save that
   // turns tkr on needs it.
   { column: 'flerarsoversikt_tkr', needs: (payload) => payload.flerarsoversikt_tkr === true },
+  // A save that names the stated movements needs the column, as above.
+  { column: 'previous_year_equity_movements', needs: (payload) => 'previous_year_equity_movements' in payload },
+  // A save that names the stated comparison figures needs the column, as above.
+  { column: 'comparison_figures', needs: (payload) => 'comparison_figures' in payload },
 ]
 
 const newerColumns = (count: number): string[] => NEWER_COLUMNS.slice(0, count).map((newer) => newer.column)
@@ -208,17 +223,19 @@ async function withNewerColumns<T extends { error: { code?: string } | null }>(
 }
 
 /**
- * The stated rows of the K2 anläggningstillgångar note of every räkenskapsår
- * the company has a narrative for, by fiscal period. The note of a year reads
- * the years before it: an omräkningsdifferens an earlier year stated is still
- * in the post's opening balances (k2-fixed-asset-note.ts
- * carriedFromEarlierYears). Empty on a database without the column; another
- * read error throws, because a note built without the earlier years would
- * open with the wrong balance.
+ * The stated rows of the anläggningstillgångar note of every räkenskapsår
+ * the company has a narrative for, by fiscal period, on the posts of the
+ * note that reads them (`posts`: the K2 posts unless a K3 note passes its
+ * own). The note of a year reads the years before it: an omräkningsdifferens
+ * an earlier year stated is still in the post's opening balances
+ * (k2-fixed-asset-note.ts carriedFromEarlierYears). Empty on a database
+ * without the column; another read error throws, because a note built
+ * without the earlier years would open with the wrong balance.
  */
 export async function listFixedAssetNoteRows(
   supabase: SupabaseClient,
   companyId: string,
+  posts?: readonly string[],
 ): Promise<Map<string, FixedAssetNoteRows>> {
   const { data, error } = await supabase
     .from(TABLE)
@@ -227,7 +244,7 @@ export async function listFixedAssetNoteRows(
   if (isMissingColumnError(error)) return new Map()
   if (error) throw new Error(`Failed to load the stated rows of the anläggningstillgångar note: ${error.message}`)
   const rows = (data ?? []) as Array<{ fiscal_period_id: string; fixed_asset_note_rows: unknown }>
-  return new Map(rows.map((row) => [row.fiscal_period_id, normalizeFixedAssetNoteRows(row.fixed_asset_note_rows)]))
+  return new Map(rows.map((row) => [row.fiscal_period_id, normalizeFixedAssetNoteRows(row.fixed_asset_note_rows, posts)]))
 }
 
 /**

@@ -29,6 +29,12 @@ vi.mock('@/lib/salary/ytd', () => ({
 vi.mock('@/lib/api/v1/check-period-lock', () => ({
   checkPeriodLock: vi.fn(),
 }))
+// The year a booking opens (booking-period.ts): none unless a test says.
+vi.mock('@/lib/bookkeeping/next-fiscal-year', () => ({
+  fiscalYearToOpen: vi.fn(),
+  missingYearAt: vi.fn(),
+  openNextFiscalYear: vi.fn(),
+}))
 // The pre-booking claim check stays real (zero queries without linked lines,
 // one queued expense_claims read with them); only the settle RPC is mocked.
 vi.mock('@/lib/salary/expense-claim-lines', async () => {
@@ -38,7 +44,21 @@ vi.mock('@/lib/salary/expense-claim-lines', async () => {
   return { ...actual, settleExpenseClaimsForBookedRun: vi.fn() }
 })
 
+// The check for a payout a bank row already booked reads the ledger; its
+// verdict is the contract here (net-pay-booked-from-bank.test.ts covers the
+// read). The bank account is the company's primary, 1930.
+vi.mock('@/lib/salary/net-pay-booked-from-bank', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/salary/net-pay-booked-from-bank')>()),
+  findNetPayBookedFromBank: vi.fn(),
+}))
+vi.mock('@/lib/bookkeeping/settlement-account', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/settlement-account')>()),
+  resolvePrimaryBankAccount: vi.fn(),
+}))
+
 import { advanceAndBookSalaryRun, bookPaidSalaryRun, previewPaidSalaryRunBooking } from '../book-run'
+import { findNetPayBookedFromBank } from '@/lib/salary/net-pay-booked-from-bank'
+import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
 import { createSalaryRunEntries } from '@/lib/salary/salary-entries'
 import { settleExpenseClaimsForBookedRun } from '@/lib/salary/expense-claim-lines'
 import { syncVacationLedgerForEmployees } from '@/lib/salary/vacation-ledger'
@@ -46,6 +66,7 @@ import { refreshRunYtd } from '@/lib/salary/ytd'
 import { snapshotRunVacationBalances } from '@/lib/salary/payslips/vacation-balance-snapshot'
 import { eventBus } from '@/lib/events'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { fiscalYearToOpen, missingYearAt, openNextFiscalYear } from '@/lib/bookkeeping/next-fiscal-year'
 
 const log = {
   info: vi.fn(),
@@ -105,6 +126,11 @@ const makeSre = (overrides: Record<string, unknown> = {}) => ({
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false })
+  vi.mocked(fiscalYearToOpen).mockResolvedValue(null)
+  vi.mocked(missingYearAt).mockResolvedValue(null)
+  vi.mocked(openNextFiscalYear).mockResolvedValue(false)
+  vi.mocked(findNetPayBookedFromBank).mockResolvedValue(null)
+  vi.mocked(resolvePrimaryBankAccount).mockResolvedValue('1930')
   vi.mocked(syncVacationLedgerForEmployees).mockResolvedValue({ ok: true } as never)
   vi.mocked(createSalaryRunEntries).mockResolvedValue({
     salaryEntry: { id: 'je-1' },
@@ -142,12 +168,33 @@ describe('advanceAndBookSalaryRun', () => {
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 
+  // A negative net used to reach the engine and fail there as an unbalanced
+  // verifikat after the person had approved the staged booking.
+  it.each(['review', 'approved'])('refuses a negative net pay on a run in %s, naming the employee, before any status moves', async (status) => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: makeRun({ status }) },
+      { data: [makeSre({ gross_salary: 1000, tax_withheld: 0, net_salary: -1500 })] },
+    ])
+
+    const result = await advanceAndBookSalaryRun(supabase as never, ARGS)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('SALARY_RUN_NEGATIVE_NET_PAY')
+      expect(result.details?.reason).toMatch(/^Anna Svensson: Nettolönen blir negativ/)
+      expect(result.details?.negative_net).toEqual([{ employee_id: 'e1', name: 'Anna Svensson', net_salary: -1500 }])
+    }
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
   it('walks review → approved → paid → booked and surfaces bank-detail warnings', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     enqueueMany([
       { data: makeRun({ status: 'review' }) },
       { data: [makeSre({ employee: { ...makeSre().employee, clearing_number: null } })] },
-      { data: { id: 'run-1' } }, // review → approved
+      { data: { id: 'run-1' } }, // review → approved (approve_salary_run)
       { data: { id: 'run-1' } }, // approved → paid
       { data: BOOKING_CLAIM }, // claim_salary_run_booking
       { data: null }, // personnel category stamp
@@ -163,6 +210,11 @@ describe('advanceAndBookSalaryRun', () => {
       expect(result.data.warnings.some((w) => w.includes('Bankuppgifter saknas'))).toBe(true)
     }
     expect(createSalaryRunEntries).toHaveBeenCalledTimes(1)
+    // Approved through the move that holds to the roster this walk read and books.
+    expect(supabase.rpc).toHaveBeenCalledWith(
+      'approve_salary_run',
+      expect.objectContaining({ p_salary_run_id: 'run-1', p_from_status: 'review', p_approved_by: 'user-1' }),
+    )
     expect(eventBus.emit).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'salary_run.approved' }),
     )
@@ -228,6 +280,21 @@ describe('advanceAndBookSalaryRun', () => {
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 
+  // The MCP door: the walk used to take the run to paid, fail inside the
+  // posting (no period to post in) and answer a 500.
+  it('refuses a payment date no fiscal year covers with NO_OPEN_PERIOD_FOR_DATE before any status moves', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: makeRun({ status: 'review' }) }, { data: [makeSre()] }])
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+
+    const result = await advanceAndBookSalaryRun(supabase as never, ARGS)
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2026-06-25' } })
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
   it('needs no bank details for an employee with nothing to pay out', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     enqueueMany([
@@ -241,7 +308,7 @@ describe('advanceAndBookSalaryRun', () => {
           }),
         ],
       },
-      { data: { id: 'run-1' } }, // review → approved
+      { data: { id: 'run-1' } }, // review → approved (approve_salary_run)
       { data: { id: 'run-1' } }, // approved → paid
       { data: BOOKING_CLAIM }, // claim_salary_run_booking
       { data: null }, // personnel category stamp
@@ -295,7 +362,7 @@ describe('advanceAndBookSalaryRun', () => {
     enqueueMany([
       { data: makeRun({ status: 'review' }) },
       { data: [makeSre()] },
-      { data: { id: 'run-1' } }, // review → approved
+      { data: { id: 'run-1' } }, // review → approved (approve_salary_run)
       { data: { id: 'run-1' } }, // approved → paid
       { data: BOOKING_CLAIM }, // claim_salary_run_booking
       { data: null }, // personnel category stamp
@@ -339,7 +406,7 @@ describe('advanceAndBookSalaryRun: a booking that does not complete', () => {
     enqueueMany([
       { data: makeRun({ status: 'review', approved_by: null, approved_at: null, paid_at: null }) },
       { data: [makeSre()] },
-      { data: { id: 'run-1' } }, // review → approved
+      { data: { id: 'run-1' } }, // review → approved (approve_salary_run)
       { data: { id: 'run-1' } }, // approved → paid
       { data: BOOKING_CLAIM }, // claim_salary_run_booking
       { data: null }, // personnel category stamp
@@ -520,6 +587,80 @@ describe('bookPaidSalaryRun', () => {
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 
+  it('refuses a paid run with a negative net pay, naming the employee, before claiming or posting', async () => {
+    // A run approved before negative net pay was stopped at the approval.
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: makeRun({ status: 'paid' }) },
+      { data: [makeSre({ gross_salary: 1000, tax_withheld: 0, net_salary: -1500 })] },
+    ])
+
+    const result = await bookPaidSalaryRun(supabase as never, ARGS)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('SALARY_RUN_NEGATIVE_NET_PAY')
+      expect(result.details?.reason).toMatch(/^Anna Svensson: Nettolönen blir negativ/)
+    }
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+    // The v1 dry run answers the same refusal.
+    enqueueMany([
+      { data: makeRun({ status: 'paid' }) },
+      { data: [makeSre({ gross_salary: 1000, tax_withheld: 0, net_salary: -1500 })] },
+    ])
+    expect(await previewPaidSalaryRunBooking(supabase as never, ARGS)).toMatchObject({
+      ok: false,
+      code: 'SALARY_RUN_NEGATIVE_NET_PAY',
+    })
+  })
+
+  it('refuses a paid run whose net pay a bank row already booked, before claiming or posting', async () => {
+    // The payout row was booked as net salary (7210 against 1930) before the
+    // run: the run's verifikat would credit the bank with the same net pay.
+    const booked = { journal_entry_id: 'je-bank', voucher: 'A60', entry_date: '2026-06-24', amount: 23000 }
+    vi.mocked(findNetPayBookedFromBank).mockResolvedValue(booked)
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: makeRun({ status: 'paid' }) }, { data: [makeSre()] }])
+
+    const result = await bookPaidSalaryRun(supabase as never, ARGS)
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'SALARY_RUN_NET_PAY_BOOKED_FROM_BANK',
+      details: { ...booked, bank_account: '1930', reason: 'Verifikat A60 den 2026-06-24 bokför redan nettolönen från konto 1930.' },
+    })
+    // Asked with the net pay the salary verifikat would credit the bank.
+    expect(findNetPayBookedFromBank).toHaveBeenCalledWith(supabase, 'company-1', { payment_date: '2026-06-25' }, '1930', 23000)
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+    // The v1 dry run answers the same refusal.
+    enqueueMany([{ data: makeRun({ status: 'paid' }) }, { data: [makeSre()] }])
+    expect(await previewPaidSalaryRunBooking(supabase as never, ARGS)).toMatchObject({
+      ok: false,
+      code: 'SALARY_RUN_NET_PAY_BOOKED_FROM_BANK',
+    })
+  })
+
+  it('books as before when the check cannot read the ledger', async () => {
+    vi.mocked(findNetPayBookedFromBank).mockRejectedValue(new Error('read failed'))
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: makeRun({ status: 'paid' }) },
+      { data: [makeSre()] },
+      { data: BOOKING_CLAIM },
+      { data: null },
+      { data: { id: 'run-1', status: 'booked' } },
+    ])
+
+    const result = await bookPaidSalaryRun(supabase as never, ARGS)
+
+    expect(result.ok).toBe(true)
+    expect(createSalaryRunEntries).toHaveBeenCalledTimes(1)
+  })
+
   it('books a paid run and returns the entry ids', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     enqueueMany([
@@ -586,6 +727,69 @@ describe('previewPaidSalaryRunBooking', () => {
     const result = await previewPaidSalaryRunBooking(supabase as never, ARGS)
 
     expect(result).toEqual({ ok: false, code: 'SALARY_RUN_BOOK_NOT_PAID', details: { current_status: 'review' } })
+  })
+
+  // The v1 dry run used to answer ok for a booking that then failed.
+  it('answers NO_OPEN_PERIOD_FOR_DATE like the booking does when no fiscal year covers the payment date', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: makeRun({ status: 'paid' }) })
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+
+    const result = await previewPaidSalaryRunBooking(supabase as never, ARGS)
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2026-06-25' } })
+  })
+})
+
+describe('the first run of the year after the latest recorded one', () => {
+  const NEXT = { start: '2027-01-01', end: '2027-12-31' }
+  const nextYearRun = (status: string) => makeRun({ status, period_year: 2027, period_month: 1, payment_date: '2027-01-25' })
+
+  beforeEach(() => {
+    vi.mocked(checkPeriodLock).mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+    vi.mocked(fiscalYearToOpen).mockResolvedValue(NEXT)
+    vi.mocked(missingYearAt).mockResolvedValue(NEXT)
+  })
+
+  it('opens the year and books', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    vi.mocked(openNextFiscalYear).mockResolvedValue(true)
+    enqueueMany([
+      { data: nextYearRun('paid') },
+      { data: [] }, // no year on the payment date
+      { data: [{ id: 'fy-2027' }] }, // the one just opened
+      { data: [makeSre()] },
+      { data: BOOKING_CLAIM },
+      { data: null },
+      { data: { id: 'run-1', status: 'booked' } },
+    ])
+
+    const result = await bookPaidSalaryRun(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result.ok).toBe(true)
+    expect(openNextFiscalYear).toHaveBeenCalledWith(expect.anything(), 'company-1', '2027-01-25', 'books')
+    expect(createSalaryRunEntries).toHaveBeenCalledTimes(1)
+  })
+
+  it('is refused before any status moves when the year could not be opened', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: nextYearRun('review') }, { data: [makeSre()] }, { data: [] }])
+
+    const result = await advanceAndBookSalaryRun(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result).toEqual({ ok: false, code: 'NO_OPEN_PERIOD_FOR_DATE', details: { date: '2027-01-25' } })
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
+  it('is previewed with the year it opens, which the preview does not open', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([{ data: nextYearRun('paid') }, { data: [makeSre()] }])
+
+    const result = await previewPaidSalaryRunBooking(supabase as never, { ...ARGS, confirmPaymentDateAhead: true })
+
+    expect(result).toMatchObject({ ok: true, data: { opens_fiscal_year: NEXT } })
+    expect(openNextFiscalYear).not.toHaveBeenCalled()
   })
 })
 
@@ -1200,12 +1404,30 @@ describe('salary run booking with the payment date still ahead (crm#1216)', () =
     expect(createSalaryRunEntries).not.toHaveBeenCalled()
   })
 
+  it('advanceAndBookSalaryRun refuses a run whose net pay a bank row already booked, before any status moves', async () => {
+    vi.mocked(findNetPayBookedFromBank).mockResolvedValue({
+      journal_entry_id: 'je-bank',
+      voucher: 'A60',
+      entry_date: '2026-06-24',
+      amount: 23000,
+    })
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: makeRun({ status: 'review' }) }, { data: [makeSre()] }])
+
+    const result = await advanceAndBookSalaryRun(supabase as never, ARGS)
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe('SALARY_RUN_NET_PAY_BOOKED_FROM_BANK')
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(createSalaryRunEntries).not.toHaveBeenCalled()
+  })
+
   it('advanceAndBookSalaryRun walks a confirmed run through to booked', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     enqueueMany([
       { data: makeRun({ status: 'review', payment_date: AHEAD }) },
       { data: [makeSre()] },
-      { data: { id: 'run-1' } }, // review → approved
+      { data: { id: 'run-1' } }, // review → approved (approve_salary_run)
       { data: { id: 'run-1' } }, // approved → paid
       { data: BOOKING_CLAIM },
       { data: null },

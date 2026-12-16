@@ -5,7 +5,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { ArrowPathIcon, EnvelopeIcon, PlusIcon, TrashIcon } from '@/components/icons'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
-import { Skeleton } from '@/components/ui/skeleton'
+import { SettingsListSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { useToast } from '@/components/ui/use-toast'
 import {
@@ -58,6 +58,8 @@ interface TeamInvitation {
   status: string
   created_at: string
   expires_at: string
+  /** When the link in force was sent at the invited person's own request; null when the inviter sent it. */
+  invitee_asked_for_link_at: string | null
   /** The companies the invitation grants; null for every company. */
   company_ids?: string[] | null
 }
@@ -391,11 +393,7 @@ export function TeamPanel() {
           )}
         </div>
         {!loadError && (
-          <div aria-busy className="space-y-3 py-3">
-            {[0, 1, 2].map((i) => (
-              <Skeleton key={i} className="h-4 w-full" />
-            ))}
-          </div>
+          <SettingsListSkeleton lineClassName="h-8" />
         )}
       </div>
     )
@@ -498,6 +496,9 @@ export function TeamPanel() {
                   {expired
                     ? t('invite_expired')
                     : t('invite_expires', { date: formatDateLong(inv.expires_at) })}
+                  {inv.invitee_asked_for_link_at && (
+                    <> · {t('invite_asked_for_link', { date: formatDateLong(inv.invitee_asked_for_link_at) })}</>
+                  )}
                   {inv.company_ids && inv.company_ids.length > 0 && (
                     <> · {accessLabel(inv.company_ids)}</>
                   )}

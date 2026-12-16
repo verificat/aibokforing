@@ -5,7 +5,7 @@ export const SE_ENSKILD_FIRMA: LegalFormProfile = {
   jurisdiction: 'SE',
   code: 'enskild_firma',
   label: 'Enskild firma',
-  identity: { orgId: 'personnummer' },
+  identity: { orgId: 'personnummer', companyLaw: null },
   fiscalYear: { calendarOnly: true },
   bookkeeping: {
     defaultMethod: 'cash',
@@ -36,6 +36,7 @@ export const SE_ENSKILD_FIRMA: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'NE',
+    incomeReturnDependsOnIncome: false,
     booksCurrentTax: false,
     corporateTaxDispositions: false,
     arsredovisning: false,

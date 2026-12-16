@@ -10,7 +10,7 @@ import { createTableMockSupabase } from '@/tests/helpers'
 import { forecastRowFlows, loadOpenForecastRows, type ForecastRowForProjection } from '../adapters/forecast-rows'
 import { payableFlows, receivableFlows } from '../adapters/invoices'
 import { openingFromBankBalances } from '../adapters/opening'
-import { paymentOrderFlows, skattekontoPaymentsInFlight, type PaymentOrderRow } from '../adapters/payment-orders'
+import { loadPaymentOrders, paymentOrderFlows, skattekontoPaymentsInFlight, type PaymentOrderRow } from '../adapters/payment-orders'
 import { recurringFlows, recurringRunTotal, type RecurringScheduleRow } from '../adapters/recurring'
 import { salaryFlows, type SalaryRunRow } from '../adapters/salary'
 import { fSkattDueDates, taxCharges, taxOutflows, type TaxCharge } from '../adapters/tax'
@@ -101,6 +101,9 @@ function order(overrides: Partial<PaymentOrderRow>): PaymentOrderRow {
     reference: '4471',
     executed_at: null,
     matched_at: null,
+    provider_payment_id: null,
+    outcome_unknown_at: null,
+    batch_id: null,
     signing: null,
     ...overrides,
   }
@@ -231,6 +234,28 @@ describe('payment queue and supplier invoices', () => {
     expect(stale.flows).toEqual([expect.objectContaining({ date: TODAY, amount: 1000 })])
   })
 
+  it('leaves out an executed manual payment once its debit is linked, since the link books it', () => {
+    const manual = (overrides: Partial<PaymentOrderRow>) =>
+      order({ purpose: 'manual', supplier_invoice_id: null, status: 'executed', executed_at: '2026-10-27T10:00:00Z', ...overrides })
+    const queue = paymentOrderFlows(
+      [manual({ id: 'linked', matched_at: '2026-10-27T12:00:00Z' }), manual({ id: 'waiting', amount: 300 })],
+      WINDOW,
+      new Map(),
+    )
+    expect(queue.flows.map((f) => [f.ref?.id, f.date, f.amount])).toEqual([['waiting', TODAY, 300]])
+  })
+
+  it('leaves out an executed utlägg payment once its debit is linked, since the link books its claims', () => {
+    const utlagg = (overrides: Partial<PaymentOrderRow>) =>
+      order({ purpose: 'expense_payout', supplier_invoice_id: null, status: 'executed', executed_at: '2026-10-27T10:00:00Z', ...overrides })
+    const queue = paymentOrderFlows(
+      [utlagg({ id: 'linked', matched_at: '2026-10-27T12:00:00Z' }), utlagg({ id: 'waiting', amount: 300 })],
+      WINDOW,
+      new Map(),
+    )
+    expect(queue.flows.map((f) => [f.ref?.id, f.date, f.amount])).toEqual([['waiting', TODAY, 300]])
+  })
+
   it('lets a skattekonto draft pay nothing, as Hem counts it', () => {
     const queue = paymentOrderFlows(
       [
@@ -259,6 +284,59 @@ describe('payment queue and supplier invoices', () => {
     // The stuck one neither leaves the bank nor fills the skattekonto: its charge is cash still to pay.
     expect(queue.flows.map((f) => f.ref?.id)).toEqual(['signing'])
     expect(skattekontoPaymentsInFlight(queue.skattekontoOrders, null, now)).toBe(700)
+  })
+
+  it('lets a skattekonto payment a stopped signing kept at the bank unsigned pay nothing, as Hem counts it', () => {
+    const now = Date.parse('2026-10-28T10:00:00Z')
+    const kept = order({
+      id: 'kept',
+      purpose: 'skattekonto',
+      status: 'submitted',
+      supplier_invoice_id: null,
+      amount: 7500,
+      provider_payment_id: 'pay-1',
+      batch_id: 'signing-1',
+      signing: { status: 'failed', signing_started_at: '2026-10-20T08:00:00Z' },
+    })
+    const queue = paymentOrderFlows(
+      [kept, order({ id: 'sent', purpose: 'skattekonto', status: 'accepted', supplier_invoice_id: null, amount: 700 })],
+      WINDOW,
+      new Map(),
+      now,
+    )
+    // Nothing signs it any more and the bank pays nothing unsigned: it neither
+    // leaves the bank nor fills the skattekonto, and the charges it was made
+    // for are cash still to pay.
+    expect(queue.flows.map((f) => f.ref?.id)).toEqual(['sent'])
+    expect(skattekontoPaymentsInFlight(queue.skattekontoOrders, null, now)).toBe(700)
+  })
+
+  it('lets a skattekonto payment nobody signed at the bank pay nothing once its signing is old, as Hem counts it', () => {
+    const now = Date.parse('2026-10-28T10:00:00Z')
+    const unsigned = (id: string, minutes: number) =>
+      order({
+        id,
+        purpose: 'skattekonto',
+        status: 'submitted',
+        supplier_invoice_id: null,
+        amount: 7500,
+        provider_payment_id: `pay-${id}`,
+        batch_id: `signing-${id}`,
+        // The bank refused to start its BankID.
+        signing: { status: 'created', signing_started_at: null, created_at: new Date(now - minutes * 60_000).toISOString() },
+      })
+    const queue = paymentOrderFlows([unsigned('old', 18 * 60), unsigned('new', 5)], WINDOW, new Map(), now)
+    expect(queue.flows.map((f) => f.ref?.id)).toEqual(['new'])
+    expect(skattekontoPaymentsInFlight(queue.skattekontoOrders, null, now)).toBe(7500)
+  })
+
+  it('reads with every order on its way what tells a payment nobody signed at the bank: without it, the payment would count', async () => {
+    const { supabase, findCalls } = createTableMockSupabase({ payment_orders: { data: [] } })
+    await loadPaymentOrders(supabase as never, 'company-1', TODAY)
+    const [live] = findCalls('payment_orders', 'select').map(([columns]) => String(columns))
+    for (const column of ['provider_payment_id', 'outcome_unknown_at', 'batch_id', 'signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)']) {
+      expect(live).toContain(column)
+    }
   })
 })
 
@@ -480,6 +558,26 @@ describe('recurring invoices', () => {
       ['2026-12-31', 1250, 'derived'],
     ])
     expect(r.caveats.map((c) => c.code)).toEqual(['FOREIGN_CURRENCY_SCHEDULES_LEFT_OUT'])
+  })
+
+  it('counts the lines for the next invoice only on the next run, and one an invoice has billed on none', () => {
+    const oneOff = schedule({
+      items: [
+        { quantity: 2, unit_price: 500, vat_rate: 25 },
+        { quantity: 1, unit_price: 400, vat_rate: 25, one_off: true, one_off_invoice_id: null },
+        { quantity: 1, unit_price: 9999, vat_rate: 25, one_off: true, one_off_invoice_id: 'inv-1' },
+      ],
+    })
+    expect(recurringFlows([oneOff], true, WINDOW).flows.map((f) => [f.date, f.amount])).toEqual([
+      ['2026-12-01', 1750],
+      ['2026-12-31', 1250],
+    ])
+  })
+
+  it('expects no run after the schedule\'s end date: a run on the end date still bills', () => {
+    const r = recurringFlows([schedule({ end_date: '2026-11-01' })], true, WINDOW)
+    expect(r.flows.map((f) => f.date)).toEqual(['2026-12-01'])
+    expect(recurringFlows([schedule({ end_date: '2026-10-31' })], true, WINDOW).flows).toEqual([])
   })
 })
 

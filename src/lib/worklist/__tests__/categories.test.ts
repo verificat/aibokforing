@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { todayIsoStockholm } from '@/lib/dates/iso'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 
@@ -29,6 +30,7 @@ import {
   countReminderBatchReady,
   countReconciliationDue,
   countSuggestedMatches,
+  countHeldDocuments,
   countUnclassifiedDocuments,
   REVIEW_RECENT_DAYS,
   countSupplierInvoicesAwaitingApproval,
@@ -149,6 +151,8 @@ describe('countFoundPairs', () => {
     expect(findCalls('open_bank_rows', 'in')).toEqual([['id', ['tx-1', 'tx-2']]])
     expect(findCalls('open_bank_rows', 'is')).toContainEqual(['document_id', null])
     expect(findCalls('invoice_inbox_items', 'is')).toContainEqual(['matched_transaction_id', null])
+    // A proposal on the amount alone (mojlig) is never shown on its bank row, so it is not counted as one.
+    expect(findCalls('invoice_inbox_items', 'in')).toContainEqual(['bank_match_evidence_level', ['exakt', 'stark', 'trolig']])
   })
 
   it('reads no bank rows when nothing was matched', async () => {
@@ -1232,6 +1236,7 @@ describe('listExpensePayoutSuggestions', () => {
       ],
     })
     enqueue({ data: [] }) // none of them is on a payslip
+    enqueue({ data: [] }) // nor in a bank payment
     // Unbooked outflows: one repays Anna exactly, one is a different amount.
     enqueue({
       data: [
@@ -1412,8 +1417,8 @@ describe('listSkattekontoPaymentDue', () => {
     enqueue({
       data: [
         // Its BankID started five minutes ago: the signing can still finish.
-        { amount: '3000.25', status: 'awaiting_signature', executed_at: null, signing: signingStarted(5) },
-        { amount: 1000, status: 'approved', executed_at: null, signing: null },
+        { amount: '3000.25', status: 'awaiting_signature', requested_execution_date: '2026-09-11', executed_at: null, signing: signingStarted(5) },
+        { amount: 1000, status: 'approved', requested_execution_date: '2026-09-11', executed_at: null, signing: null },
         // Executed after the saldo was fetched: not in the saldo yet.
         { amount: 2000, status: 'executed', executed_at: '2025-09-08T09:00:00Z', signing: null },
         // Executed before it: the saldo already holds it.
@@ -1430,7 +1435,7 @@ describe('listSkattekontoPaymentDue', () => {
       ['approved', 'submitted', 'awaiting_signature', 'awaiting_second_signer', 'accepted', 'executed'],
     ])
     expect(findCall('payment_orders', 'select')).toEqual([
-      'amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
+      'amount, status, requested_execution_date, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)',
     ])
   })
 
@@ -1440,11 +1445,101 @@ describe('listSkattekontoPaymentDue', () => {
     })
     enqueue(snapshot(250))
     // The bank could not be read for days, so the sync never let the signing go.
-    enqueue({ data: [{ amount: 750, status: 'awaiting_signature', executed_at: null, signing: signingStarted(UNANSWERED_SIGNING_MINUTES + 1) }] })
+    enqueue({ data: [{ amount: 750, status: 'awaiting_signature', requested_execution_date: '2026-09-11', executed_at: null, signing: signingStarted(UNANSWERED_SIGNING_MINUTES + 1) }] })
     enqueue({ data: company })
     enqueue({ data: null })
     const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
     expect(due).toMatchObject({ charge: 1000, balance: 250, amount: 750 })
+  })
+
+  it('asks again for the whole shortfall when its payment is one a stopped signing kept at the bank unsigned: it never pays', async () => {
+    // A payment made for exactly the shortfall of the next charge. Its BankID
+    // ended unsigned and the bank did not confirm the cancel the stop asked
+    // for, so the order stays submitted with its payment id in a failed
+    // signing (isKeptInStoppedSigning), and Skatteverket still draws on the 12th.
+    enqueue({
+      data: [
+        { transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -18000 },
+        { transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -9500 },
+      ],
+    })
+    enqueue(snapshot(20000))
+    enqueue({
+      data: [
+        {
+          amount: '7500.00',
+          status: 'submitted',
+          requested_execution_date: '2026-09-11',
+          executed_at: null,
+          provider_payment_id: 'pay-1',
+          outcome_unknown_at: null,
+          batch_id: 'signing-1',
+          signing: { status: 'failed', signing_started_at: '2026-08-31T08:00:00Z' },
+        },
+      ],
+    })
+    enqueue({ data: company })
+    enqueue({ data: null })
+    const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
+    expect(due).toMatchObject({ due: '2026-09-12', charge: 27500, balance: 20000, amount: 7500 })
+  })
+
+  it('asks again for the whole shortfall when the bank never let its payment be signed and nobody has signed it since: it is not on its way', async () => {
+    // Made for exactly the shortfall yesterday. The bank took the payment and
+    // refused to start its BankID, so the order stays submitted with its
+    // payment id in a signing nobody is in (isSignableAgain).
+    const yesterday = new Date(Date.now() - 18 * 60 * 60_000).toISOString()
+    enqueue({
+      data: [{ transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -27500 }],
+    })
+    enqueue(snapshot(20000))
+    enqueue({
+      data: [
+        {
+          amount: '7500.00',
+          status: 'submitted',
+          requested_execution_date: '2026-09-11',
+          executed_at: null,
+          provider_payment_id: 'pay-1',
+          outcome_unknown_at: null,
+          batch_id: 'signing-1',
+          signing: { status: 'created', signing_started_at: null, created_at: yesterday },
+        },
+      ],
+    })
+    enqueue({ data: company })
+    enqueue({ data: null })
+    const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
+    expect(due).toMatchObject({ due: '2026-09-12', charge: 27500, balance: 20000, amount: 7500 })
+  })
+
+  it('never asks again for a charge an executed bank payment covers while Skatteverket has not booked its deposit', async () => {
+    // Executed an hour ago, before the saldo below was fetched: Skatteverket
+    // books the deposit days later, so the saldo still lacks it.
+    const executedAt = new Date(Date.now() - 3600_000).toISOString()
+    enqueue({
+      data: [{ transaktionsdatum: '2026-09-14', forfallodatum: '2026-09-14', belopp_skatteverket: -36012 }],
+    })
+    enqueue({ data: { value: { saldo: { saldoSkatteverket: 64 }, fetchedAt: Date.now() - 60_000 } } })
+    enqueue({ data: [{ amount: '36012.00', status: 'executed', executed_at: executedAt, signing: null }] })
+    enqueue({ data: [] }) // no deposit booked yet
+    await expect(listSkattekontoPaymentDue(supabase, COMPANY, TODAY)).resolves.toBeNull()
+    expect(findCalls('skattekonto_transactions', 'eq')).toContainEqual(['status', 'booked'])
+    expect(mockSupabase.from).not.toHaveBeenCalledWith('companies')
+  })
+
+  it('asks again once Skatteverket booked the deposit but the saldo still falls short', async () => {
+    const executedAt = new Date(Date.now() - 3600_000).toISOString()
+    enqueue({
+      data: [{ transaktionsdatum: '2026-09-14', forfallodatum: '2026-09-14', belopp_skatteverket: -40000 }],
+    })
+    enqueue({ data: { value: { saldo: { saldoSkatteverket: 36076 }, fetchedAt: Date.now() - 60_000 } } })
+    enqueue({ data: [{ amount: '36012.00', status: 'executed', executed_at: executedAt, signing: null }] })
+    enqueue({ data: [{ transaktionsdatum: todayIsoStockholm(), belopp_skatteverket: '36012.00' }] })
+    enqueue({ data: company })
+    enqueue({ data: null })
+    const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
+    expect(due).toMatchObject({ charge: 40000, balance: 36076, amount: 3924 })
   })
 
   it('never asks again for a charge a bank payment on its way covers', async () => {
@@ -1452,9 +1547,53 @@ describe('listSkattekontoPaymentDue', () => {
       data: [{ transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -1000 }],
     })
     enqueue(snapshot(250))
-    enqueue({ data: [{ amount: 750, status: 'submitted', executed_at: null }] })
+    enqueue({ data: [{ amount: 750, status: 'submitted', requested_execution_date: '2026-09-11', executed_at: null }] })
     await expect(listSkattekontoPaymentDue(supabase, COMPANY, TODAY)).resolves.toBeNull()
     expect(mockSupabase.from).not.toHaveBeenCalledWith('companies')
+  })
+
+  describe('a bank payment that goes out on a later day than the charge is due', () => {
+    // Made-up figures: the 14 December charge is an employer contribution
+    // and the preliminary tax, and the company has already signed January's
+    // employer contribution, of the same amount, for 14 January.
+    const december = {
+      data: [
+        { transaktionsdatum: '2026-12-14', forfallodatum: '2026-12-14', belopp_skatteverket: -1800 },
+        { transaktionsdatum: '2026-12-14', forfallodatum: '2026-12-14', belopp_skatteverket: -12400 },
+      ],
+    }
+    const payment = (day: string) => ({
+      data: [{ amount: '1800.00', status: 'accepted', executed_at: null, requested_execution_date: day, signing: { status: 'signed', signing_started_at: '2026-12-04T09:00:00Z' } }],
+    })
+    const at = (iso: string) => vi.useFakeTimers({ now: new Date(iso), toFake: ['Date'] })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('does not cover it: the whole shortfall is asked for', async () => {
+      at('2026-12-10T13:00:00Z')
+      enqueue(december)
+      enqueue(snapshot(900))
+      enqueue(payment('2027-01-14'))
+      enqueue({ data: company })
+      enqueue({ data: null })
+      const due = await listSkattekontoPaymentDue(supabase, COMPANY, '2026-12-10')
+      expect(due).toMatchObject({ due: '2026-12-14', charge: 14200, balance: 900, amount: 13300 })
+      expect(String(findCall('payment_orders', 'select')?.[0])).toContain('requested_execution_date')
+    })
+
+    it('covers it when the bank executes it on the due date or before', async () => {
+      at('2026-12-10T13:00:00Z')
+      for (const day of ['2026-12-11', '2026-12-14']) {
+        enqueue(december)
+        enqueue(snapshot(900))
+        enqueue(payment(day))
+        enqueue({ data: company })
+        enqueue({ data: company }) // company_settings: the number's reader
+        enqueue({ data: null })
+        expect(await listSkattekontoPaymentDue(supabase, COMPANY, '2026-12-10'), day).toMatchObject({ amount: 11500 })
+      }
+    })
   })
 
   it('without a snapshot counts the payments on their way but no executed one', async () => {
@@ -1464,7 +1603,7 @@ describe('listSkattekontoPaymentDue', () => {
     enqueue({ data: null })
     enqueue({
       data: [
-        { amount: 1000, status: 'accepted', executed_at: null },
+        { amount: 1000, status: 'accepted', requested_execution_date: '2026-09-11', executed_at: null },
         { amount: 2500, status: 'executed', executed_at: '2026-09-07T09:00:00Z' },
       ],
     })
@@ -1498,6 +1637,47 @@ describe('countUnclassifiedDocuments', () => {
     const days = (Date.now() - new Date(since![1]).getTime()) / 86_400_000
     expect(Math.round(days)).toBe(REVIEW_RECENT_DAYS)
     expect(findCalls('document_classifications', 'is')).toEqual(expect.arrayContaining([['document_attachments.journal_entry_id', null]]))
+  })
+
+  // The receipt of an expense an employee sent in is decided under Utlägg while its report is open
+  // (lib/documents/expense-report-hold.ts): Dokument asks about it in neither queue.
+  it('leaves out the receipts open employee expense reports hold', async () => {
+    enqueue({ count: 3 })
+    enqueue({ data: [{ document_id: 'doc-held' }] }) // the open reports' receipts
+    enqueue({ count: 1 }) // the queue among them
+    expect(await countUnclassifiedDocuments(supabase, COMPANY)).toBe(2)
+    expect(findCall('employee_expense_reports', 'in')).toEqual(['status', ['pending', 'approving']])
+    expect(findCalls('document_classifications', 'in')).toEqual([['document_id', ['doc-held']]])
+  })
+
+  it('reads no expense reports for an empty queue, and counts it whole when that read fails', async () => {
+    enqueue({ count: 0 })
+    expect(await countUnclassifiedDocuments(supabase, COMPANY)).toBe(0)
+    expect(findCall('employee_expense_reports', 'select')).toBeUndefined()
+
+    reset()
+    enqueue({ count: 2 })
+    enqueue({ error: { code: '57014', message: 'statement timeout' } })
+    expect(await countUnclassifiedDocuments(supabase, COMPANY)).toBe(2)
+  })
+})
+
+describe('countHeldDocuments', () => {
+  beforeEach(() => reset())
+
+  it('counts the documents held at the door, without the receipts open employee expense reports hold', async () => {
+    enqueue({ count: 2 })
+    enqueue({ data: [{ document_id: 'doc-held' }] })
+    enqueue({ count: 2 })
+    expect(await countHeldDocuments(supabase, COMPANY)).toBe(0)
+    expect(findCalls('document_attachments', 'eq')).toEqual(expect.arrayContaining([['admission_state', 'held']]))
+    expect(findCalls('document_attachments', 'in')).toEqual([['id', ['doc-held']]])
+  })
+
+  it('counts the queue as it is when no expense report holds a receipt', async () => {
+    enqueue({ count: 4 })
+    enqueue({ data: [] })
+    expect(await countHeldDocuments(supabase, COMPANY)).toBe(4)
   })
 })
 

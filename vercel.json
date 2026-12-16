@@ -1,6 +1,12 @@
 {
   "buildCommand": "NODE_OPTIONS=--max-old-space-size=12288 npm run build",
   "regions": ["arn1"],
+  "git": {
+    "deploymentEnabled": {
+      "gh-readonly-queue/**": false,
+      "main": false
+    }
+  },
   "crons": [
     {
       "path": "/api/import/sie/invariants/cron",
@@ -13,6 +19,14 @@
     {
       "path": "/api/deadlines/status/cron",
       "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/salary/auto-runs/cron",
+      "schedule": "0 5 * * *"
+    },
+    {
+      "path": "/api/signing-requests/reminders/cron",
+      "schedule": "0 7 * * *"
     },
     {
       "path": "/api/invoices/recurring/cron",
@@ -71,6 +85,14 @@
       "schedule": "25 * * * *"
     },
     {
+      "path": "/api/webshop-orders/payment-feeds/cron",
+      "schedule": "*/10 * * * *"
+    },
+    {
+      "path": "/api/spend/cron",
+      "schedule": "*/5 * * * *"
+    },
+    {
       "path": "/api/documents/verify/cron",
       "schedule": "0 3 * * *"
     },
@@ -121,6 +143,18 @@
     {
       "path": "/api/extensions/skatteverket/vat/kvittenser/cron",
       "schedule": "30 */2 * * *"
+    },
+    {
+      "path": "/api/extensions/skatteverket/income-tax/status/cron",
+      "schedule": "40 */2 * * *"
+    },
+    {
+      "path": "/api/extensions/skatteverket/declaration-reminders/cron",
+      "schedule": "15 6-9 * * *"
+    },
+    {
+      "path": "/api/extensions/bolagsverket/arelle-validator/cron",
+      "schedule": "8-59/15 * * * *"
     },
     {
       "path": "/api/webhooks/dispatch/cron",
@@ -263,8 +297,20 @@
       "schedule": "15 6 * * *"
     },
     {
+      "path": "/api/salary/employee-reports/waiting-mail/cron",
+      "schedule": "40 6 * * 1-5"
+    },
+    {
+      "path": "/api/salary/employee-absence/back-question-mail/cron",
+      "schedule": "35 5 * * 1-5"
+    },
+    {
       "path": "/api/health/cron-runs/cron",
       "schedule": "7-59/10 * * * *"
+    },
+    {
+      "path": "/api/commitments/group-map/prefetch/cron",
+      "schedule": "23 * * * *"
     }
   ]
 }

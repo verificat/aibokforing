@@ -18,7 +18,7 @@ import { BankMark } from '@/components/banks/BankMark'
 import { PsuAuthoriserField } from '@/components/bankid/PsuAuthoriserField'
 import { normalizePsuAuthoriserId, takesPsuAuthoriserId } from '@/lib/bank-feed/psu-authoriser'
 import type { PaymentSigningReturn } from '@/lib/payments/orders/return-url'
-import { followUpDelayMs, PAYMENT_ORDER_STATUS_BADGE, PERMANENT_SIGNING_FAILURES, signsAnew } from './payment-order-status'
+import { asksForPersonalNumber, followUpDelayMs, keepsAccountHolderSigns, PAYMENT_ORDER_STATUS_BADGE, PERMANENT_SIGNING_FAILURES, refusalAsksForNumber, saysAccountHolderSigns, signsAnew } from './payment-order-status'
 import { VerificationStateText } from './VerificationStateText'
 import { verificationStep } from '@/lib/payments/orders/readiness'
 import { BankPaymentsAllowanceLine } from './BankPaymentsAllowance'
@@ -73,7 +73,8 @@ export interface SigningOrderSummary {
   currency: string
 }
 
-export type SigningFlowStage = 'method' | 'signing' | 'done'
+/** stopped: no start can reach the payments any more (a refusal's own sentence says what to do), so only closing is left. */
+export type SigningFlowStage = 'method' | 'signing' | 'done' | 'stopped'
 
 /**
  * The three calls the flow makes. The session routes by default; the payment
@@ -88,6 +89,14 @@ export interface SigningClient {
   /** The other signatory's BankID for a signing the bank holds for them; the poll follows it. */
   secondSignature(input: { batchId: string; method: SigningMethod; personalNumber: string | null; psuAuthoriserId?: string | null }): Promise<SigningView>
   poll(input: { batchId: string; personalNumber: string | null; psuAuthoriserId?: string | null }, signal?: AbortSignal): Promise<SigningView>
+  /**
+   * Whether a failed poll ends the polling: asking again would get the same
+   * answer, and the signing can no longer be followed from here. Absent, every
+   * failure is asked again. The session poll leaves it out: its 404 may come
+   * from the active company switched in another tab, which switching back
+   * undoes while the BankID still runs, and its 401 from a failed session read.
+   */
+  pollEnds?: (failure: unknown) => boolean
   verification?: boolean
   /**
    * A signing link to the other signatory can be sent from here, when the
@@ -119,6 +128,8 @@ interface BankIdSigningFlowProps {
   orders: SigningOrderSummary[]
   /** The person has a BankID login on file (availability.signer_known); otherwise a personnummer is typed. */
   signerKnown: boolean
+  /** Payments from the paying account are signed by the company's owner alone (ownerMustSignFor): asked for a number, the flow says whose. */
+  ownerMustSign?: boolean
   /** Rendered in the footer next to the flow's own buttons (the dialog's close button). */
   closeButton: React.ReactNode
   /** Called the first time payments were sent to the bank, whatever the bank then answers. */
@@ -176,6 +187,21 @@ export function signingFinished(view: SigningView): boolean {
   )
 }
 
+/** Refusals that say what to do instead of signing: for a session, and on the payment signing link. */
+const SIGNING_OVER_CODES: ReadonlySet<string> = new Set(['PAYMENT_SIGNING_NOT_REPEATABLE', 'PAYMENT_SIGNING_LINK_NOT_REPEATABLE'])
+
+/**
+ * A refused start in words: the bank's own reason where its code has a
+ * sentence, else the server's. Where signing is over for good, what to do
+ * instead (the server's) goes before why.
+ */
+export function refusedStartText(t: Parameters<typeof providerCodeText>[0], error: unknown, locale: ErrorLocale): string {
+  const refused = error instanceof PaymentsClientError ? error : null
+  const details = (refused?.body as { error?: { details?: { provider_code?: string } } } | null | undefined)?.error?.details
+  const reason = refused?.code && SIGNING_OVER_CODES.has(refused.code) ? null : providerCodeText(t, details?.provider_code)
+  return reason ?? getErrorMessage(refused?.body ?? null, { locale })
+}
+
 /** The view a return from the bank's page starts from: the signing waits, and the first poll tells the truth. */
 function resumedView(batchId: string): SigningView {
   return { batch_id: batchId, status: 'awaiting_signature', challenge: null, failure_code: null, step: null, orders: [] }
@@ -198,6 +224,7 @@ function resumedView(batchId: string): SigningView {
 export function BankIdSigningFlow({
   orders,
   signerKnown,
+  ownerMustSign = false,
   closeButton,
   onSentToBank,
   onStageChange,
@@ -233,8 +260,10 @@ export function BankIdSigningFlow({
   const [verificationUrl, setVerificationUrl] = useState<string | null>(null)
   /** Set while the flow was reopened by a return from the bank's own page; cleared by the next start. */
   const [returned, setReturned] = useState<PaymentSigningReturn | null>(resume)
-  /** A refused start that left its payments where no start can reach them (crm#1357): the sentence that says where, in place of the start buttons. */
+  /** The stopped stage: a refused start, or start again, left its payments where no start can reach them (crm#1357), and this sentence says so in place of the start buttons. */
   const [stopped, setStopped] = useState<string | null>(null)
+  /** The signing whose poll ended at an answer that asking again cannot change (client.pollEnds). */
+  const [pollEndedFor, setPollEndedFor] = useState<string | null>(null)
   /** The signing this flow gives the second signature to, as the other signatory; null for a first signature. */
   const [second, setSecond] = useState<string | null>(secondSignatureBatchId)
   /** Skicka en länk: the payments that wait for the other signatory, while the link form is open in place of the flow. */
@@ -295,10 +324,17 @@ export function BankIdSigningFlow({
     setUsage((current) => withIncludedPayments(current, included))
     setAllowance((current) => withIncludedRefusal(current, included))
   }, [])
+  // The charge opened from the allowance line: the refusal no longer holds, and the server's usage replaces the read one.
+  const chargeOpened = useCallback((next: BankPaymentsUsage | null) => {
+    if (next) setUsage(next)
+    setAllowance(null)
+  }, [])
   const total = useMemo(() => orders.reduce((sum, o) => sum + Number(o.amount), 0), [orders])
   const currency = orders[0]?.currency ?? 'SEK'
+  /** The server answered a start that it needs a number: the field is shown whatever the flow was told. */
+  const [numberRequired, setNumberRequired] = useState(false)
   // The other signatory is named by their own number, whoever holds the screen.
-  const needsPersonalNumber = !signerKnown || second !== null
+  const needsPersonalNumber = asksForPersonalNumber({ signerKnown, secondSignature: second !== null, numberRequired })
   const typedNumber = personalNumber.trim() || null
   // The paying account's bank is known by name here: Nordea gets the optional
   // Corporate Netbank logon id, sent with each call of this signing, never kept.
@@ -313,6 +349,21 @@ export function BankIdSigningFlow({
   }
   const psuAuthoriserField = asksPsuAuthoriserId && (
     <PsuAuthoriserField value={psuAuthoriserId} onChange={setPsuAuthoriserId} invalid={psuAuthoriserIdInvalid} disabled={busy} />
+  )
+  // The personnummer field: on the method step when the flow asks (needsPersonalNumber), and on the retry
+  // of a signing the server refused for a number (numberRequired), which keeps its signing as the target.
+  const personalNumberField = (
+    <label className="block space-y-2 text-[13px]">
+      <span className="text-muted-foreground">{t(second ? 'second_signer_personal_number_label' : 'personal_number_label')}</span>
+      <Input
+        inputMode="numeric"
+        autoComplete="off"
+        value={personalNumber}
+        onChange={(e) => setPersonalNumber(e.target.value)}
+        placeholder="ÅÅÅÅMMDD-NNNN"
+        className="w-[200px] tabular-nums"
+      />
+    </label>
   )
 
   const fail = useCallback(
@@ -329,7 +380,8 @@ export function BankIdSigningFlow({
    * waiting view without a challenge keeps the one on screen.
    */
   function merge(prev: SigningView | null, view: SigningView): SigningView {
-    return view.status === 'awaiting_signature' && !view.challenge && prev?.challenge ? { ...view, challenge: prev.challenge } : view
+    const kept = keepsAccountHolderSigns(prev, view)
+    return kept.status === 'awaiting_signature' && !kept.challenge && prev?.challenge ? { ...kept, challenge: prev.challenge } : kept
   }
 
   function applyView(view: SigningView) {
@@ -381,14 +433,20 @@ export function BankIdSigningFlow({
       const left = signingOfRefusedStart(error)
       if (left) {
         markSentToBank()
-        setSigning(left)
         if (left.status === 'created') {
+          setSigning(left)
           setStage('signing')
           toast({ title: t('signing_start_failed_title'), description: refusalSentence(error), variant: 'destructive' })
         } else {
-          setStopped(refusalSentence(error))
+          stopOn(left, error)
         }
         return
+      }
+      // Asked for a number it did not ask for: back to the step with the field,
+      // the signing kept, so a retry of a BankID that ended unsigned stays one.
+      if (refusalAsksForNumber(code)) {
+        setNumberRequired(true)
+        setStage('method')
       }
       const overCap = allowanceRefusalOf(error)
       if (overCap) setAllowance(overCap)
@@ -418,11 +476,15 @@ export function BankIdSigningFlow({
     onSentToBank?.()
   }
 
-  /** A refused start in words: the bank's own refusal code as a sentence when we know it, else the server's. */
   function refusalSentence(error: unknown): string {
-    const body = error instanceof PaymentsClientError ? error.body : null
-    const details = (body as { error?: { details?: { provider_code?: string } } } | null)?.error?.details
-    return providerCodeText(t, details?.provider_code) ?? getErrorMessage(body, { locale })
+    return refusedStartText(t, error, locale)
+  }
+
+  /** No start reaches the payments of this signing any more: what the refusal says stands in place of the buttons. */
+  function stopOn(left: SigningView, error: unknown) {
+    setSigning(left)
+    setStopped(refusalSentence(error))
+    setStage('stopped')
   }
 
   async function restart(chosen: SigningMethod) {
@@ -438,8 +500,13 @@ export function BankIdSigningFlow({
       adoptMethod(chosen, view)
       applyView(view)
     } catch (error) {
+      // Asked for a number it did not ask for: the field shows on this retry, which keeps its signing.
+      if (refusalAsksForNumber(error instanceof PaymentsClientError ? error.code : null)) setNumberRequired(true)
       const overCap = allowanceRefusalOf(error)
+      // The bank takes no more BankID on the payments: the same start would only be refused again.
+      const left = signingOfRefusedStart(error)
       if (overCap) setAllowance(overCap)
+      else if (left && left.status !== 'created') stopOn(left, error)
       else fail(t('signing_start_failed_title'), error)
     } finally {
       setBusy(false)
@@ -536,9 +603,13 @@ export function BankIdSigningFlow({
           return
         }
         if (view.status !== 'awaiting_signature') return
-      } catch {
+      } catch (error) {
         // A missed poll (network, a 5xx) is retried on the next tick; an abort ends here.
         if (stopped) return
+        if (client.pollEnds?.(error)) {
+          setPollEndedFor(batchId)
+          return
+        }
       }
       timer = setTimeout(tick, POLL_MS)
     }
@@ -637,7 +708,7 @@ export function BankIdSigningFlow({
     )
   }
 
-  if (stage === 'method' && stopped) {
+  if (stage === 'stopped') {
     return (
       <div className="space-y-4">
         {bankLine}
@@ -657,19 +728,8 @@ export function BankIdSigningFlow({
           {t('sign_summary', { count: orders.length, total: formatCurrency(total, currency) })}
           {!isKronorCurrency(currency) && <> {t('sign_abroad_note')}</>}
         </p>
-        {needsPersonalNumber && (
-          <label className="block space-y-2 text-[13px]">
-            <span className="text-muted-foreground">{t(second ? 'second_signer_personal_number_label' : 'personal_number_label')}</span>
-            <Input
-              inputMode="numeric"
-              autoComplete="off"
-              value={personalNumber}
-              onChange={(e) => setPersonalNumber(e.target.value)}
-              placeholder="ÅÅÅÅMMDD-NNNN"
-              className="w-[200px] tabular-nums"
-            />
-          </label>
-        )}
+        {needsPersonalNumber && ownerMustSign && !second && <p className="text-[13px] leading-relaxed">{t('signing_account_holder_signs')}</p>}
+        {needsPersonalNumber && personalNumberField}
         {psuAuthoriserField}
         {second && canSendLink && (
           <p className="text-xs text-muted-foreground">
@@ -689,7 +749,7 @@ export function BankIdSigningFlow({
           </AttnLine>
         )}
         {refusal === 'redirect' && <AttnLine>{t('signing_redirect_unsupported')}</AttnLine>}
-        <BankPaymentsAllowanceLine usage={usage} count={orders.length} refusal={allowance} canRequest={Boolean(client.usage)} onIncluded={raiseIncluded} />
+        <BankPaymentsAllowanceLine usage={usage} count={orders.length} refusal={allowance} canRequest={Boolean(client.usage)} onIncluded={raiseIncluded} onOpened={chargeOpened} />
         <DialogFooter>
           {closeButton}
           <Button variant="outline" onClick={() => begin(other)} loading={busy && method === other} disabled={disabled}>
@@ -699,6 +759,16 @@ export function BankIdSigningFlow({
             {methodLabel(leading)}
           </Button>
         </DialogFooter>
+      </div>
+    )
+  }
+
+  if (stage === 'signing' && signing?.status === 'awaiting_signature' && pollEndedFor === signing.batch_id) {
+    // The QR on screen no longer renews, so it is taken away.
+    return (
+      <div className="space-y-4 text-center">
+        <AttnLine className="text-center">{t('signing_poll_ended')}</AttnLine>
+        <DialogFooter>{closeButton}</DialogFooter>
       </div>
     )
   }
@@ -731,6 +801,7 @@ export function BankIdSigningFlow({
     return (
       <div className="space-y-4 text-center">
         {waiting && bankLine}
+        {saysAccountHolderSigns(signing, second !== null) && <p className="text-[13px] leading-relaxed">{t('signing_account_holder_signs')}</p>}
         {waiting && redirect && (
           <div className="space-y-3">
             <BankIdMark className="mx-auto" size={24} />
@@ -780,11 +851,17 @@ export function BankIdSigningFlow({
         {!waiting && (failure || signing.status === 'created') && (
           <div className="space-y-3">
             {allowance ? (
-              <BankPaymentsAllowanceLine usage={usage} count={signing.orders.length} refusal={allowance} canRequest={Boolean(client.usage)} onIncluded={raiseIncluded} />
+              <BankPaymentsAllowanceLine usage={usage} count={signing.orders.length} refusal={allowance} canRequest={Boolean(client.usage)} onIncluded={raiseIncluded} onOpened={chargeOpened} />
             ) : (
               <AttnLine>
                 {permanent && failure ? (providerCodeText(t, failure) ?? t('signing_failed_permanent', { code: failure })) : (providerCodeText(t, failure) ?? t('signing_failed'))}
               </AttnLine>
+            )}
+            {signableAgain && numberRequired && (
+              <div className="space-y-2 text-left">
+                {ownerMustSign && !second && <p className="text-[13px] leading-relaxed">{t('signing_account_holder_signs')}</p>}
+                {personalNumberField}
+              </div>
             )}
             {signableAgain && psuAuthoriserField && <div className="text-left">{psuAuthoriserField}</div>}
             {signableAgain && redirect && (

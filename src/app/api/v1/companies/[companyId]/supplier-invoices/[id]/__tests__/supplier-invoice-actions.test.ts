@@ -283,6 +283,28 @@ describe('DELETE /api/v1/companies/:companyId/supplier-invoices/:id', () => {
     expect(client.calls.some((c) => c.method === 'delete')).toBe(false)
   })
 
+  it.each([
+    ['a stornoed year-end carry', { kontantmetod_cutoff_entries: { data: { journal_entry_id: JE_ID } } }, { reason: 'kontantmetod_carry', journalEntryId: JE_ID }],
+    ['a reversed set-off', { counterparty_setoffs: { data: { id: 'setoff-1' } } }, { reason: 'setoff', setoffId: 'setoff-1' }],
+  ])('refuses an invoice with %s (400) and keeps its unsent drafts', async (_label, refuser, details) => {
+    // Their keys refuse the invoice delete, which used to come after the
+    // drafts were already deleted.
+    const client = makeClient({
+      company_members: OWNER,
+      supplier_invoices: { data: invoice() },
+      payment_orders: { data: [{ id: 'po-1', status: 'draft', submitted_at: null, provider_payment_id: null, batch_id: null }] },
+      ...refuser,
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await del()
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('SI_DELETE_HAS_BOOKING')
+    expect(body.error.details).toEqual(details)
+    expect(wrote(client)).toBe(false)
+    expect(client.calls.some((c) => c.method === 'delete')).toBe(false)
+  })
+
   it('a dry run of an invoice with match history answers the same refusal', async () => {
     const client = makeClient({
       company_members: OWNER,
@@ -624,15 +646,16 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/change-supplie
     expect((await res.json()).error.code).toBe('SI_NOT_FOUND')
   })
 
-  it('moves an unbooked invoice to the right supplier, guarded on what it read, and books nothing', async () => {
+  it('moves an unbooked invoice to the right supplier in one database call, holding what it read, and books nothing', async () => {
     const client = makeClient({
       company_members: OWNER,
-      supplier_invoices: [{ data: unpaid() }, { data: [] }, { data: [{ id: SI_ID }] }],
+      supplier_invoices: [{ data: unpaid() }, { data: [] }],
       suppliers: [supplier(WRONG, 'Fel AB'), supplier(RIGHT, 'Rätt AB')],
       supplier_invoice_payments: { data: [] },
       supplier_invoice_attestations: { data: [] },
       supplier_payment_batch_items: { data: [] },
       payment_orders: { data: [] },
+      rpc: { data: { ok: true, corrected_journal_entry_id: null }, error: null },
     })
     mockServiceClient.mockReturnValue(client)
     const res = await post({ supplier_id: RIGHT })
@@ -644,9 +667,19 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/change-supplie
       changed: true,
       corrected_journal_entry_id: null,
     })
-    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'update', args: [{ supplier_id: RIGHT }] })
-    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'eq', args: ['supplier_id', WRONG] })
-    expect(client.calls.some((c) => c.method === 'rpc' && !isIdempotencyClaim(c))).toBe(false)
+    expect(client.rpc).toHaveBeenCalledWith(
+      'change_supplier_invoice_supplier',
+      expect.objectContaining({
+        p_company_id: COMPANY_ID,
+        p_supplier_invoice_id: SI_ID,
+        p_user_id: 'user-1',
+        p_from_supplier_id: WRONG,
+        p_to_supplier_id: RIGHT,
+        p_new_description: null,
+      }),
+    )
+    // The move is the function's: no write of the invoice from here.
+    expect(client.calls.some((c) => c.table === 'supplier_invoices' && WRITES.has(c.method))).toBe(false)
   })
 
   it('refuses an attested invoice (409 SI_CHANGE_SUPPLIER_ATTESTED) and writes nothing', async () => {

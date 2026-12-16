@@ -30,9 +30,23 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { fiscalYearStartMonthFor } from '@/lib/company/fiscal-year'
 import { eventBus } from '@/lib/events'
-import { buildMappingResultFromCategory } from '@/lib/bookkeeping/category-mapping'
+import { buildMappingResultFromCategory, getCategoryAccountMapping } from '@/lib/bookkeeping/category-mapping'
 import { applyAccountOverride } from '@/lib/bookkeeping/account-override'
 import { applyVatAmountOverride } from '@/lib/bookkeeping/vat-amount-override'
+import { modelReadingOf, type DocumentReadingRow } from '@/lib/documents/model-reading'
+import { isAgentReading } from '@/lib/documents/reading/resolve'
+import {
+  applyRepresentationVat,
+  editedReadingReceipt,
+  representationNotApplicable,
+  representationReceiptVat,
+  type RepresentationReceiptVat,
+  type RepresentationVatApplied,
+  type RepresentationVatBreakdownEntry,
+  type RepresentationVatRefusal,
+} from './representation-vat-override'
+import { vatTreatmentForRegistration } from '@/lib/bookkeeping/vat-registration'
+import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import {
   getTemplateById,
   buildMappingResultFromTemplate,
@@ -47,7 +61,8 @@ import { chartVatTreatmentsLoader, type ChartVatTreatmentsLoader } from '@/lib/b
 import { applySettlementAccount, saveUserMappingRule } from '@/lib/bookkeeping/mapping-engine'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import { coveredDayMessage, coveredFeedRows } from '@/lib/bookkeeping/feed-row-coverage'
-import { learnableBankPair } from '@/lib/bookkeeping/bank-leg'
+import { BANK_LEG_PLACEHOLDER, learnableBankPair } from '@/lib/bookkeeping/bank-leg'
+import { isClearingAccount } from '@/lib/bookkeeping/invoice-clearing'
 import { loadCardLedgers, needsCardLedgers } from '@/lib/cash-accounts/load-card-ledgers'
 import { guardCounterLegs, type CurrencyCounterLeg } from '@/lib/cash-accounts/service'
 import { buildTransactionEntryLines, createTransactionJournalEntry } from '@/lib/bookkeeping/transaction-entries'
@@ -58,10 +73,10 @@ import { duplicateCheck, passed, warned, type DecisionCheck, type DuplicateVerdi
 import { reviewReason } from './direct-booking'
 import { reverseOrphanedJournalEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
-import { insertFiscalYearAfter } from '@/lib/core/bookkeeping/period-service'
-import { missingFiscalYears, scheduledFiscalYear } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { ensureFiscalPeriod } from '@/lib/bookkeeping/next-fiscal-year'
 import {
   upsertCounterpartyTemplate,
+  paysLearnedInvoices,
   buildMappingResultFromCounterpartyTemplate,
   loadCounterpartyTemplateMatch,
   momsKindOfTemplate,
@@ -92,6 +107,7 @@ import {
   type BookingTarget,
 } from '@/lib/transactions/booking-duplicate-detection'
 import { runBookingDuplicateGuard, runSkattekontoTaxGuard } from '@/lib/transactions/booking-duplicate-guard'
+import { bookingTargetOf } from '@/lib/transactions/booking-target'
 import {
   isSkattekontoTaxDouble,
   skattekontoTaxDoubleAgentMessage,
@@ -99,6 +115,8 @@ import {
 } from '@/lib/transactions/skattekonto-tax-double'
 import { assertTransactionBookable } from '@/lib/transactions/is-booked'
 import { OPEN_INVOICES } from '@/lib/composition/open-invoices'
+import type { ClearingRef } from '@/lib/transactions/clearing-proposals'
+import { clearingBookingFor, releaseClearingAfterOrphan, settleClearing } from '@/lib/transactions/clearing-booking-steps'
 import { invoiceMatchSide } from '@/lib/transactions/invoice-match-side'
 import { propagateUnderlagForBookedTransaction } from '@/lib/transactions/inbox-underlag'
 import { linkOtherAccountRows } from '@/lib/reconciliation/voucher-bank-link'
@@ -109,6 +127,7 @@ import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { getStructuredError } from '@/lib/errors/get-structured-error'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { startedAhead } from '@/lib/concurrency'
 import type {
   CreateJournalEntryLineInput,
   EntityType,
@@ -125,7 +144,7 @@ import {
   reverseChargeKindRuta,
   type ReverseChargeKind,
 } from '@/lib/bookkeeping/vat-entries'
-import { linkBasisColumns } from '@/lib/links/stamp'
+import { linkBasisColumns, linkBasisColumnsFor, type LinkBasisInput } from '@/lib/links/stamp'
 import {
   confirmedAbroadRegion,
   isReverseChargeGoods,
@@ -166,8 +185,20 @@ export interface CategorizeInput {
    * at the dashboard, whose review shows the box.
    */
   reverse_charge_kind?: ReverseChargeKind
-  /** The underlag's actual VAT when it differs from rate × belopp (e.g. dricks). */
+  /**
+   * The underlag's actual VAT when it differs from rate × belopp (e.g. dricks).
+   * Beside representation_participants: the deductible VAT claimed, at most
+   * the rule's figure.
+   */
   vat_amount?: number
+  /**
+   * The agent doors: everyone who ate at a representation meal, the host
+   * and colleagues included. The VAT line is then held to the deductible part
+   * (lib/transactions/representation-vat-override.ts); absent, nothing changes.
+   */
+  representation_participants?: number
+  /** The receipt's Swedish VAT per rate, for the rule beside representation_participants. */
+  representation_vat_breakdown?: RepresentationVatBreakdownEntry[]
   /** Business-side account replacing the category's (applyAccountOverride). */
   account_override?: string
   /** Bag for the business lines of the verifikat; wins over a learned template bag. */
@@ -203,10 +234,23 @@ export interface CategorizeInput {
   confirm_foreign_seller_vat?: boolean
   /** Audit text appended to the verifikat description (agent and bulk doors). */
   notes?: string
+  /**
+   * A clearing proposal's record (a payment provider's payout): the
+   * proposer states every line beside the bank leg, and the record is
+   * claimed and settled with the booking (ClearingBooking).
+   */
+  clearing_ref?: ClearingRef
 }
 
 export interface CategorizeOptions {
   dryRun?: boolean
+  /**
+   * This dry run is staged for a person to approve: an account_override on a
+   * standard BAS account the chart lacks is then previewed, since the
+   * approval adds it (lib/bookkeeping/accounts-on-approval.ts), instead of
+   * refused. Read on a dry run only.
+   */
+  forApproval?: boolean
   /**
    * A row whose pointer names a posted verifikat. The dashboard and v1 doors
    * update its is_business / category flags and leave the verifikat alone
@@ -251,6 +295,21 @@ export interface CategorizeOptions {
    * (accounted#130 step 2).
    */
   withoutReview?: boolean
+  /**
+   * The document the approval pins on the row before it books (the agent
+   * door's document_id): read as the row's own document, so the preview's
+   * underlag and the reverse-charge checks are the ones the approval meets.
+   */
+  pinDocumentId?: string
+  /**
+   * No person books this row: the service does, from a decision a person made
+   * elsewhere (a manual payment's counter account, lib/payments/orders/
+   * manual-booking.ts). The row and the verifikat carry this basis instead of
+   * user_created, and nothing is recorded as a suggestion decision or learnt
+   * as a mapping rule or counterparty template: nobody chose the kontering
+   * for this counterparty's next row.
+   */
+  unattended?: LinkBasisInput
   log?: Logger
 }
 
@@ -294,6 +353,10 @@ export interface CategorizePreview {
    * account's own row is linked to the verifikat (guardCounterLegs).
    */
   currency_counter_legs?: CurrencyCounterLeg[]
+  /** How the VAT line of a representation meal was held to the rule (representation_participants). */
+  representation?: RepresentationVatApplied
+  /** Standard BAS accounts the chart lacks, which the approval adds (forApproval only). */
+  accounts_added_on_approval?: string[]
 }
 
 /**
@@ -411,83 +474,6 @@ export function buildDuplicateBookingClaim(
         `transaktionen är i ${transactionCurrency} utan växelkurs, så vi kan inte avgöra om det är samma affärshändelse`
 }
 
-// ── Helper: ensure a fiscal period covers the date ──────────────────
-//
-// Moved here from lib/pending-operations/commit.ts so the core is
-// self-contained; commit.ts now imports it from this module.
-
-/**
- * More years than this between a date and the last recorded year is a
- * mistyped date, not bookkeeping left undone: BFL keeps seven.
- */
-const MAX_CHAINED_FISCAL_YEARS = 10
-
-export async function ensureFiscalPeriod(
-  supabase: SupabaseClient,
-  userId: string,
-  companyId: string,
-  date: string,
-  fiscalYearStartMonth: number = 1
-): Promise<boolean> {
-  const { data: existing } = await supabase
-    .from('fiscal_periods')
-    .select('id')
-    .eq('company_id', companyId)
-    .lte('period_start', date)
-    .gte('period_end', date)
-    .eq('is_closed', false)
-    .limit(1)
-
-  if (existing && existing.length > 0) return true
-
-  const { data: recordedRows, error: recordedError } = await supabase
-    .from('fiscal_periods')
-    .select('id, period_start, period_end')
-    .eq('company_id', companyId)
-    .order('period_start', { ascending: true })
-  if (recordedError) {
-    log.error('Failed to read fiscal periods:', recordedError)
-    return false
-  }
-  const recorded = (recordedRows ?? []) as { id: string; period_start: string; period_end: string }[]
-
-  // Pre-FY guard (issue #1825): a date before the company's first fiscal
-  // period must NEVER mint a calendar-year rakenskapsar (a pre-registration
-  // year would be legally wrong). Return true and let the pre-FY clamp in
-  // createTransactionJournalEntry book the event on the first fiscal year's
-  // first day.
-  if (recorded.length > 0 && date < recorded[0].period_start) return true
-
-  // A date in a recorded year means that year is closed: nothing to create,
-  // the booking meets its lock.
-  if (recorded.some((year) => year.period_start <= date && date <= year.period_end)) return true
-
-  // Recorded years decide the next one and fiscal_year_start_month only fills
-  // what nothing records. A hole wider than a year fills from its left edge,
-  // up to the date: the rest of it stays as it was.
-  const years =
-    recorded.length > 0
-      ? missingFiscalYears(date, recorded, MAX_CHAINED_FISCAL_YEARS)
-      : [scheduledFiscalYear(date, fiscalYearStartMonth)]
-  if (years.length === 0) {
-    log.warn('Date too far past the last fiscal period to chain to', { companyId, date })
-    return false
-  }
-
-  let previousId = [...recorded].reverse().find((year) => year.period_end < years[0].start)?.id ?? null
-  try {
-    for (const year of years) {
-      previousId = (await insertFiscalYearAfter(supabase, companyId, userId, previousId, year)).id
-    }
-  } catch (error) {
-    // A concurrent booking may have created the year, and the triggers refuse
-    // what the law does: the booking then answers from what is there.
-    log.error('Failed to create fiscal period:', error)
-    return false
-  }
-  return true
-}
-
 // ── The kontering a booking decision maps to ─────────────────────────
 
 /** The company a booking decision is read in, and what it decides before any mapping. */
@@ -553,6 +539,8 @@ export interface CategorizeMappingOptions {
    * re-checks it.
    */
   preview?: boolean
+  /** See CategorizeOptions.forApproval. */
+  forApproval?: boolean
   /**
    * The box the caller stated for a reverse-charge booking: named
    * at an agent or API door (reverseChargeBoxParam), or chosen in the app
@@ -564,6 +552,12 @@ export interface CategorizeMappingOptions {
    * is the one a single row's review carries: the review names the account's box.
    */
   statedReverseChargeBox?: StatedReverseChargeBox
+  /**
+   * The receipt's VAT as read off the underlag read as a Swedish bill, for a
+   * representation head count (representationReceiptFromUnderlag). Absent,
+   * a head count deducts nothing and is refused.
+   */
+  representationReceipt?: RepresentationReceiptVat
 }
 
 /** See CategorizeMappingOptions.statedReverseChargeBox. */
@@ -725,7 +719,13 @@ export async function buildCategorizeMapping(
   context: CategorizeContext,
   options: CategorizeMappingOptions,
 ): Promise<
-  | { ok: true; mappingResult: MappingResult; settlementAccount: string; currencyCounterLegs: CurrencyCounterLeg[] }
+  | {
+      ok: true
+      mappingResult: MappingResult
+      settlementAccount: string
+      currencyCounterLegs: CurrencyCounterLeg[]
+      representation?: RepresentationVatApplied
+    }
   | CategorizeRefusal
 > {
   const isBusiness = input.is_business
@@ -735,7 +735,45 @@ export async function buildCategorizeMapping(
   // Set when a template decides the lines: which one, and the kind of moms it
   // books.
   let bookedByTemplate: { by: Record<string, string>; moms: MomsKind } | null = null
-  if (input.counterparty_template_id && isBusiness) {
+  if (input.clearing_ref) {
+    // A clearing proposal's record states every line beside the bank leg
+    // (a payout: the provider's fees and the clearing account gross); the
+    // bank leg is the row's own, as for any booking.
+    const booking = clearingBookingFor(input.clearing_ref)
+    if (!booking || !isBusiness || input.template_id || input.counterparty_template_id || input.account_override || input.vat_amount != null || input.vat_treatment != null) {
+      return refuse('VALIDATION_ERROR', {
+        field: 'clearing_ref',
+        message: 'clearing_ref names no clearing booking, or is combined with a template, an account override, a VAT treatment or amount, or a private marking.',
+      })
+    }
+    if (!(transaction.amount > 0)) {
+      return refuse('VALIDATION_ERROR', { field: 'clearing_ref', message: 'A clearing booking books money in only.' })
+    }
+    const outcome = await booking.lines(
+      supabase,
+      companyId,
+      { id: transaction.id, date: transaction.date, amount: transaction.amount, currency: transaction.currency ?? null },
+      input.clearing_ref.ref,
+      // An unknown registration counts as registered, as the VAT legs do.
+      { vatRegistered: vatRegistered !== false },
+    )
+    if (!outcome.ok) return refuse(outcome.code, outcome.details)
+    mappingResult = {
+      rule: null,
+      // The bank leg's placeholder: applySettlementAccount below books the
+      // row's own ledger, as for every booking.
+      debit_account: BANK_LEG_PLACEHOLDER,
+      credit_account: outcome.lines.find((l) => l.credit_amount > 0)?.account_number ?? BANK_LEG_PLACEHOLDER,
+      risk_level: 'NONE',
+      confidence: 1,
+      requires_review: true,
+      default_private: false,
+      vat_lines: outcome.lines.map((l) => ({ ...l })),
+      all_lines_complete: true,
+      description: outcome.description,
+    }
+    bookedByTemplate = { by: { clearing_ref: input.clearing_ref.proposer }, moms: 'none' }
+  } else if (input.counterparty_template_id && isBusiness) {
     // Learned codes the registry no longer accepts are dropped on load; an
     // explicit input.dimensions (applied below) is never filtered.
     const match = await loadCounterpartyTemplateMatch(supabase, companyId, input.counterparty_template_id)
@@ -756,11 +794,12 @@ export async function buildCategorizeMapping(
     const skattekontoAccount = await templateSkattekontoAccountFor(supabase, companyId, template)
     mappingResult = buildMappingResultFromTemplate(template, transaction, entityType, vatRegistered, skattekontoAccount)
     bookedByTemplate = { by: { template_id: template.id }, moms: momsKindOfTreatment(template.vat_treatment) }
-    if (input.vat_amount != null) {
+    if (input.vat_amount != null && input.representation_participants == null) {
       // The underlag's moms replaces the template's rate-based line; the
-      // helper refuses a treatment it cannot apply to.
+      // helper refuses a treatment it cannot apply to. Beside a head count it
+      // is the deduction claimed, held to the rule below instead.
       try {
-        mappingResult = applyVatAmountOverride(mappingResult, transaction, template.vat_treatment, input.vat_amount)
+        mappingResult = applyVatAmountOverride(mappingResult, transaction, template.vat_treatment, input.vat_amount, template.input_vat_share)
       } catch (err) {
         return refuse('TX_CATEGORIZE_INVALID_VAT_AMOUNT', {
           vat_amount: input.vat_amount,
@@ -770,6 +809,9 @@ export async function buildCategorizeMapping(
       }
     }
   } else {
+    // Beside a head count, vat_amount is the deduction claimed: the line is
+    // built at the rate and held to the rule below.
+    const builderVatAmount = input.representation_participants == null ? input.vat_amount : undefined
     try {
       mappingResult = buildMappingResultFromCategory(
         finalCategory,
@@ -777,12 +819,12 @@ export async function buildCategorizeMapping(
         isBusiness,
         entityType,
         input.vat_treatment,
-        input.vat_amount,
+        builderVatAmount,
         vatRegistered,
         input.reverse_charge_kind,
       )
     } catch (err) {
-      if (input.vat_amount == null) throw err
+      if (builderVatAmount == null) throw err
       return refuse('TX_CATEGORIZE_INVALID_VAT_AMOUNT', {
         vat_amount: input.vat_amount,
         vat_treatment: input.vat_treatment ?? null,
@@ -846,7 +888,7 @@ export async function buildCategorizeMapping(
   // The override replaces the business side of a category booking, never a
   // template's or a learned template's accounts. Re-validated at every
   // booking: the account can be deactivated between staging and approval.
-  const categoryBooking = !template && !(input.counterparty_template_id && isBusiness)
+  const categoryBooking = !template && !(input.counterparty_template_id && isBusiness) && !input.clearing_ref
   if (input.account_override && categoryBooking) {
     if (!isBusiness) {
       return refuse(
@@ -865,15 +907,55 @@ export async function buildCategorizeMapping(
         // Explicit VAT intent: a stated treatment or an underlag vat_amount.
         // Without it the override books gross (see applyAccountOverride).
         input.vat_treatment != null || input.vat_amount != null,
-        { allowUnlisted: options.preview === true },
+        { allowUnlisted: options.preview === true, forApproval: options.forApproval === true },
       )
     } catch (err) {
       const code = (err as { code?: unknown }).code
       if (typeof code !== 'string') throw err
       return refuse(code, { accountNumber: input.account_override }, {
         message: { sv: err instanceof Error ? err.message : String(err) },
+        // The agent door answers with the error itself: its English sentence
+        // and the call that makes the account bookable.
+        cause: err,
       })
     }
+  }
+
+  // A representation meal with its head count (representation_participants):
+  // the VAT line is held to the deductible part on the account the booking
+  // lands on, so after any account_override. Absent, nothing here runs.
+  let representation: RepresentationVatApplied | undefined
+  if (input.representation_participants != null) {
+    const notApplicable = !isBusiness
+      ? representationNotApplicable('private')
+      : input.clearing_ref
+        ? representationNotApplicable('clearing')
+        : input.counterparty_template_id
+          ? representationNotApplicable('counterparty_template')
+          : null
+    const capped = notApplicable ?? applyRepresentationVat({
+      mappingResult,
+      transaction,
+      // The treatment the VAT line was built at: the template's, or the
+      // category's as buildMappingResultFromCategory resolved it.
+      treatment: template
+        ? vatTreatmentForRegistration(template.vat_treatment, vatRegistered)
+        : (getCategoryAccountMapping(
+          finalCategory,
+          transaction.amount,
+          isBusiness,
+          entityType,
+          input.vat_treatment,
+          vatRegistered,
+        ).vatTreatment as VatTreatment | null),
+      participants: input.representation_participants,
+      receipt: options.representationReceipt,
+      breakdown: input.representation_vat_breakdown,
+      vatAmount: input.vat_amount,
+    })
+    if (!capped.ok) return refuse(capped.code, capped.details, { message: capped.message })
+    mappingResult = capped.mappingResult
+    representation = capped.applied
   }
 
   // A reverse-charge purchase, read on the set the builder booked and the
@@ -979,7 +1061,13 @@ export async function buildCategorizeMapping(
         },
     })
   }
-  return { ok: true, mappingResult: guarded.mappingResult, settlementAccount, currencyCounterLegs: guarded.currencyLegs }
+  return {
+    ok: true,
+    mappingResult: guarded.mappingResult,
+    settlementAccount,
+    currencyCounterLegs: guarded.currencyLegs,
+    ...(representation ? { representation } : {}),
+  }
 }
 
 // ── The service ──────────────────────────────────────────────────────
@@ -1014,6 +1102,21 @@ export function oneClickRefusal(
   return reason ? { proposal_id: proposalId ?? null, reason } : null
 }
 
+/** The milliseconds of each phase of one booking, for the one line that times it. */
+function phaseClock() {
+  const start = Date.now()
+  let last = start
+  const ms: Record<string, number> = {}
+  return {
+    lap(phase: string) {
+      const now = Date.now()
+      ms[phase] = (ms[phase] ?? 0) + now - last
+      last = now
+    },
+    done: () => ({ ms, totalMs: Date.now() - start }),
+  }
+}
+
 export async function categorizeTransaction(
   supabase: SupabaseClient,
   userId: string,
@@ -1025,6 +1128,7 @@ export async function categorizeTransaction(
   const dryRun = options.dryRun === true
   const txLog = (options.log ?? log).child({ transactionId: txId })
   const isBusiness = input.is_business
+  const clock = phaseClock()
 
   // The junction rows ride along on the same read: a row bulk-booked into a
   // samlingsverifikat or split over several verifikat (1:N, #1553) carries
@@ -1041,6 +1145,7 @@ export async function categorizeTransaction(
   const transaction = txRow as unknown as Transaction
   const refuseFor = (code: string, details?: Record<string, unknown>, extra: Pick<CategorizeRefusal, 'message' | 'cause'> = {}) =>
     refuse(code, details, { ...extra, transaction })
+  clock.lap('read')
 
   // Booked when the pointer or a bank_line link names a posted verifikat
   // (assertTransactionBookable, shared with every booking door). A stale
@@ -1069,34 +1174,264 @@ export async function categorizeTransaction(
     checks.push(passed('already_booked'))
   }
 
+  // The checks below run in the order they always have, and the first that
+  // refuses answers. Their reads need only the row, the request and the
+  // kontering, so they start together here instead of one after another
+  // (an approval waited 1.6 to 2.8 s for them in a row): each is awaited in
+  // its turn, and one a refusal before it leaves unanswered is dropped. None
+  // writes before its turn: the duplicate guards only read unless a force or
+  // allow_duplicate has them record a dismissal, and then they run in place.
+  // The booked-row gate above goes first, as it always has: a booked row is
+  // refused before anything else is read.
+  // The FX trio, the provider identity (crm#1271, crm#1312) and the bank's
+  // balance after the row, as every door passes them.
+  const target: BookingTarget = { ...bookingTargetOf(transaction), id: txId }
+  const reviewSkipped = input.review_shown === false || options.withoutReview === true
+  const bookingActor = getActor()
+  // A person's review is the only door a booking review rule lets through.
+  const matchesReviewRules = !dryRun && (reviewSkipped || (!!bookingActor && !isPersonReview(bookingActor)))
+  const guardsRecord = input.force === true || input.allow_duplicate === true
+  const duplicateGuard = () =>
+    runBookingDuplicateGuard(supabase, companyId, userId, target, input, txLog, {
+      exclude: options.exclude,
+      recordDismissal: !dryRun,
+      via: options.forceVia,
+      deferForceToSkattekonto: true,
+    })
+  const skattekontoGuard = (mappingResult: MappingResult, deferredForce: string | null) =>
+    runSkattekontoTaxGuard(
+      supabase,
+      companyId,
+      userId,
+      { ...target, counter_lines: konteringLines(transaction, mappingResult) },
+      input,
+      txLog,
+      { deferredForce, exclude: options.exclude, recordDismissal: !dryRun, via: options.forceVia },
+    )
+  const snapshotRead = !dryRun && !options.suggestionSnapshot ? startedAhead(snapshotSuggestions(supabase, companyId, [txId], [transaction])) : null
+
   // A one click is booked only when the policy lets that proposal through
   // without a review, judged here on what is on offer now, before any guard
-  // writes anything. The snapshot is the one the decision is recorded with.
+  // runs: the guards' reads start after it. The snapshot is the one the
+  // decision is recorded with.
   let suggestionSnapshot = options.suggestionSnapshot
   if (wouldBook && !dryRun && input.review_shown === false) {
-    suggestionSnapshot ??= await snapshotSuggestions(supabase, companyId, [txId])
+    suggestionSnapshot ??= await (snapshotRead ?? snapshotSuggestions(supabase, companyId, [txId], [transaction]))
     const refusal = oneClickRefusal(suggestionSnapshot, txId, input.proposal_id)
     if (refusal) return refuseFor('TX_CATEGORIZE_REVIEW_REQUIRED', refusal)
   }
 
-  const target: BookingTarget = {
-    id: txId,
-    date: transaction.date,
-    amount: transaction.amount,
-    // `amount` is denominated in `currency`; the ledger legs the guard
-    // compares it against are always SEK.
-    currency: transaction.currency ?? null,
-    amount_sek: transaction.amount_sek ?? null,
-    exchange_rate: transaction.exchange_rate ?? null,
-    cash_account_id: transaction.cash_account_id ?? null,
-    // The row's provider identity: two entries of one feed the ids tell
-    // apart are never twins (crm#1271, crm#1312).
-    external_id: transaction.external_id ?? null,
-    import_source: transaction.import_source ?? null,
-    bank_connection_id: transaction.bank_connection_id ?? null,
-    provider_transaction_id: transaction.provider_transaction_id ?? null,
-    bank_file_import_id: transaction.bank_file_import_id ?? null,
-  }
+  const duplicateRead = wouldBook && !guardsRecord ? startedAhead(duplicateGuard()) : null
+  // A preview (dry run) reads the lock in its old turn: it waits on no approval.
+  const lockRead = wouldBook && !dryRun ? startedAhead(checkPeriodLock(supabase, companyId, transaction.date)) : null
+
+  // The kontering, and the reads that judge it: the first refusal on the way,
+  // or what the checks below take in turn. Behind a guard that records a
+  // dismissal it is read after that guard, as it always was.
+  const readKontering = () => startedAhead((async () => {
+    const resolved = await resolveCategorizeContext(supabase, companyId, input)
+    if (!resolved.ok) return { ...resolved, transaction }
+    const { context } = resolved
+    const { finalCategory } = context
+    // What the caller asked for, with the reverse-charge box read off the underlag below.
+    let stated = input
+
+    // The underlag's own reading (categorizeUnderlagDocuments): shown on a
+    // preview, and the check on a reverse charge asked for on an invoice where
+    // the seller charged moms, for every document the booking anchors.
+    // Refused by default, since Swedish moms on an invoice is ordinary ingående
+    // moms. Booked when the caller states the charge is foreign VAT debited in
+    // error (crm#1765): the buyer is still liable (ML 16 kap. 9 §) on all the
+    // seller was paid, which is the bank row's amount the mapping below already
+    // takes as cost and basis, and no line deducts the seller's VAT (vat_amount
+    // is refused with reverse_charge). A document naming a Swedish seller is
+    // refused whatever is stated.
+    let underlag: CategorizeUnderlag | null = null
+    let documentSeller: SellerIdentity | null = null
+    let rcCheck: DecisionCheck | null = null
+    const underlagRow = options.pinDocumentId ? { ...transaction, document_id: options.pinDocumentId } : transaction
+    const { documents: underlagDocuments, readError: underlagReadError } = await categorizeUnderlagDocuments(supabase, companyId, underlagRow, input, dryRun)
+    // An underlag that could not be read is not one without the seller's VAT: a reverse charge waits for it, and so
+    // does a representation head count, which computes only on a bill read as Swedish.
+    if (underlagReadError && (input.vat_treatment === 'reverse_charge' || input.representation_participants != null)) {
+      return refuseFor('INTERNAL_ERROR', undefined, { cause: underlagReadError })
+    }
+    const [doc] = underlagDocuments
+    if (doc) {
+      const ex = doc.reading
+      documentSeller = ex?.supplier ?? null
+      const total = ex?.totals?.total ?? null
+      const currency = ex?.invoice?.currency ?? null
+      const rowCurrency = transaction.currency ?? 'SEK'
+      underlag = {
+        document_id: doc.id,
+        total,
+        vat_amount: ex?.totals?.vatAmount ?? null,
+        currency,
+        matches_row_amount: amountAgreesForMatch(total, currency ?? 'SEK', null, transaction.amount, rowCurrency, transaction.amount),
+      }
+    }
+    // A representation head count computes only on a receipt read as a
+    // Swedish bill, and never beyond the VAT it shows.
+    let representationReceipt: RepresentationReceiptVat | undefined
+    if (input.representation_participants != null) {
+      const read = await representationReceiptFromUnderlag(supabase, companyId, underlagDocuments)
+      if ('readError' in read) return refuseFor('INTERNAL_ERROR', undefined, { cause: read.readError })
+      if (!read.ok) return refuseFor(read.code, read.details, { message: read.message })
+      representationReceipt = read.receipt
+    }
+    if (underlag && input.vat_treatment === 'reverse_charge') {
+      // Stated foreign on at least one document: what the approver reads (a 25 % charge, a Swedish number abroad).
+      let confirmed = false
+      let couldBeSwedishVat = false
+      let addressCountry: string | null = null
+      for (const one of underlagDocuments) {
+        // The charge as the bulk door and the one click read it: the breakdown's groups, else the total's VAT.
+        const charged = sellerChargedVat(one.reading)
+        const sellerVat = sellerVatOnReverseCharge({
+          sellerVat: charged,
+          total: one.reading?.totals?.total ?? null,
+          seller: one.reading?.supplier ?? null,
+          confirmedForeign: input.confirm_foreign_seller_vat === true,
+        })
+        if (sellerVat.verdict === 'refused') {
+          const currency = one.reading?.invoice?.currency ?? null
+          return refuseFor(
+            'TX_CATEGORIZE_REVERSE_CHARGE_SELLER_VAT',
+            {
+              document_id: one.id,
+              seller_vat_amount: charged,
+              currency,
+              reason: sellerVat.reason,
+              ...(sellerVat.reason === 'not_confirmed' ? { confirm_with: FOREIGN_SELLER_VAT_FLAG } : {}),
+              ...(sellerVat.reason === 'not_confirmed' && sellerVat.addressCountry ? { address_country: sellerVat.addressCountry } : {}),
+            },
+            {
+              message: sellerVatRefusalMessage(
+                sellerVat.reason,
+                [charged, currency].filter(Boolean).join(' '),
+                sellerVat.reason === 'not_confirmed' ? sellerVat.addressCountry : null,
+              ),
+            },
+          )
+        }
+        if (sellerVat.verdict === 'confirmed') {
+          confirmed = true
+          couldBeSwedishVat ||= sellerVat.couldBeSwedishVat
+          // A Swedish VAT number beside an address abroad: the approver reads what was stated.
+          addressCountry ??= swedishVatNumberAbroad(one.reading?.supplier)
+        }
+      }
+      if (confirmed) {
+        underlag.foreign_seller_vat = { could_be_swedish_vat: couldBeSwedishVat, ...(addressCountry ? { address_country: addressCountry } : {}) }
+        rcCheck = warned('reverse_charge_seller_vat', FOREIGN_SELLER_VAT_FLAG)
+      } else {
+        rcCheck = passed('reverse_charge_seller_vat')
+      }
+    }
+
+    // The box the caller stated (named at an agent or API door, chosen in the
+    // app for a selection): checked against a cost account that reports its
+    // own (buildCategorizeMapping). One read off the underlag below is not
+    // checked, the account's own box decides.
+    const statedReverseChargeBox = input.reverse_charge_kind && (options.reverseChargeBoxParam || options.reverseChargeBoxChosen)
+      ? { kind: input.reverse_charge_kind, parameter: options.reverseChargeBoxParam ?? null }
+      : undefined
+    // A reverse charge without its box, at an agent or API door (#94): the box
+    // its underlag's seller and the category give, never ruta 21 by default.
+    // Read only for a category booking: a template states its own lines.
+    let boxUnknown: ReverseChargeBoxRefusal | null = null
+    if (
+      options.reverseChargeBoxParam &&
+      input.vat_treatment === 'reverse_charge' &&
+      !input.reverse_charge_kind &&
+      isBusiness &&
+      !context.template &&
+      !input.counterparty_template_id &&
+      finalCategory.startsWith('expense_')
+    ) {
+      // A Swedish VAT number beside an address abroad, confirmed as a seller not established here: the address's
+      // country, for a service.
+      const documentRegion =
+        purchaseSellerRegion(documentSeller) ??
+        (input.confirm_foreign_seller_vat === true ? confirmedAbroadRegion(documentSeller, finalCategory) : null)
+      // The inbox item is read only where it can change the box: for the region when the row's document names none,
+      // and for goods, which a Swedish VAT number abroad on any underlag leaves unboxed.
+      const item =
+        input.inbox_item_id && (!documentRegion || isReverseChargeGoods(finalCategory))
+          ? await inboxItemSellerById(supabase, companyId, input.inbox_item_id)
+          : null
+      if (item === 'unread') {
+        // An item that could not be read is not one that names nobody: it may show a Swedish VAT number beside an
+        // address abroad. A failure of ours to retry, not a box for the caller to name.
+        txLog.error('inbox item unreadable for the reverse-charge box', { inboxItemId: input.inbox_item_id })
+        return refuseFor('INTERNAL_ERROR')
+      }
+      // Every underlag the booking anchors (the row's document, the named item's, the items matched to the row) and the
+      // named item's own reading: goods are left unboxed when any of them shows a Swedish VAT number abroad.
+      const sellers = [...underlagDocuments.map((one) => one.reading?.supplier), item?.seller]
+      const box = reverseChargeBoxFor(documentRegion ?? item?.region ?? null, finalCategory, sellers)
+      if (box.ok) stated = { ...stated, reverse_charge_kind: box.kind }
+      else boxUnknown = box.reason
+    }
+
+    const mapped = await buildCategorizeMapping(supabase, companyId, transaction, stated, context, {
+      log: txLog,
+      loadChart: options.loadChart,
+      statedReverseChargeBox,
+      forApproval: dryRun && options.forApproval === true,
+      ...(representationReceipt ? { representationReceipt } : {}),
+    })
+    if (!mapped.ok) return { ...mapped, transaction }
+    const { mappingResult, settlementAccount } = mapped
+    const addedOnApproval: string[] = []
+    const accounts = collectMappingResultAccounts(mappingResult)
+    return {
+      ...mapped,
+      addedOnApproval,
+      context,
+      underlag,
+      rcCheck,
+      stated,
+      boxUnknown,
+      // A feed row (Stripe) on a day the ledger already holds (below). Bank rows are never read for.
+      coveredRead: wouldBook ? startedAhead(coveredFeedRows(supabase, companyId, [transaction], () => settlementAccount)) : null,
+      missingAccountsRead: startedAhead(
+        dryRun && options.forApproval
+          ? findUnresolvableAccounts(supabase, companyId, accounts, addedOnApproval)
+          : findUnresolvableAccounts(supabase, companyId, accounts),
+      ),
+      reviewRulesRead: wouldBook && matchesReviewRules
+        ? startedAhead((async () => {
+          let lines: CreateJournalEntryLineInput[] | null = null
+          try {
+            lines = buildTransactionEntryLines(transaction, mappingResult)
+          } catch {
+            // The engine refuses the same booking below, with its own code.
+          }
+          return lines ? await matchBookingOfRows(supabase, companyId, [transaction], lines) : []
+        })())
+        : null,
+      // A deferred force (a force there is) runs the guard in its place below.
+      skattekontoRead: wouldBook && !guardsRecord ? startedAhead(skattekontoGuard(mappingResult, null)) : null,
+      invoiceMatchRead: wouldBook && options.invoiceMatchIntercept !== false
+        ? startedAhead(OPEN_INVOICES.findCategorizeInterception(
+          supabase,
+          companyId,
+          {
+            transaction: transaction as Transaction & { reference?: string | null },
+            debitAccount: mappingResult.debit_account,
+            creditAccount: mappingResult.credit_account,
+            isBusiness,
+            confirmNoMatch: input.confirm_no_match,
+          },
+          txLog,
+        ))
+        : null,
+    }
+  })())
+  const konteringRead = guardsRecord ? null : readKontering()
+
 
   // Booking-time duplicate guard: refuse a second verifikat for an
   // affärshändelse the ledger already books (TRANSACTION_BOOK_POSSIBLE
@@ -1111,12 +1446,7 @@ export async function categorizeTransaction(
     if (input.allow_duplicate === true) {
       if (!dryRun) checks.push(duplicateCheck(await recordAllowedDuplicate(supabase, companyId, userId, target, options.exclude, txLog)))
     } else {
-      const verdict = await runBookingDuplicateGuard(supabase, companyId, userId, target, input, txLog, {
-        exclude: options.exclude,
-        recordDismissal: !dryRun,
-        via: options.forceVia,
-        deferForceToSkattekonto: true,
-      })
+      const verdict = await (duplicateRead ?? duplicateGuard())
       if (!verdict.ok) return refuseFor(verdict.code, verdict.details as Record<string, unknown>)
       if (verdict.deferredForce) deferredForce = verdict.deferredForce
       else checks.push(duplicateCheck(verdict.verdict))
@@ -1124,149 +1454,19 @@ export async function categorizeTransaction(
     }
   }
 
-  const resolved = await resolveCategorizeContext(supabase, companyId, input)
-  if (!resolved.ok) return { ...resolved, transaction }
-  const { context } = resolved
+  const kontering = await (konteringRead ?? readKontering())
+  if (!kontering.ok) return kontering
+  input = kontering.stated
+  const { context, underlag, boxUnknown, mappingResult, settlementAccount, currencyCounterLegs } = kontering
   const { finalCategory } = context
+  if (kontering.rcCheck) checks.push(kontering.rcCheck)
 
-  // The underlag's own reading (categorizeUnderlagDocuments): shown on a
-  // preview, and the check on a reverse charge asked for on an invoice where
-  // the seller charged moms, for every document the booking anchors.
-  // Refused by default, since Swedish moms on an invoice is ordinary ingående
-  // moms. Booked when the caller states the charge is foreign VAT debited in
-  // error (crm#1765): the buyer is still liable (ML 16 kap. 9 §) on all the
-  // seller was paid, which is the bank row's amount the mapping below already
-  // takes as cost and basis, and no line deducts the seller's VAT (vat_amount
-  // is refused with reverse_charge). A document naming a Swedish seller is
-  // refused whatever is stated.
-  let underlag: CategorizeUnderlag | null = null
-  let documentSeller: SellerIdentity | null = null
-  const { documents: underlagDocuments, readError: underlagReadError } = await categorizeUnderlagDocuments(supabase, companyId, transaction, input, dryRun)
-  // An underlag that could not be read is not one without the seller's VAT: a reverse charge waits for it.
-  if (underlagReadError && input.vat_treatment === 'reverse_charge') return refuseFor('INTERNAL_ERROR', undefined, { cause: underlagReadError })
-  const [doc] = underlagDocuments
-  if (doc) {
-    const ex = doc.reading
-    documentSeller = ex?.supplier ?? null
-    const total = ex?.totals?.total ?? null
-    const currency = ex?.invoice?.currency ?? null
-    const rowCurrency = transaction.currency ?? 'SEK'
-    underlag = {
-      document_id: doc.id,
-      total,
-      vat_amount: ex?.totals?.vatAmount ?? null,
-      currency,
-      matches_row_amount: amountAgreesForMatch(total, currency ?? 'SEK', null, transaction.amount, rowCurrency, transaction.amount),
-    }
-  }
-  if (underlag && input.vat_treatment === 'reverse_charge') {
-    // Stated foreign on at least one document: what the approver reads (a 25 % charge, a Swedish number abroad).
-    let confirmed = false
-    let couldBeSwedishVat = false
-    let addressCountry: string | null = null
-    for (const one of underlagDocuments) {
-      // The charge as the bulk door and the one click read it: the breakdown's groups, else the total's VAT.
-      const charged = sellerChargedVat(one.reading)
-      const sellerVat = sellerVatOnReverseCharge({
-        sellerVat: charged,
-        total: one.reading?.totals?.total ?? null,
-        seller: one.reading?.supplier ?? null,
-        confirmedForeign: input.confirm_foreign_seller_vat === true,
-      })
-      if (sellerVat.verdict === 'refused') {
-        const currency = one.reading?.invoice?.currency ?? null
-        return refuseFor(
-          'TX_CATEGORIZE_REVERSE_CHARGE_SELLER_VAT',
-          {
-            document_id: one.id,
-            seller_vat_amount: charged,
-            currency,
-            reason: sellerVat.reason,
-            ...(sellerVat.reason === 'not_confirmed' ? { confirm_with: FOREIGN_SELLER_VAT_FLAG } : {}),
-            ...(sellerVat.reason === 'not_confirmed' && sellerVat.addressCountry ? { address_country: sellerVat.addressCountry } : {}),
-          },
-          {
-            message: sellerVatRefusalMessage(
-              sellerVat.reason,
-              [charged, currency].filter(Boolean).join(' '),
-              sellerVat.reason === 'not_confirmed' ? sellerVat.addressCountry : null,
-            ),
-          },
-        )
-      }
-      if (sellerVat.verdict === 'confirmed') {
-        confirmed = true
-        couldBeSwedishVat ||= sellerVat.couldBeSwedishVat
-        // A Swedish VAT number beside an address abroad: the approver reads what was stated.
-        addressCountry ??= swedishVatNumberAbroad(one.reading?.supplier)
-      }
-    }
-    if (confirmed) {
-      underlag.foreign_seller_vat = { could_be_swedish_vat: couldBeSwedishVat, ...(addressCountry ? { address_country: addressCountry } : {}) }
-      checks.push(warned('reverse_charge_seller_vat', FOREIGN_SELLER_VAT_FLAG))
-    } else {
-      checks.push(passed('reverse_charge_seller_vat'))
-    }
-  }
-
-  // The box the caller stated (named at an agent or API door, chosen in the
-  // app for a selection): checked against a cost account that reports its
-  // own (buildCategorizeMapping). One read off the underlag below is not
-  // checked, the account's own box decides.
-  const statedReverseChargeBox = input.reverse_charge_kind && (options.reverseChargeBoxParam || options.reverseChargeBoxChosen)
-    ? { kind: input.reverse_charge_kind, parameter: options.reverseChargeBoxParam ?? null }
-    : undefined
-  // A reverse charge without its box, at an agent or API door (#94): the box
-  // its underlag's seller and the category give, never ruta 21 by default.
-  // Read only for a category booking: a template states its own lines.
-  let boxUnknown: ReverseChargeBoxRefusal | null = null
-  if (
-    options.reverseChargeBoxParam &&
-    input.vat_treatment === 'reverse_charge' &&
-    !input.reverse_charge_kind &&
-    isBusiness &&
-    !context.template &&
-    !input.counterparty_template_id &&
-    finalCategory.startsWith('expense_')
-  ) {
-    // A Swedish VAT number beside an address abroad, confirmed as a seller not established here: the address's
-    // country, for a service.
-    const documentRegion =
-      purchaseSellerRegion(documentSeller) ??
-      (input.confirm_foreign_seller_vat === true ? confirmedAbroadRegion(documentSeller, finalCategory) : null)
-    // The inbox item is read only where it can change the box: for the region when the row's document names none,
-    // and for goods, which a Swedish VAT number abroad on any underlag leaves unboxed.
-    const item =
-      input.inbox_item_id && (!documentRegion || isReverseChargeGoods(finalCategory))
-        ? await inboxItemSellerById(supabase, companyId, input.inbox_item_id)
-        : null
-    if (item === 'unread') {
-      // An item that could not be read is not one that names nobody: it may show a Swedish VAT number beside an
-      // address abroad. A failure of ours to retry, not a box for the caller to name.
-      txLog.error('inbox item unreadable for the reverse-charge box', { inboxItemId: input.inbox_item_id })
-      return refuseFor('INTERNAL_ERROR')
-    }
-    // Every underlag the booking anchors (the row's document, the named item's, the items matched to the row) and the
-    // named item's own reading: goods are left unboxed when any of them shows a Swedish VAT number abroad.
-    const sellers = [...underlagDocuments.map((one) => one.reading?.supplier), item?.seller]
-    const box = reverseChargeBoxFor(documentRegion ?? item?.region ?? null, finalCategory, sellers)
-    if (box.ok) input = { ...input, reverse_charge_kind: box.kind }
-    else boxUnknown = box.reason
-  }
-
-  const mapped = await buildCategorizeMapping(supabase, companyId, transaction, input, context, {
-    log: txLog,
-    loadChart: options.loadChart,
-    statedReverseChargeBox,
-  })
-  if (!mapped.ok) return { ...mapped, transaction }
-  const { mappingResult, settlementAccount, currencyCounterLegs } = mapped
   // A feed row (Stripe) on a day a samlingsverifikat or the migrated ledger
   // already holds is the same money a second time (accounted#101): link it to
   // that verifikat or ignore it. Bank rows are never read for. The refusal
   // names the day and what holds it (crm#1901).
-  if (wouldBook) {
-    const covered = await coveredFeedRows(supabase, companyId, [transaction], () => settlementAccount)
+  if (kontering.coveredRead) {
+    const covered = await kontering.coveredRead
     if (covered.length > 0) {
       const { transaction_ids: _row, ...coverage } = covered[0]!
       return refuseFor('TX_CATEGORIZE_LEDGER_DAY_COVERED', coverage, { message: coveredDayMessage(covered, 1) })
@@ -1288,11 +1488,7 @@ export async function categorizeTransaction(
 
   // Every account the verifikat posts to must be in the chart or seedable
   // from BAS: a missing one would otherwise make the engine throw mid-flight.
-  const missingAccounts = await findUnresolvableAccounts(
-    supabase,
-    companyId,
-    collectMappingResultAccounts(mappingResult),
-  )
+  const missingAccounts = await kontering.missingAccountsRead
   if (missingAccounts.length > 0) {
     txLog.warn('mapping references inactive/unknown accounts', { missingAccounts })
     return refuseFor('ACCOUNTS_NOT_IN_CHART', { account_numbers: missingAccounts }, {
@@ -1308,16 +1504,8 @@ export async function categorizeTransaction(
   // whatever gets past. A dry run previews it: staging is how an agent
   // hands such a booking to a person.
   // Without an actor scope (a server action, a test) the database decides alone.
-  const reviewSkipped = input.review_shown === false || options.withoutReview === true
-  const bookingActor = getActor()
-  if (wouldBook && !dryRun && (reviewSkipped || (bookingActor && !isPersonReview(bookingActor)))) {
-    let lines: CreateJournalEntryLineInput[] | null = null
-    try {
-      lines = buildTransactionEntryLines(transaction, mappingResult)
-    } catch {
-      // The engine refuses the same booking below, with its own code.
-    }
-    const matched = lines ? await matchBookingOfRows(supabase, companyId, [transaction], lines) : []
+  if (kontering.reviewRulesRead) {
+    const matched = await kontering.reviewRulesRead
     if (matched.length > 0) {
       return bookingActor?.type === 'user'
         ? refuseFor('TX_CATEGORIZE_REVIEW_REQUIRED', { proposal_id: input.proposal_id ?? null, reason: 'booking_blocked', matched_rules: matched })
@@ -1330,15 +1518,7 @@ export async function categorizeTransaction(
   // month. It judges the kontering, so it runs here; a force already bound
   // to a bank-line candidate covers the booking.
   if (wouldBook && !forcedOverBankCandidate) {
-    const tax = await runSkattekontoTaxGuard(
-      supabase,
-      companyId,
-      userId,
-      { ...target, counter_lines: konteringLines(transaction, mappingResult) },
-      input,
-      txLog,
-      { deferredForce, exclude: options.exclude, recordDismissal: !dryRun, via: options.forceVia },
-    )
+    const tax = await (kontering.skattekontoRead ?? skattekontoGuard(mappingResult, deferredForce))
     if (!tax.ok) return refuseFor(tax.code, tax.details as Record<string, unknown>)
     if (tax.verdict) {
       // One duplicate check per booking: this verdict replaces the bank-line
@@ -1352,19 +1532,8 @@ export async function categorizeTransaction(
   // Invoice-match intercept: a plain 244x / 151x categorization an open
   // supplier / customer invoice covers is refused with the candidates, so the
   // payment is matched instead of booked twice; confirm_no_match keeps it.
-  if (wouldBook && options.invoiceMatchIntercept !== false) {
-    const invoiceSuggestion = await OPEN_INVOICES.findCategorizeInterception(
-      supabase,
-      companyId,
-      {
-        transaction: transaction as Transaction & { reference?: string | null },
-        debitAccount: mappingResult.debit_account,
-        creditAccount: mappingResult.credit_account,
-        isBusiness,
-        confirmNoMatch: input.confirm_no_match,
-      },
-      txLog,
-    )
+  if (kontering.invoiceMatchRead) {
+    const invoiceSuggestion = await kontering.invoiceMatchRead
     if (invoiceSuggestion) {
       return refuseFor(invoiceSuggestion.code, invoiceSuggestion.details as Record<string, unknown>)
     }
@@ -1382,7 +1551,7 @@ export async function categorizeTransaction(
     // Issue #1661: a private marking books eget uttag/insättning, so a locked
     // period refuses it like any verifikat; its code names the ignore path,
     // since the row is usually no affärshändelse at all.
-    const periodLock = await checkPeriodLock(supabase, companyId, transaction.date)
+    const periodLock = await (lockRead ?? checkPeriodLock(supabase, companyId, transaction.date))
     if (periodLock.locked) {
       return refuseFor(isBusiness ? 'PERIOD_LOCKED' : 'TX_CATEGORIZE_PRIVATE_PERIOD_LOCKED', {
         transaction_date: transaction.date,
@@ -1427,12 +1596,39 @@ export async function categorizeTransaction(
         transaction,
         ...(input.reverse_charge_kind ? { reverse_charge_kind: input.reverse_charge_kind } : {}),
         ...(currencyCounterLegs.length > 0 ? { currency_counter_legs: currencyCounterLegs } : {}),
+        ...(kontering.representation ? { representation: kontering.representation } : {}),
+        ...(kontering.addedOnApproval.length > 0 ? { accounts_added_on_approval: kontering.addedOnApproval } : {}),
       },
     }
   }
 
+  clock.lap('checks')
   // What was on offer, taken before the booking and its learning.
-  suggestionSnapshot ??= await snapshotSuggestions(supabase, companyId, [txId])
+  suggestionSnapshot ??= await (snapshotRead ?? snapshotSuggestions(supabase, companyId, [txId], [transaction]))
+  clock.lap('snapshot')
+  // A clearing proposal's record is claimed for this row before its
+  // verifikat is written, so two rows cannot both book one payout; a booking
+  // that writes no verifikat lets go of it below.
+  const clearingBooking = clearingBookingFor(input.clearing_ref)
+  if (clearingBooking && input.clearing_ref) {
+    // A claim that cannot read its record has written nothing: a refusal,
+    // like every other failure before the verifikat.
+    let claimed: boolean
+    try {
+      claimed = await clearingBooking.claim(supabase, companyId, input.clearing_ref.ref, txId)
+    } catch (err) {
+      txLog.warn('clearing claim failed', { error: err instanceof Error ? err.message : String(err) })
+      return refuseFor('INTERNAL_ERROR', undefined, { cause: err })
+    }
+    if (!claimed) return refuseFor('CLEARING_RECORD_TAKEN', { clearing_ref: input.clearing_ref })
+  }
+  const releaseClearing = async () => {
+    if (clearingBooking && input.clearing_ref) {
+      await clearingBooking.release(supabase, companyId, input.clearing_ref.ref, txId).catch((err: unknown) =>
+        txLog.warn('failed to release the clearing record (it stays claimed)', { error: err instanceof Error ? err.message : String(err) }),
+      )
+    }
+  }
   let bookedEntry: JournalEntry | null
   // A booking the person did not review is never stamped as reviewed.
   const asBooked = <T>(fn: () => Promise<T>): Promise<T> =>
@@ -1449,7 +1645,7 @@ export async function categorizeTransaction(
         source: input.counterparty_template_id && isBusiness ? 'counterpartyTemplate' : context.template ? 'bookingTemplate' : 'category',
         vatTreatment: input.vat_treatment ?? context.template?.vat_treatment ?? null,
         // The basis the row is stamped with below, resolved in the same scope.
-        linkBasis: linkBasisColumns('user_created'),
+        linkBasis: options.unattended ? linkBasisColumnsFor(options.unattended) : linkBasisColumns('user_created'),
         inboxItemId: input.inbox_item_id ?? null,
         proposalId: input.proposal_id ?? null,
         templateId: context.template?.id ?? null,
@@ -1457,6 +1653,7 @@ export async function categorizeTransaction(
       },
     }))
   } catch (err) {
+    await releaseClearing()
     // An account deactivated between the check above and the engine call.
     if (err instanceof AccountsNotInChartError) {
       return refuseFor('ACCOUNTS_NOT_IN_CHART', { account_numbers: err.accountNumbers }, {
@@ -1505,6 +1702,7 @@ export async function categorizeTransaction(
   // räkenskapsår there at all, or a closed one. checkPeriodLock tells the two
   // apart for an honest code.
   if (!bookedEntry) {
+    await releaseClearing()
     const verdict = await checkPeriodLock(supabase, companyId, transaction.date)
     if (verdict.locked) {
       return refuseFor(isBusiness ? 'PERIOD_LOCKED' : 'TX_CATEGORIZE_PRIVATE_PERIOD_LOCKED', {
@@ -1516,8 +1714,12 @@ export async function categorizeTransaction(
     }
     return refuseFor('NO_OPEN_PERIOD_FOR_DATE', { transaction_date: transaction.date, reason: 'no_fiscal_period' })
   }
+  clock.lap('book')
 
-  await recordDecisions(supabase, suggestionSnapshot, [{
+  // An unattended booking is nobody's decision on a suggestion. The record is
+  // written beside the link below and is in place, whatever the link does,
+  // before the booking answers.
+  const decisionRecorded = options.unattended ? null : startedAhead(recordDecisions(supabase, suggestionSnapshot, [{
     transactionId: txId,
     actedOn: input.proposal_id ?? null,
     // Only the dashboard says; every other door leaves review_shown null.
@@ -1532,7 +1734,7 @@ export async function categorizeTransaction(
       vatTreatment: input.vat_treatment ?? null,
     }),
     checks,
-  }], userId)
+  }], userId))
 
   // Compare-and-set on the pointer as read: a concurrent booking of the same
   // row must not be overwritten. A stale pointer at a reversed verifikat is
@@ -1546,8 +1748,9 @@ export async function categorizeTransaction(
         is_ignored: false,
         journal_entry_id: bookedEntry.id,
         // The verifikat was booked from this bank line. The request scope says
-        // who: a person, an approval of an agent's proposal, or a client.
-        ...linkBasisColumns('user_created'),
+        // who: a person, an approval of an agent's proposal, or a client; an
+        // unattended booking says it itself.
+        ...(options.unattended ? linkBasisColumnsFor(options.unattended) : linkBasisColumns('user_created')),
       })
       .eq('id', txId)
       .eq('company_id', companyId)
@@ -1566,8 +1769,13 @@ export async function categorizeTransaction(
     linkTransaction,
     (outcome) => isCashAccountBusy(outcome.error),
   )
+  await decisionRecorded
+  clock.lap('link')
   if (updateError || !updated || updated.length === 0) {
     await reverseOrphanedJournalEntry(supabase, companyId, userId, bookedEntry.id, ORPHAN_REVERSAL_NOTE)
+    if (clearingBooking && input.clearing_ref) {
+      await releaseClearingAfterOrphan(supabase, companyId, clearingBooking, input.clearing_ref, txId, bookedEntry.id, txLog)
+    }
     if (updateError) {
       // Still busy after the retries: the retryable 409 the person can act
       // on ("vänta en stund och försök igen"), not a failure of ours.
@@ -1586,41 +1794,66 @@ export async function categorizeTransaction(
   }
   const updatedTransaction = updated[0] as Transaction
 
-  // The inbox item the booking started from joins the row's matched items, so
-  // the propagation below anchors its underlag and stamps it booked. An item
-  // another verifikat or a supplier invoice already consumed is left alone.
-  if (input.inbox_item_id) {
-    const { error: matchError } = await supabase
-      .from('invoice_inbox_items')
-      .update({ matched_transaction_id: txId })
-      .eq('id', input.inbox_item_id)
-      .eq('company_id', companyId)
-      .is('created_journal_entry_id', null)
-      .is('created_supplier_invoice_id', null)
-    if (matchError) txLog.warn('failed to match the inbox item to the booked row (non-critical)', matchError)
-  }
+  // The verifikat's underlag and the open rows on its other bank-fed accounts
+  // are different rows: the two run side by side.
+  await Promise.all([
+    (async () => {
+      // The inbox item the booking started from joins the row's matched items, so
+      // the propagation below anchors its underlag and stamps it booked. An item
+      // another verifikat or a supplier invoice already consumed is left alone.
+      if (input.inbox_item_id) {
+        const { error: matchError } = await supabase
+          .from('invoice_inbox_items')
+          .update({ matched_transaction_id: txId })
+          .eq('id', input.inbox_item_id)
+          .eq('company_id', companyId)
+          .is('created_journal_entry_id', null)
+          .is('created_supplier_invoice_id', null)
+        if (matchError) txLog.warn('failed to match the inbox item to the booked row (non-critical)', matchError)
+      }
 
-  // Anchor the row's pinned document and the matched inbox items' underlag on
-  // the new verifikat (BFL 7 kap). Best-effort by contract: the verifikat is
-  // posted, and re-running the step repairs a failed link.
-  await propagateUnderlagForBookedTransaction(supabase, companyId, txId, bookedEntry.id)
+      // Anchor the row's pinned document and the matched inbox items' underlag on
+      // the new verifikat (BFL 7 kap). Best-effort by contract: the verifikat is
+      // posted, and re-running the step repairs a failed link.
+      await propagateUnderlagForBookedTransaction(supabase, companyId, txId, bookedEntry.id)
 
-  // A counter line on another bank-fed account (a transfer to the savings
-  // account, a card bill) meets that account's open row, so the transfer's
-  // other row is not left to be booked a second time. Best-effort.
-  await linkOtherAccountRows(
-    supabase,
-    companyId,
-    userId,
-    { journalEntryId: bookedEntry.id, entryDate: bookedEntry.entry_date, lines: bookedEntry.lines ?? [] },
-    [settlementAccount],
-    txLog,
-  )
+      // The clearing record (a payout) now points at its verifikat, which also
+      // gets the record's underlag. Never fails the booking: the verifikat stands.
+      if (clearingBooking && input.clearing_ref) {
+        await settleClearing(supabase, companyId, userId, clearingBooking, input.clearing_ref, txId, bookedEntry.id, txLog)
+      }
+    })(),
+    // A counter line on another bank-fed account (a transfer to the savings
+    // account, a card bill) meets that account's open row, so the transfer's
+    // other row is not left to be booked a second time. Best-effort.
+    linkOtherAccountRows(
+      supabase,
+      companyId,
+      userId,
+      { journalEntryId: bookedEntry.id, entryDate: bookedEntry.entry_date, lines: bookedEntry.lines ?? [] },
+      [settlementAccount],
+      txLog,
+    ),
+  ])
+  clock.lap('underlag')
 
   // Learning runs only after the booking won its write, so it never learns
   // from a booking that did not happen. direction_mismatch = a mirrored
   // refund/repayment booking; learning it would store backwards accounts.
-  if (isBusiness && transaction.merchant_name && !mappingResult.direction_mismatch) {
+  // A clearing booking teaches nothing: its lines are one payout's, never a
+  // counterparty's habit.
+  // An unattended booking teaches nothing either: nobody chose its kontering
+  // for the counterparty's next row. Nor does the payment of invoices the
+  // counterpart was learned from (paysLearnedInvoices).
+  // It is learned before the answer: an undo (unlearnOnReversal) can only
+  // follow the answer, so it always finds what this booking taught, and a
+  // slow learning holds this request alone, never the company's next booking.
+  const counterAccount = transaction.amount < 0 ? mappingResult.debit_account : mappingResult.credit_account
+  const teaches =
+    !clearingBooking &&
+    !options.unattended &&
+    !(isClearingAccount(counterAccount) && (await paysLearnedInvoices(supabase, companyId, transaction, counterAccount)))
+  if (isBusiness && transaction.merchant_name && !mappingResult.direction_mismatch && teaches) {
     try {
       // A card row teaches the 1930 placeholder, never its card ledger, so the
       // rule replays on a bank row too (bank-leg.ts learnableBankPair).
@@ -1639,16 +1872,19 @@ export async function categorizeTransaction(
       txLog.warn('failed to save mapping rule (non-critical)', err as Error)
     }
   }
-  try {
-    // Booked on a counterpart template: a text it does not carry yet becomes
-    // its alias instead of a second template (accounted#36).
-    await upsertCounterpartyTemplate(supabase, companyId, transaction, mappingResult, 'user_approved', {
-      bookedOnTemplateId: isBusiness ? input.counterparty_template_id : undefined,
-      vatRegistered: context.vatRegistered,
-    })
-  } catch (err) {
-    txLog.warn('failed to upsert counterparty template (non-critical)', err as Error)
+  if (teaches) {
+    try {
+      // Booked on a counterpart template: a text it does not carry yet becomes
+      // its alias instead of a second template (accounted#36).
+      await upsertCounterpartyTemplate(supabase, companyId, transaction, mappingResult, 'user_approved', {
+        bookedOnTemplateId: isBusiness ? input.counterparty_template_id : undefined,
+        vatRegistered: context.vatRegistered,
+      })
+    } catch (err) {
+      txLog.warn('failed to upsert counterparty template (non-critical)', err as Error)
+    }
   }
+  clock.lap('learn')
 
   try {
     await eventBus.emit({
@@ -1664,6 +1900,8 @@ export async function categorizeTransaction(
   } catch (err) {
     txLog.warn('transaction.categorized emit failed (non-critical)', err as Error)
   }
+  clock.lap('emit')
+  txLog.info('booking timed', { companyId, ...clock.done() })
 
   return {
     ok: true,
@@ -1867,6 +2105,10 @@ export interface CategorizeMatchedTransactionOpts {
   vatTreatment?: VatTreatment
   reverseChargeKind?: ReverseChargeKind
   vatAmount?: number
+  /** The staged representation_participants (CategorizeInput). */
+  representationParticipants?: number
+  /** The staged representation_vat_breakdown (CategorizeInput). */
+  representationVatBreakdown?: RepresentationVatBreakdownEntry[]
   notes?: string
   /** Book over a detected possible duplicate (the staged allow_duplicate). */
   allowDuplicate?: boolean
@@ -1905,6 +2147,8 @@ export function categorizeInputFromStaged(opts: CategorizeMatchedTransactionOpts
     vat_treatment: opts.vatTreatment,
     reverse_charge_kind: opts.reverseChargeKind,
     vat_amount: opts.vatAmount,
+    ...(opts.representationParticipants != null ? { representation_participants: opts.representationParticipants } : {}),
+    ...(opts.representationVatBreakdown != null ? { representation_vat_breakdown: opts.representationVatBreakdown } : {}),
     account_override: opts.accountOverride,
     dimensions: opts.dimensions,
     notes: opts.notes,
@@ -2012,6 +2256,30 @@ export async function categorizeMatchedTransaction(
     }
   }
   return coreResultFromRefusal(outcome)
+}
+
+/**
+ * The categorize executor's check before it pins a staged document_id: the
+ * booking's dry run with the options categorizeMatchedTransaction books with,
+ * the document read as the row's underlag. Null when the booking would go
+ * through; else its refusal in the executor's shape, so a booking that is
+ * refused (a row booked since staging, a duplicate, the seller's VAT on a
+ * reverse charge) pins nothing.
+ */
+export async function matchedTransactionRefusal(
+  supabase: SupabaseClient,
+  userId: string,
+  companyId: string,
+  txId: string,
+  opts: CategorizeMatchedTransactionOpts,
+  pinDocumentId: string,
+): Promise<CategorizeCoreResult | null> {
+  const outcome = await categorizeTransaction(supabase, userId, companyId, txId, categorizeInputFromStaged(opts), {
+    ...matchedTransactionOptions(opts),
+    dryRun: true,
+    pinDocumentId,
+  })
+  return outcome.ok ? null : coreResultFromRefusal(outcome)
 }
 
 /** A refusal in the executor's shape; see categorizeMatchedTransaction for the two that throw. */
@@ -2354,6 +2622,118 @@ type UnderlagReading =
   | (ChargedVatReading & { totals?: { total?: number; vatAmount?: number } | null; invoice?: { currency?: string } | null; supplier?: SellerIdentity | null })
   | null
 
+/** One underlag a booking anchors: an inbox item's also names its matched supplier card (supplierId). */
+interface UnderlagDocument {
+  id: string
+  reading: UnderlagReading
+  supplierId?: string | null
+}
+
+/** A read currency as a code: trimmed and upper case ("sek " is kronor). */
+function readCurrencyCode(currency: unknown): string {
+  return typeof currency === 'string' ? currency.trim().toUpperCase() : ''
+}
+
+/** An ISO 4217 code's shape; "kr", which DKK, NOK and ISK print too, is no code. */
+const CURRENCY_CODE_RE = /^[A-Z]{3}$/
+
+/**
+ * What a reading says about where a bill is from: kronor, from abroad (a
+ * currency code other than kronor, or a seller abroad by `region`), or
+ * unread (no currency, or one that is no code, such as "kr").
+ */
+function readingOrigin(reading: NonNullable<UnderlagReading>, region: SellerRegion | null): 'kronor' | 'foreign' | 'unread' {
+  const code = readCurrencyCode(reading.invoice?.currency)
+  const kronor = code.length > 0 && isKronorCurrency(code)
+  if ((!kronor && CURRENCY_CODE_RE.test(code)) || region === 'eu' || region === 'non_eu') return 'foreign'
+  return kronor ? 'kronor' : 'unread'
+}
+
+/**
+ * The model's own reading of a document: the copy kept when an edited
+ * reading replaced it (model_reading, while it belongs to the current
+ * extraction), else the document's own reading when a model wrote it
+ * (modelReadingOf). Null when there is none, or when what is left is an
+ * agent's reading itself.
+ */
+async function modelReadingBeside(
+  supabase: SupabaseClient,
+  companyId: string,
+  documentId: string,
+): Promise<{ ok: true; reading: NonNullable<UnderlagReading> | null } | { ok: false; readError: unknown }> {
+  const { data, error } = await supabase
+    .from('document_attachments')
+    .select('id, extracted_data, extracted_at, extraction_model, model_reading')
+    .eq('id', documentId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (error) return { ok: false, readError: error }
+  const model = modelReadingOf(data as DocumentReadingRow | null)
+  if (!model || isAgentReading(model.extracted_data)) return { ok: true, reading: null }
+  return { ok: true, reading: model.extracted_data as NonNullable<UnderlagReading> }
+}
+
+/**
+ * The receipt a representation head count computes on: an underlag read as a
+ * Swedish bill (its currency read as kronor, no seller abroad by its reading
+ * or, for an inbox item, its supplier card, read as inboxItemSellerRegion
+ * reads it), with its VAT read. Any underlag read as a bill from abroad (a
+ * currency code other than kronor, a seller abroad) refuses: foreign VAT is
+ * never deductible (ML 13 kap 4 §). A row with none read as Swedish is refused
+ * too: with no receipt there is no deduction, and a currency that is no code
+ * ("kr") is a reading to correct, not a bill from abroad. The reading is held
+ * to the model's own reading of the same document wherever one is left
+ * (editedReadingReceipt), whatever door edited it (an agent, a person, an API
+ * key): a person decides where they differ, and a deduction that rests on an
+ * edited reading alone says so. A reading with no model reading beside it is
+ * taken as read, unless an agent wrote it.
+ */
+async function representationReceiptFromUnderlag(
+  supabase: SupabaseClient,
+  companyId: string,
+  documents: UnderlagDocument[],
+): Promise<{ ok: true; receipt: RepresentationReceiptVat } | RepresentationVatRefusal | { ok: false; readError: unknown }> {
+  let receipt: RepresentationReceiptVat | null = null
+  let swedish = false
+  for (const one of documents) {
+    if (!one.reading) continue
+    const region = one.supplierId !== undefined
+      ? await inboxItemSellerRegion(supabase, companyId, { extracted_data: one.reading, matched_supplier_id: one.supplierId })
+      : purchaseSellerRegion(one.reading.supplier ?? null)
+    const origin = readingOrigin(one.reading, region)
+    if (origin === 'foreign') return representationNotApplicable('foreign_vat')
+    if (origin === 'unread') continue
+    swedish = true
+    if (receipt) continue
+    const read = representationReceiptVat(one.reading)
+    if (!read) continue
+    const model = await modelReadingBeside(supabase, companyId, one.id)
+    if (!model.ok) return model
+    const agent = isAgentReading(one.reading)
+    if (!model.reading && !agent) {
+      receipt = read
+      continue
+    }
+    // The model reading a bill from abroad where the reading used reads kronor: a person decides.
+    if (model.reading && readingOrigin(model.reading, purchaseSellerRegion(model.reading.supplier ?? null)) === 'foreign') {
+      return representationNotApplicable('reading_disagrees', { model_reading: 'foreign' })
+    }
+    const held = editedReadingReceipt(
+      read,
+      model.reading ? representationReceiptVat(model.reading) : null,
+      agent ? 'agent_reading' : 'edited_reading',
+    )
+    if (!held.ok) return held
+    receipt = held.receipt
+  }
+  if (!receipt) {
+    return representationNotApplicable('no_underlag', {
+      underlag: swedish ? 'vat_unread' : documents.length > 0 ? 'unread' : 'none',
+    })
+  }
+  return { ok: true, receipt }
+}
+
 /**
  * The documents a single categorize reads as the purchase's underlag, the
  * row's own first: on a preview, the row's document; for a reverse charge,
@@ -2368,16 +2748,21 @@ async function categorizeUnderlagDocuments(
   supabase: SupabaseClient,
   companyId: string,
   transaction: Pick<Transaction, 'id' | 'document_id'>,
-  input: Pick<CategorizeInput, 'vat_treatment' | 'inbox_item_id'>,
+  input: Pick<CategorizeInput, 'vat_treatment' | 'inbox_item_id' | 'representation_participants'>,
   dryRun: boolean,
-): Promise<{ documents: Array<{ id: string; reading: UnderlagReading }>; readError: unknown }> {
+): Promise<{ documents: UnderlagDocument[]; readError: unknown }> {
   const reverseCharge = input.vat_treatment === 'reverse_charge'
-  const documents: Array<{ id: string; reading: UnderlagReading }> = []
+  // A representation head count is held to a Swedish bill (ML 13 kap 4 §) at
+  // the approval as at the preview, on every underlag the booking anchors.
+  const representation = input.representation_participants != null
+  const documents: UnderlagDocument[] = []
   let readError: unknown = null
-  const add = (id: string | null | undefined, reading: unknown) => {
-    if (id && !documents.some((one) => one.id === id)) documents.push({ id, reading: (reading ?? null) as UnderlagReading })
+  const add = (id: string | null | undefined, reading: unknown, supplierId?: string | null) => {
+    if (id && !documents.some((one) => one.id === id)) {
+      documents.push({ id, reading: (reading ?? null) as UnderlagReading, ...(supplierId !== undefined ? { supplierId } : {}) })
+    }
   }
-  if (transaction.document_id && (dryRun || reverseCharge)) {
+  if (transaction.document_id && (dryRun || reverseCharge || representation)) {
     const { data: doc, error } = await supabase
       .from('document_attachments')
       .select('id, extracted_data')
@@ -2387,30 +2772,30 @@ async function categorizeUnderlagDocuments(
     readError ||= error
     if (doc) add(doc.id as string, doc.extracted_data)
   }
-  if (!reverseCharge) return { documents, readError }
+  if (!reverseCharge && !representation) return { documents, readError }
   if (input.inbox_item_id) {
     const { data: item, error } = await supabase
       .from('invoice_inbox_items')
-      .select('document_id, extracted_data')
+      .select('document_id, extracted_data, matched_supplier_id')
       .eq('id', input.inbox_item_id)
       .eq('company_id', companyId)
       .is('created_journal_entry_id', null)
       .is('created_supplier_invoice_id', null)
       .maybeSingle()
     readError ||= error
-    const one = item as { document_id?: string | null; extracted_data?: unknown } | null
-    add(one?.document_id, one?.extracted_data)
+    const one = item as { document_id?: string | null; extracted_data?: unknown; matched_supplier_id?: string | null } | null
+    add(one?.document_id, one?.extracted_data, one?.matched_supplier_id ?? null)
   }
   const { data: matched, error } = await supabase
     .from('invoice_inbox_items')
-    .select('document_id, extracted_data')
+    .select('document_id, extracted_data, matched_supplier_id')
     .eq('company_id', companyId)
     .eq('matched_transaction_id', transaction.id)
     .is('created_journal_entry_id', null)
     .is('created_supplier_invoice_id', null)
   readError ||= error
-  for (const one of (Array.isArray(matched) ? matched : []) as Array<{ document_id?: string | null; extracted_data?: unknown }>) {
-    add(one.document_id, one.extracted_data)
+  for (const one of (Array.isArray(matched) ? matched : []) as Array<{ document_id?: string | null; extracted_data?: unknown; matched_supplier_id?: string | null }>) {
+    add(one.document_id, one.extracted_data, one.matched_supplier_id ?? null)
   }
   return { documents, readError }
 }

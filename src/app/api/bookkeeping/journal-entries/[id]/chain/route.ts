@@ -1,23 +1,32 @@
 import { NextResponse } from 'next/server'
 import { withRouteContext } from '@/lib/api/with-route-context'
-import { readSieDeleteBlock, type SieDeleteBlock } from '@/lib/core/bookkeeping/voucher-delete-guard'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
+import {
+  readSieDeleteBlock,
+  readSpendItemDeleteBlock,
+  type SieDeleteBlock,
+  type SpendItemDeleteBlock,
+} from '@/lib/core/bookkeeping/voucher-delete-guard'
+import { k3TransitionRecordsVoucher } from '@/lib/core/bookkeeping/k3-transition-voucher'
+import { toError } from '@/lib/errors/to-error'
 
 export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   'bookkeeping.journal_entry.chain',
-  async (_request, { supabase, companyId }, { params }) => {
+  async (_request, { supabase, companyId, log }, { params }) => {
   const { id } = await params
 
   // Fetch the requested entry with lines
-  const { data: entry, error } = await supabase
+  const { data: found, error } = await supabase
     .from('journal_entries')
     .select('*, lines:journal_entry_lines(*)')
     .eq('id', id)
     .eq('company_id', companyId)
     .single()
 
-  if (error || !entry) {
+  if (error || !found) {
     return NextResponse.json({ error: 'Entry not found' }, { status: 404 })
   }
+  const entry = await withAllLines(supabase, found)
 
   // Collect all related entry IDs by following FK links iteratively
   const visited = new Set<string>([id])
@@ -97,7 +106,7 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       .in('id', chainIds)
       .order('created_at', { ascending: true })
 
-    chain = chainEntries || []
+    chain = await Promise.all((chainEntries || []).map((e) => withAllLines(supabase, e)))
   }
 
   // Check if entry is the last in its voucher series (enables delete button in UI)
@@ -129,8 +138,42 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
     deleteBlock = await readSieDeleteBlock(supabase, companyId, entry, original)
   }
 
+  // The verifikat a booked transition to K3 was posted with: the database
+  // keeps its lines and its date and never deletes it, so the page offers
+  // neither and points to the storno. Every other verifikat answers false
+  // with no read. A failed read leaves the page offering what it did before
+  // and the refusal to the database.
+  let k3TransitionVoucher = false
+  try {
+    k3TransitionVoucher = await k3TransitionRecordsVoucher(supabase, companyId, entry)
+  } catch (err) {
+    log.warn('failed to read the K3 transition for the verifikat page', { entryId: id, error: toError(err).message })
+  }
+
+  // A card expense's verifikat that "Radera verifikat" would meet a refusal
+  // for (spend_item_entry_delete_refusal, the rule delete_last_voucher
+  // raises by): the page offers no delete and says what to do instead. Read
+  // only where the delete is offered for a posted verifikat; a draft is
+  // deleted whatever links it. A failed read leaves the page offering what
+  // it did before and the refusal to the database.
+  let spendItemDeleteBlock: SpendItemDeleteBlock | null = null
+  if (isLastInSeries) {
+    try {
+      spendItemDeleteBlock = await readSpendItemDeleteBlock(supabase, companyId, entry.id)
+    } catch (err) {
+      log.warn('failed to read the card expense delete rule for the verifikat page', { entryId: id, error: toError(err).message })
+    }
+  }
+
   return NextResponse.json({
-    data: { entry, chain, is_last_in_series: isLastInSeries, delete_block: deleteBlock },
+    data: {
+      entry,
+      chain,
+      is_last_in_series: isLastInSeries,
+      delete_block: deleteBlock,
+      k3_transition_voucher: k3TransitionVoucher,
+      spend_item_delete_block: spendItemDeleteBlock,
+    },
   })
   },
 )

@@ -20,16 +20,20 @@ import { evaluateForeignInvoiceForBank, evaluateInvoiceForBatch, type BatchExclu
 import { holdFor, loadPayeeHolds } from '@/lib/payments/payee-alerts'
 import { openPaymentsDoor } from './switched-on'
 import { executionDateFor } from '@/lib/payments/bank-days'
+import { needsPlusgiroAccount } from '@/lib/payments/nordea-giro'
 import { formatForeignPayeeLabel, formatPayeeLabel, type SupplierPayee } from '@/lib/payments/supplier-payee'
 import { crossBorderPaymentsAdmitted } from './pilot'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
+import { roundOre } from '@/lib/money'
 import { isSandboxCompany } from '@/lib/sandbox/guard'
 import { createServiceClient } from '@/lib/supabase/server'
 import { PAYMENT_ATTEST_GATE } from '@/lib/composition/payment-attest-gate'
 import { loadDebtor } from './debtor'
 import { resolveOrderPayee } from './payee'
+import { plusgiroAccountRequired } from './payment-accounts'
 import { loadInvoiceDocumentFacts, withInvoiceDocument } from './invoice-document'
 import { isOpenPaymentOrder } from './status'
+import { batchInOneCurrency } from './batch-currency'
 import { logPaymentOrderEvents, type PaymentOrderRow } from './types'
 
 export interface PreparePaymentOrdersInput {
@@ -48,7 +52,7 @@ export interface PreparePaymentOrdersInput {
   dryRun?: boolean
 }
 
-export type PrepareSkipReason = BatchExclusionReason | 'not_found' | 'in_payment_file' | 'already_in_payment'
+export type PrepareSkipReason = BatchExclusionReason | 'not_found' | 'in_payment_file' | 'already_in_payment' | 'plusgiro_account_required'
 
 export interface PreparedOrderWarning {
   supplier_invoice_id: string
@@ -304,6 +308,10 @@ export async function preparePaymentOrders(
       skipped.push({ supplier_invoice_id: id, reason: payee.reason })
       continue
     }
+    if (needsPlusgiroAccount(payee.payee.type, debtor.debtor)) {
+      skipped.push({ supplier_invoice_id: id, reason: 'plusgiro_account_required' })
+      continue
+    }
     if (evaluation.warnings.includes('unattested')) warnings.push({ supplier_invoice_id: id, code: 'unattested' })
     if (evaluation.warnings.includes('ocr_invalid')) warnings.push({ supplier_invoice_id: id, code: 'ocr_invalid' })
     alternatives.set(id, payee.alternative ? formatPayeeLabel(payee.alternative) : null)
@@ -348,6 +356,8 @@ export async function preparePaymentOrders(
   }
 
   if (payloads.length === 0) {
+    // An invoice another account would pay: say which account, not that nothing can be paid.
+    if (skipped.some((s) => s.reason === 'plusgiro_account_required')) return plusgiroAccountRequired(supabase, companyId, { skipped })
     return { ok: false, code: 'PAYMENT_ORDERS_INELIGIBLE', details: { skipped } }
   }
   const draftIdsToReplace = payloads.flatMap((p) => staleDrafts.get(p.supplier_invoice_id as string) ?? [])
@@ -358,6 +368,7 @@ export async function preparePaymentOrders(
     // Each line carries its invoice's document, so the person checks the
     // payment against what the supplier actually wrote before signing.
     const documents = await loadInvoiceDocumentFacts(supabase, companyId, previewLines.map((line) => String(line.supplier_invoice_id)))
+    const currency = previewLines.length ? String(previewLines[0].currency) : 'SEK'
     return {
       ok: true,
       dryRun: true,
@@ -366,8 +377,12 @@ export async function preparePaymentOrders(
         debtor: { bank_name: debtor.debtor.bank_name, bic: debtor.debtor.bic },
         lines: previewLines.map((line) => withInvoiceDocument(line, documents)),
         skipped,
-        total_amount: Math.round(previewLines.reduce((sum, line) => sum + Number(line.amount), 0) * 100) / 100,
-        currency: previewLines.length ? String(previewLines[0].currency) : 'SEK',
+        // A total is an amount in one currency: none for a payment abroad
+        // beside kronor ones, whose lines each state their own.
+        total_amount: batchInOneCurrency({ lines: previewLines, currency })
+          ? roundOre(previewLines.reduce((sum, line) => sum + Number(line.amount), 0))
+          : null,
+        currency,
         replaces_drafts: draftIdsToReplace.length,
         payee_check: 'decided by the database at creation; a new or changed account is confirmed by a person at approval',
       },

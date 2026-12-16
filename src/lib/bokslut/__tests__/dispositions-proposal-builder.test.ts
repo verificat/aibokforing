@@ -31,7 +31,7 @@ vi.mock('@/lib/bokslut/tax-provision/tax-adjustment-service', () => ({
   loadTaxAdjustmentSnapshot: vi.fn(),
 }))
 vi.mock('@/lib/bokslut/tax-provision/sarskild-loneskatt-calculator', () => ({
-  calculateSarskildLoneskatt: vi.fn(),
+  assessSarskildLoneskatt: vi.fn(),
 }))
 vi.mock('@/lib/bokslut/reserves/overavskrivningar-calculator', () => ({
   calculateOveravskrivningar: vi.fn(),
@@ -50,16 +50,27 @@ vi.mock('@/lib/bokslut/reserves/periodiseringsfond-service', async (importOrigin
 import { generateIncomeStatement } from '@/lib/reports/income-statement'
 import { calculateBolagsskatt, getBookedBolagsskatt } from '@/lib/bokslut/tax-provision/bolagsskatt-calculator'
 import { readYearResult } from '@/lib/bokslut/tax-provision/result-before-tax'
-import { loadTaxAdjustmentSnapshot } from '@/lib/bokslut/tax-provision/tax-adjustment-service'
-import { calculateSarskildLoneskatt } from '@/lib/bokslut/tax-provision/sarskild-loneskatt-calculator'
+import { loadBuildingTaxAdjustment, loadTaxAdjustmentSnapshot } from '@/lib/bokslut/tax-provision/tax-adjustment-service'
+import { buildingTaxAdjustment } from '@/lib/bokslut/assets/building-tax'
+import { assessSarskildLoneskatt } from '@/lib/bokslut/tax-provision/sarskild-loneskatt-calculator'
 import { calculateOveravskrivningar } from '@/lib/bokslut/reserves/overavskrivningar-calculator'
 import {
   listExistingPeriodiseringsfonder,
   SchablonintaktRateNotConfiguredError,
 } from '@/lib/bokslut/reserves/periodiseringsfond-service'
 import { priorYearDeficit } from '@/lib/reports/ink2/prior-year-deficit'
-import { bookedTaxCorrection, buildDispositionsProposal, dividendConfirmationWarning } from '../dispositions-proposal-builder'
+import { computePeriodiseringsfondSchablonintakt } from '@/lib/reports/ink2/schablonintakt'
+import {
+  avsattningDisposition,
+  bolagsskattDisposition,
+  bookedTaxCorrection,
+  buildDispositionsProposal,
+  dividendConfirmationWarning,
+  fondSchablonintakt,
+  type DispositionState,
+} from '../dispositions-proposal-builder'
 import type { TaxAdjustmentItem, TaxAdjustmentSnapshot } from '../types'
+import type { Asset, TrialBalanceRow } from '@/types'
 
 function supabaseFor(period: { period_start: string; period_end: string }, entityType = 'aktiebolag') {
   const periodBuilder = {
@@ -136,7 +147,7 @@ beforeEach(() => {
     targetReserve: 0,
     maximumSignedChange: 0,
   })
-  vi.mocked(calculateSarskildLoneskatt).mockResolvedValue(null)
+  vi.mocked(assessSarskildLoneskatt).mockResolvedValue({ proposal: null, completed: null })
   vi.mocked(calculateBolagsskatt).mockReturnValue(bolagsskattProposal)
 })
 
@@ -265,6 +276,115 @@ describe('buildDispositionsProposal: schablonintäkt rate resolution', () => {
     await expect(
       buildDispositionsProposal(supabase, 'company-1', 'period-1'),
     ).rejects.toBeInstanceOf(SchablonintaktRateNotConfiguredError)
+  })
+})
+
+describe('buildDispositionsProposal: the schablonintäkt of a räkenskapsår that is not twelve months', () => {
+  // IL 30 kap. 6 a § andra stycket: "Om beskattningsåret är längre eller
+  // kortare än tolv månader, ska schablonintäkten justeras i motsvarande mån."
+  // The judge is INK2S 4.6a for the same fonder and year: the tax the bokslut
+  // books rests on the figure the declaration files.
+  const fond2125 = (opening: number): ExistingFond => ({ ...fond2120(opening), account_number: '2125', cohort_year: 2025 })
+  const declared = (opening: number, start: string, end: string) => {
+    const row = {
+      account_number: '2125',
+      account_name: 'Periodiseringsfond 2025',
+      account_class: 2,
+      opening_debit: 0,
+      opening_credit: opening,
+      period_debit: 0,
+      period_credit: 0,
+      closing_debit: 0,
+      closing_credit: opening,
+    } as TrialBalanceRow
+    return computePeriodiseringsfondSchablonintakt([row], start, end)
+  }
+  const schablonintaktInEveryTaxBase = () =>
+    vi.mocked(calculateBolagsskatt).mock.calls.map(([input]) => input.manualAdjustments?.schablonintaktPeriodiseringsfond)
+
+  it.each([
+    // 100 000 kr x 2,55 % (SLR 2025-11-30, a year ending in 2026) x months / 12.
+    ['an 18-month year', '2025-07-01', '2026-12-31', 100_000, 3_825],
+    ['a 6-month year', '2026-07-01', '2026-12-31', 100_000, 1_275],
+    ['a brutet twelve-month year', '2025-07-01', '2026-06-30', 100_000, 2_550],
+    // 99 999 kr x 2,55 % = 2 549,97 kr: whole kronor with the öre dropped, as filed.
+    ['a calendar year whose amount has öre', '2026-01-01', '2026-12-31', 99_999, 2_549],
+  ])('puts the declared INK2S 4.6a in the tax and in the avsättning cap for %s', async (_name, start, end, opening, expected) => {
+    vi.mocked(listExistingPeriodiseringsfonder).mockResolvedValue([fond2125(opening)])
+
+    const proposal = await buildDispositionsProposal(supabaseFor({ period_start: start, period_end: end }), 'company-1', 'period-1')
+
+    expect(declared(opening, start, end).amount).toBe(expected)
+    expect(new Set(schablonintaktInEveryTaxBase())).toEqual(new Set([expected]))
+    // The cap is 25 % of the överskott the schablonintäkt is part of (IL 30 kap. 5 §).
+    expect(proposal.proposals.find((p) => p.kind === 'periodiseringsfond_avsattning')?.amount)
+      .toBe(Math.floor((100_000 + expected) * 0.25))
+  })
+
+  it('says the amount was adjusted for the length of the year, as the declaration does', async () => {
+    vi.mocked(listExistingPeriodiseringsfonder).mockResolvedValue([fond2125(100_000)])
+
+    const long = await buildDispositionsProposal(supabaseFor({ period_start: '2025-07-01', period_end: '2026-12-31' }), 'company-1', 'period-1')
+    expect(long.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/18 månader \(18\/12 av helårsbeloppet\)/)]))
+
+    const twelve = await buildDispositionsProposal(supabaseFor({ period_start: '2025-07-01', period_end: '2026-06-30' }), 'company-1', 'period-1')
+    expect((twelve.warnings ?? []).join(' ')).not.toMatch(/helårsbeloppet/)
+  })
+
+  it('leaves the schablonintäkt out with a warning, as the declaration does, for a year that does not start on the first of a month', async () => {
+    vi.mocked(listExistingPeriodiseringsfonder).mockResolvedValue([fond2125(100_000)])
+
+    const proposal = await buildDispositionsProposal(supabaseFor({ period_start: '2026-01-15', period_end: '2026-12-31' }), 'company-1', 'period-1')
+
+    expect(declared(100_000, '2026-01-15', '2026-12-31').amount).toBe(0)
+    expect(new Set(schablonintaktInEveryTaxBase())).toEqual(new Set([0]))
+    expect(proposal.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/första dagen i en månad/)]))
+  })
+})
+
+describe('fondSchablonintakt: the base is the fonder at the start of the year (IL 30 kap. 6 a §)', () => {
+  it('counts a fond held all year and one återförd during it, never one avsatt in this bokslut', () => {
+    const state = {
+      fiscalYear: 2025,
+      periodStart: '2025-01-01',
+      periodEnd: '2025-12-31',
+      existingFonder: [
+        // Avsatt in this bokslut: opening 0, no schablonintäkt.
+        { account_number: '2125', cohort_year: 2025, balance: 200_000, opening_balance: 0, must_return_this_year: false },
+        // Held all year.
+        { account_number: '2123', cohort_year: 2023, balance: 100_000, opening_balance: 100_000, must_return_this_year: false },
+        // Fully återförd during the year: the schablonintäkt is still due.
+        { account_number: '2120', cohort_year: 2020, balance: 0, opening_balance: 50_000, must_return_this_year: true },
+      ],
+    } as DispositionState
+
+    // (100 000 + 50 000) x 3 %, a rate passed with the request.
+    expect(fondSchablonintakt(state, 0.03)).toEqual({ amount: 4_500, warnings: [] })
+  })
+
+  it('adjusts a rate passed with the request for the length of the year too', () => {
+    const state = {
+      fiscalYear: 2026,
+      periodStart: '2025-07-01',
+      periodEnd: '2026-12-31',
+      existingFonder: [fond2120(100_000)],
+    } as DispositionState
+
+    // 100 000 x 3 % x 18 / 12.
+    expect(fondSchablonintakt(state, 0.03).amount).toBe(4_500)
+  })
+
+  it('leaves the schablonintäkt out with a warning for a year that started before 2019, as the declaration does', () => {
+    const state = {
+      fiscalYear: 2020,
+      periodStart: '2018-12-01',
+      periodEnd: '2020-05-31',
+      existingFonder: [fond2120(100_000)],
+    } as DispositionState
+
+    const result = fondSchablonintakt(state)
+    expect(result.amount).toBe(0)
+    expect(result.warnings.join(' ')).toMatch(/före 2019/)
   })
 })
 
@@ -404,13 +524,16 @@ describe('buildDispositionsProposal: a 0 kr bolagsskatt the proposals cause', ()
     vi.mocked(listExistingPeriodiseringsfonder).mockResolvedValue([
       { ...fond2120(1_000), must_return_this_year: true },
     ])
-    vi.mocked(calculateSarskildLoneskatt).mockResolvedValue({
-      kind: 'sarskild_loneskatt',
-      label: 'Särskild löneskatt',
-      description: 'Särskild löneskatt på pensionskostnader.',
-      amount: 500,
-      lines: [],
-      warnings: [],
+    vi.mocked(assessSarskildLoneskatt).mockResolvedValue({
+      proposal: {
+        kind: 'sarskild_loneskatt',
+        label: 'Särskild löneskatt',
+        description: 'Särskild löneskatt på pensionskostnader.',
+        amount: 500,
+        lines: [],
+        warnings: [],
+      },
+      completed: null,
     })
 
     const result = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
@@ -447,13 +570,16 @@ describe('buildDispositionsProposal: a 0 kr bolagsskatt the proposals cause', ()
       targetReserve: 0,
       maximumSignedChange: 0,
     })
-    vi.mocked(calculateSarskildLoneskatt).mockResolvedValue({
-      kind: 'sarskild_loneskatt',
-      label: 'Särskild löneskatt',
-      description: 'Särskild löneskatt på pensionskostnader.',
-      amount: 9_600,
-      lines: [],
-      warnings: [],
+    vi.mocked(assessSarskildLoneskatt).mockResolvedValue({
+      proposal: {
+        kind: 'sarskild_loneskatt',
+        label: 'Särskild löneskatt',
+        description: 'Särskild löneskatt på pensionskostnader.',
+        amount: 9_600,
+        lines: [],
+        warnings: [],
+      },
+      completed: null,
     })
 
     const result = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
@@ -518,6 +644,162 @@ describe('buildDispositionsProposal: a 0 kr bolagsskatt the proposals cause', ()
     // Lowered, not zeroed: the pending list still carries the överavskrivning.
     expect(result.taxBasis?.pending.map((p) => p.kind)).toContain('overavskrivningar')
     expect(result.taxBasis?.zeroedBy).toEqual([])
+  })
+})
+
+/**
+ * The user's choices on the cards before bolagsskatt: skipping the
+ * avsättning, or typing another amount, must move the previewed tax to the
+ * one the POST books. The judge is the POST path itself: the same builder run
+ * on the ledger after the chosen avsättning is booked previews the tax the
+ * POST books then (nothing pending), and it must equal the tax the choice
+ * previewed before.
+ */
+describe('buildDispositionsProposal: the tax follows the choices on the cards', () => {
+  const period = { period_start: '2025-01-01', period_end: '2025-12-31' }
+  const slpProposal = {
+    kind: 'sarskild_loneskatt' as const,
+    label: 'Särskild löneskatt',
+    description: 'Särskild löneskatt på pensionskostnader.',
+    amount: 5_000,
+    lines: [],
+    warnings: [],
+  }
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<
+      typeof import('@/lib/bokslut/tax-provision/bolagsskatt-calculator')
+    >('@/lib/bokslut/tax-provision/bolagsskatt-calculator')
+    vi.mocked(calculateBolagsskatt).mockImplementation(actual.calculateBolagsskatt)
+    vi.mocked(readYearResult).mockResolvedValue({ beforeDispositions: 100_000, beforeTax: 100_000 })
+  })
+
+  /** The ledger once the avsättning is booked: the result lowered, this year's cohort holding it. */
+  function avsattningBooked(amount: number) {
+    vi.mocked(readYearResult).mockResolvedValue({ beforeDispositions: 100_000, beforeTax: 100_000 - amount })
+    vi.mocked(listExistingPeriodiseringsfonder).mockResolvedValue([
+      { account_number: '2125', cohort_year: 2025, balance: amount, opening_balance: 0, must_return_this_year: false },
+    ])
+  }
+
+  const taxOf = (result: Awaited<ReturnType<typeof buildDispositionsProposal>>) =>
+    result.proposals.find((p) => p.kind === 'bolagsskatt')?.amount
+
+  it('previews the tax with the full avsättning when nothing is chosen, as before', async () => {
+    const result = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
+
+    expect(result.proposals.find((p) => p.kind === 'periodiseringsfond_avsattning')?.amount).toBe(25_000)
+    // 20,6 % of 75 000.
+    expect(taxOf(result)).toBe(15_450)
+  })
+
+  it('previews the tax without the avsättning when it is skipped, the tax the POST books', async () => {
+    const preview = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      skip: ['periodiseringsfond_avsattning'],
+    })
+
+    expect(taxOf(preview)).toBe(20_600)
+    expect(preview.taxBasis?.pending).toEqual([])
+    expect(preview.taxBasis?.taxWithProposals).toBe(preview.taxBasis?.taxAsBooked)
+    // The card stays as proposed, so ticking it again needs no reload.
+    expect(preview.proposals.find((p) => p.kind === 'periodiseringsfond_avsattning')?.amount).toBe(25_000)
+  })
+
+  it('previews the tax on a typed avsättning, the tax the POST books after it', async () => {
+    const preview = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      avsattningAmount: 10_000,
+    })
+    expect(preview.taxBasis?.pending).toEqual([
+      expect.objectContaining({ kind: 'periodiseringsfond_avsattning', resultEffect: -10_000 }),
+    ])
+
+    avsattningBooked(10_000)
+    const afterPost = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
+
+    // 20,6 % of 90 000.
+    expect(taxOf(preview)).toBe(18_540)
+    expect(taxOf(afterPost)).toBe(taxOf(preview))
+  })
+
+  it('caps a typed avsättning at the 25 % the POST books at most', async () => {
+    const preview = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      avsattningAmount: 60_000,
+    })
+
+    expect(taxOf(preview)).toBe(15_450)
+  })
+
+  it('counts an avsättning of 0 kr as skipped', async () => {
+    const preview = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      avsattningAmount: 0,
+    })
+
+    expect(taxOf(preview)).toBe(20_600)
+  })
+
+  it('finds a tax booked by hand without the avsättning correct once the avsättning is skipped', async () => {
+    vi.mocked(getBookedBolagsskatt).mockResolvedValue(20_600)
+
+    const proposed = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
+    expect(proposed.completedDispositions).toEqual([
+      expect.objectContaining({ kind: 'bolagsskatt', status: 'needs_correction' }),
+    ])
+
+    const skipped = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      skip: ['periodiseringsfond_avsattning'],
+    })
+    expect(skipped.completedDispositions).toEqual([
+      expect.objectContaining({ kind: 'bolagsskatt', amount: 20_600, status: 'booked' }),
+    ])
+  })
+
+  it('raises the cap and the tax when the SLP is skipped', async () => {
+    vi.mocked(assessSarskildLoneskatt).mockResolvedValue({ proposal: slpProposal, completed: null })
+
+    const proposed = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1')
+    // 25 % of 95 000; the tax on 95 000 - 23 750.
+    expect(proposed.proposals.find((p) => p.kind === 'periodiseringsfond_avsattning')?.amount).toBe(23_750)
+    expect(taxOf(proposed)).toBe(14_678)
+
+    const skipped = await buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+      skip: ['sarskild_loneskatt'],
+    })
+    // The avsättning card keeps its 23 750 kr, and that is what the POST
+    // books (below the 25 000 kr cap without the SLP): the tax on 76 250.
+    expect(taxOf(skipped)).toBe(15_708)
+    expect(skipped.taxBasis?.pending.map((p) => p.kind)).toEqual(['periodiseringsfond_avsattning'])
+  })
+
+  it('takes a typed överavskrivning up to the proposed maximum, and none when skipped', async () => {
+    vi.mocked(calculateOveravskrivningar).mockResolvedValue({
+      status: 'ready',
+      proposal: {
+        kind: 'overavskrivningar',
+        label: 'Förändring av överavskrivningar',
+        description: 'Överavskrivning enligt 30-regeln.',
+        amount: 20_000,
+        signedAmount: 20_000,
+        lines: [],
+        warnings: [],
+      },
+      currentReserve: 0,
+      currentPeriodChange: 0,
+      targetReserve: 20_000,
+      maximumSignedChange: 20_000,
+    })
+    const choose = (choices: Parameters<typeof buildDispositionsProposal>[3]) =>
+      buildDispositionsProposal(supabaseFor(period), 'company-1', 'period-1', {
+        skip: ['periodiseringsfond_avsattning'],
+        ...choices,
+      })
+    const overavskrivningEffect = async (choices: Parameters<typeof buildDispositionsProposal>[3]) =>
+      (await choose(choices)).taxBasis?.pending.find((p) => p.kind === 'overavskrivningar')?.resultEffect
+
+    expect(await overavskrivningEffect({})).toBe(-20_000)
+    expect(await overavskrivningEffect({ overavskrivningarAmount: 5_000 })).toBe(-5_000)
+    expect(await overavskrivningEffect({ overavskrivningarAmount: 90_000 })).toBe(-20_000)
+    expect(taxOf(await choose({ overavskrivningarAmount: 5_000 }))).toBe(19_570)
+    expect(taxOf(await choose({ skip: ['overavskrivningar', 'periodiseringsfond_avsattning'] }))).toBe(20_600)
   })
 })
 
@@ -598,3 +880,80 @@ describe('buildDispositionsProposal: dividends on shares (crm#1726)', () => {
     expect(result.taxBasis?.taxAsBooked).toBe(0)
   })
 })
+
+// IL 19 kap. 28 §: the bolagsskatt reads the INK2S 4.9 figure the
+// declaration files, so a förbättringsutgift på annans fastighet whose lease
+// ended in the year moves it exactly as it moves 4.9.
+describe('buildDispositionsProposal: a förbättringsutgift på annans fastighet at lease end', () => {
+  const Y2026 = { period_start: '2026-01-01', period_end: '2026-12-31' }
+  const lease = (tax_plan_applies_from: string) =>
+    ({
+      id: 'l-1',
+      name: 'Ombyggnad',
+      category: 'leasehold_improvement',
+      acquisition_date: '2024-01-01',
+      acquisition_cost: 100_000,
+      disposed_at: '2026-12-31',
+      components: [],
+      k3_components: null,
+      value_adjustments: [],
+      tax_depreciation_rate: 5,
+      tax_depreciation_from: null,
+      tax_primary_allowance: false,
+      tax_plan_applies_from,
+    }) as unknown as Asset
+
+  it('adds nothing when the plan came after two closed years whose book depreciation stood', async () => {
+    vi.mocked(loadBuildingTaxAdjustment).mockResolvedValueOnce(
+      buildingTaxAdjustment([{ asset: lease('2026-01-01'), book: 20_000, residual: 40_000, bookBeforePlan: 40_000 }], Y2026),
+    )
+    await buildDispositionsProposal(supabaseFor(Y2026), 'company-1', 'period-1')
+    expect(vi.mocked(calculateBolagsskatt)).toHaveBeenCalledWith(
+      expect.objectContaining({ manualAdjustments: expect.objectContaining({ other: 0 }) }),
+    )
+  })
+
+  it('deducts what the plan from acquisition left when it was stated then', async () => {
+    vi.mocked(loadBuildingTaxAdjustment).mockResolvedValueOnce(
+      buildingTaxAdjustment([{ asset: lease('2024-01-01'), book: 20_000, residual: 40_000 }], Y2026),
+    )
+    await buildDispositionsProposal(supabaseFor(Y2026), 'company-1', 'period-1')
+    expect(vi.mocked(calculateBolagsskatt)).toHaveBeenCalledWith(
+      expect.objectContaining({ manualAdjustments: expect.objectContaining({ other: -30_000 }) }),
+    )
+  })
+})
+
+describe('the share sales (INK2S 4.7) in the bolagsskatt and the periodiseringsfond base', () => {
+  // A vinst of 50 000 kr on näringsbetingade aktier: the declaration takes it
+  // away at 4.7 a, so the tax booked in the bokslut must too.
+  const state = {
+    fiscalYear: 2026,
+    periodStart: '2026-01-01',
+    periodEnd: '2026-12-31',
+    result: { beforeDispositions: 600_000, beforeTax: 600_000 },
+    taxAdjustments: { items: [], nonDeductibleExpenses: 0, nonTaxableIncome: 0, deficitCarryforward: 0 },
+    existingFonder: [],
+    buildingTaxAdjustment: 0,
+    shareSaleTaxEffect: -50_000,
+  } as unknown as DispositionState
+
+  it('takes the bolagsskatt on the result as the declaration adjusts it', () => {
+    bolagsskattDisposition(state, { pendingResultEffect: 0, schablonintaktAmount: 0 })
+    expect(vi.mocked(calculateBolagsskatt)).toHaveBeenLastCalledWith({
+      resultBeforeTax: 600_000,
+      manualAdjustments: expect.objectContaining({ shareSales: -50_000, other: 0 }),
+    })
+    // A form that does not file INK2 has no share sales effect.
+    bolagsskattDisposition({ ...state, shareSaleTaxEffect: undefined }, { pendingResultEffect: 0, schablonintaktAmount: 0 })
+    expect(vi.mocked(calculateBolagsskatt)).toHaveBeenLastCalledWith(
+      expect.objectContaining({ manualAdjustments: expect.objectContaining({ shareSales: 0 }) }),
+    )
+  })
+
+  it('caps the avsättning at 25 % of the adjusted base', () => {
+    const avsattning = avsattningDisposition(state, { pendingResultEffect: 0, schablonintaktAmount: 0 })
+    expect(avsattning?.amount).toBe(137_500)
+  })
+})
+

@@ -17,7 +17,9 @@ type PaymentMethodAccountMap = Record<string, WebshopPaymentMethodPolicy> | null
  * (webshop_store_settings.payment_method_account_map, mode 'book'): the
  * accounts a kontantfaktura may be paid to besides 19xx and 1686. Sorted,
  * once each. Throws when the read fails, so a door refuses instead of
- * guessing.
+ * guessing. The links of a kontantmetod invoice or kreditfaktura to the
+ * verifikat that booked its card sale or refund read the same accounts
+ * (cardAcquirerReceivableAccounts in invoice-settlement-side.ts).
  */
 export async function loadPaidAtIssueProviderAccounts(supabase: SupabaseClient, companyId: string): Promise<string[]> {
   const { data, error } = await supabase
@@ -51,19 +53,16 @@ export async function paidAtIssueAccountRefusal(
 }
 
 /**
- * The account a kontantfaktura for this invoice is paid to by default, when
- * the invoice was made from a paid webshop order (webshop_orders.invoice_id):
- * the account the order's store books its payment method to, the one Bokför
- * would debit for the same order (resolvePaymentAccount; 1686 when the
- * method has no mapping). Null when the invoice is not from an order, the
- * order is unpaid, or the store marks the method Faktureras (the customer
- * pays the invoice later, so it is no cash sale).
+ * The store's policy for the paid webshop order this invoice was made from
+ * (webshop_orders.invoice_id), resolved as Bokför resolves it
+ * (resolvePaymentAccount), or null when the invoice is not from an order or
+ * the order is unpaid. Throws when a read fails.
  */
-export async function paidAtIssueOrderAccount(
+async function paidOrderPolicy(
   supabase: SupabaseClient,
   companyId: string,
   invoiceId: string,
-): Promise<string | null> {
+): Promise<ReturnType<typeof resolvePaymentAccount> | null> {
   const { data: order, error } = await supabase
     .from('webshop_orders')
     .select('platform, store_scope, payment_method, is_paid')
@@ -85,6 +84,43 @@ export async function paidAtIssueOrderAccount(
     .maybeSingle()
   if (settingsError) throw new Error(`webshop_store_settings read failed: ${settingsError.message}`)
 
-  const resolved = resolvePaymentAccount(row, settings as Pick<WebshopStoreSettings, 'payment_method_account_map'> | null)
+  return resolvePaymentAccount(row, settings as Pick<WebshopStoreSettings, 'payment_method_account_map'> | null)
+}
+
+/**
+ * The account a kontantfaktura for this invoice is paid to by default, when
+ * the invoice was made from a paid webshop order (webshop_orders.invoice_id):
+ * the account the order's store books its payment method to, the one Bokför
+ * would debit for the same order (resolvePaymentAccount; 1686 when the
+ * method has no mapping). Null when the invoice is not from an order, the
+ * order is unpaid, or the store marks the method Faktureras (the customer
+ * pays the invoice later, so it is no cash sale).
+ */
+export async function paidAtIssueOrderAccount(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoiceId: string,
+): Promise<string | null> {
+  const resolved = await paidOrderPolicy(supabase, companyId, invoiceId)
+  if (!resolved) return null
   return resolved.invoiceMode ? null : resolved.account
+}
+
+/**
+ * The verifikationsserie a kontantfaktura for this invoice is booked in, when
+ * the invoice was made from a paid webshop order whose store names a series
+ * for the order's payment method: the series Bokför would use for the same
+ * order, so a store's Klarna sales stay in one series whichever way they are
+ * booked. It follows the order, not the account the person pays it to.
+ * Undefined otherwise: the company's series for the source type applies.
+ * Throws when a read fails.
+ */
+export async function paidAtIssueOrderSeries(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoiceId: string,
+): Promise<string | undefined> {
+  const resolved = await paidOrderPolicy(supabase, companyId, invoiceId)
+  if (!resolved || resolved.invoiceMode) return undefined
+  return resolved.voucherSeries ?? undefined
 }

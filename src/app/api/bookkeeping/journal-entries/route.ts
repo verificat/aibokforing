@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { manualVoucherBusinessEvent } from '@/lib/bookkeeping/ledger-business-events'
 import { linkBasisColumns } from '@/lib/links/stamp'
@@ -28,6 +29,7 @@ import {
 } from '@/lib/bookkeeping/missing-underlag'
 import { MAX_ROWS_PER_REQUEST } from '@/lib/lists/collect-pages'
 import { countUnderlagForJournalEntries } from '@/lib/core/documents/underlag-counts'
+import { k3TransitionVoucherAmong } from '@/lib/core/bookkeeping/k3-transition-voucher'
 import { gateReviewedVatSettlement, reviewedVatSettlementRaceLost } from '@/lib/reports/vat-settlement-booking'
 import { setNoDocumentRequired } from '@/lib/bookkeeping/no-doc-required'
 import type { OperationContext } from '@/lib/operations/types'
@@ -110,6 +112,9 @@ export const GET = withRouteContext('bookkeeping.journal_entries.list', async (r
   // dialog's "Visa saknade underlag" toggle). Committed view only: the
   // predicate is posted-only, so it is meaningless for the drafts view.
   const missingUnderlag = searchParams.get('missing_underlag') === 'true' && status !== 'draft'
+  // With it, also the imported verifikat whose underlag is in the earlier
+  // system (underlagInEarlierSystem): left out unless asked for.
+  const includeImported = missingUnderlag && searchParams.get('include_imported') === 'true'
   // The list's "who booked" quick filter (lib/bookkeeping/voucher-actor.ts):
   // column filters on the direct query below. The two RPC views (the
   // saknade-underlag set and the Belopp sort) take no such filter, so the
@@ -180,10 +185,26 @@ export const GET = withRouteContext('bookkeeping.journal_entries.list', async (r
       return {}
     }
   }
-  const listResponse = async (data: unknown[] | null, count: number | null) => {
-    if (!data || data.length === 0) return NextResponse.json({ data, count })
-    const [reversedBy, counts] = await Promise.all([reversedByOf(data), countsOf(data)])
-    return NextResponse.json({ data, count, ...reversedBy, ...counts })
+  // The verifikat a booked transition to K3 was posted with, when the page
+  // holds it (k3TransitionVoucherAmong): its row offers no line or date
+  // rättelse in an open period, only its text and Återför (correctionPaths).
+  // Best effort: when the read fails the key is left out, the row offers what
+  // it did before and the server refuses what it must.
+  const k3TransitionOf = async (rows: unknown[]) => {
+    try {
+      const id = await k3TransitionVoucherAmong(supabase, companyId, rows as { id: string; source_type?: string | null }[])
+      return id ? { k3_transition_voucher_id: id } : {}
+    } catch (err) {
+      log.warn('K3 transition read for the verifikat list failed', err)
+      return {}
+    }
+  }
+  const listResponse = async (rows: unknown[] | null, count: number | null) => {
+    if (!rows || rows.length === 0) return NextResponse.json({ data: rows, count })
+    // The correction dialog starts from a row's lines, so a large verifikat's are completed here.
+    const data = await Promise.all(rows.map((row) => withAllLines(supabase, row as { id: string; lines?: unknown[] })))
+    const [reversedBy, counts, k3Transition] = await Promise.all([reversedByOf(data), countsOf(data), k3TransitionOf(data)])
+    return NextResponse.json({ data, count, ...reversedBy, ...counts, ...k3Transition })
   }
   // The rows of a page an RPC resolved to ids, read under the caller's RLS
   // and put back in the page's order (the .in() read has none). In id chunks:
@@ -232,7 +253,7 @@ export const GET = withRouteContext('bookkeeping.journal_entries.list', async (r
       page = await listMissingUnderlagPage(
         supabase,
         companyId,
-        { periodId, series: seriesFilter, dateFrom, dateTo, search },
+        { periodId, series: seriesFilter, dateFrom, dateTo, search, includeImported },
         { order: missingUnderlagOrder(sortKeys, sortDate), limit, offset },
       )
     } catch (err) {

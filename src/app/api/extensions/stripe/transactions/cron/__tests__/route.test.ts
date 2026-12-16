@@ -51,8 +51,13 @@ vi.mock('@/extensions/general/stripe/lib/transaction-sync', () => ({
   syncStripeBalanceTransactions: vi.fn(),
 }))
 
+vi.mock('@/extensions/general/stripe/lib/payout-reports', () => ({
+  archiveStripePayoutReports: vi.fn(),
+}))
+
 import { hasCapability } from '@/lib/entitlements/has-capability'
 import { syncStripeBalanceTransactions } from '@/extensions/general/stripe/lib/transaction-sync'
+import { archiveStripePayoutReports } from '@/extensions/general/stripe/lib/payout-reports'
 import { GET } from '../route'
 import { createCronRequest } from '@/tests/helpers'
 
@@ -84,7 +89,7 @@ beforeEach(() => {
     imported: 2,
     duplicates: 1,
     errors: 0,
-    foreignCurrency: 0,
+    foreignCurrency: 0, foreignCurrencyLeftOut: 0,
   })
 })
 
@@ -122,6 +127,29 @@ describe('GET /api/extensions/stripe/transactions/cron', () => {
 
     expect(response.status).toBe(200)
     expect(json).toEqual({ message: 'Stripe Connect not configured', processed: 0 })
+    expect(vi.mocked(archiveStripePayoutReports)).not.toHaveBeenCalled()
+  })
+
+  it('archives the payout reports once the connections are synced, within the same time budget', async () => {
+    rangeResult.mockResolvedValueOnce({ data: [makeConnection('conn-1', 'company-1')], error: null })
+    const order: string[] = []
+    vi.mocked(syncStripeBalanceTransactions).mockImplementationOnce(async () => {
+      order.push('sync')
+      throw new Error('stripe boom')
+    })
+    vi.mocked(archiveStripePayoutReports).mockImplementationOnce(async () => {
+      order.push('reports')
+    })
+    const before = Date.now()
+
+    const response = await GET(createCronRequest('/api/extensions/stripe/transactions/cron'))
+
+    // The run's own answer, whatever the reports did.
+    expect((await response.json()).processed).toBe(1)
+    expect(order).toEqual(['sync', 'reports'])
+    const deadlineMs = vi.mocked(archiveStripePayoutReports).mock.calls[0][2]
+    expect(deadlineMs).toBeGreaterThanOrEqual(before + 240_000)
+    expect(deadlineMs).toBeLessThan(before + 260_000)
   })
 
   it('no-ops when no connection has transaction sync enabled', async () => {
@@ -182,7 +210,7 @@ describe('GET /api/extensions/stripe/transactions/cron', () => {
   it('marks a connection Stripe reports as revoked', async () => {
     rangeResult.mockResolvedValueOnce({ data: [makeConnection('conn-1', 'company-1')], error: null })
     vi.mocked(syncStripeBalanceTransactions).mockResolvedValueOnce({
-      fetched: 0, imported: 0, duplicates: 0, errors: 0, foreignCurrency: 0, revoked: true,
+      fetched: 0, imported: 0, duplicates: 0, errors: 0, foreignCurrency: 0, foreignCurrencyLeftOut: 0, revoked: true,
     })
 
     const json = await (await GET(createCronRequest('/api/extensions/stripe/transactions/cron'))).json()
@@ -197,7 +225,7 @@ describe('GET /api/extensions/stripe/transactions/cron', () => {
     })
     vi.mocked(syncStripeBalanceTransactions)
       .mockRejectedValueOnce(new Error('stripe boom'))
-      .mockResolvedValueOnce({ fetched: 1, imported: 1, duplicates: 0, errors: 0, foreignCurrency: 0 })
+      .mockResolvedValueOnce({ fetched: 1, imported: 1, duplicates: 0, errors: 0, foreignCurrency: 0, foreignCurrencyLeftOut: 0 })
 
     const response = await GET(createCronRequest('/api/extensions/stripe/transactions/cron'))
     const json = await response.json()
@@ -212,7 +240,7 @@ describe('GET /api/extensions/stripe/transactions/cron', () => {
 
   it('reports rows the sync could not import as an error, not as a clean sync', async () => {
     rangeResult.mockResolvedValueOnce({ data: [makeConnection('conn-1', 'company-1')], error: null })
-    vi.mocked(syncStripeBalanceTransactions).mockResolvedValueOnce({ fetched: 4, imported: 2, duplicates: 0, errors: 2, foreignCurrency: 0 })
+    vi.mocked(syncStripeBalanceTransactions).mockResolvedValueOnce({ fetched: 4, imported: 2, duplicates: 0, errors: 2, foreignCurrency: 0, foreignCurrencyLeftOut: 0 })
 
     const response = await GET(createCronRequest('/api/extensions/stripe/transactions/cron'))
 

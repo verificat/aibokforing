@@ -2,6 +2,9 @@ import { describe, it, expect, vi } from 'vitest'
 import {
   generateAGIXml,
   buildIndividuppgifterSnapshot,
+  filedIndividuppgifter,
+  individuppgiftIdentities,
+  planIndividuppgifter,
   AGIIncompleteDataError,
   findMissingCompanyData,
 } from '../agi/xml-generator'
@@ -13,6 +16,7 @@ vi.mock('../personnummer', () => ({
   decryptPersonnummer: (encrypted: string) => {
     if (encrypted === 'emp1_encrypted') return '199001011234'
     if (encrypted === 'emp2_encrypted') return '198506159876'
+    if (encrypted === 'emp3_encrypted') return '197703031234'
     return '000000000000'
   },
 }))
@@ -281,10 +285,12 @@ describe('generateAGIXml: Individuppgift (IU)', () => {
   })
 
   it('escapes XML special characters in contact info', () => {
-    const specialCompany = { ...company, contactName: 'A&B <Admin>' }
+    // < and > never reach the writer: the schema refuses them in Namn
+    // (TEXT50), so findMissingCompanyData stops the file first.
+    const specialCompany = { ...company, contactName: 'A&B "Admin" O\'Neil' }
     const xml = generateAGIXml(specialCompany, employees, totals)
-    expect(xml).not.toContain('A&B <Admin>')
-    expect(xml).toContain('A&amp;B &lt;Admin&gt;')
+    expect(xml).not.toContain('A&B "Admin" O\'Neil')
+    expect(xml).toContain('A&amp;B &quot;Admin&quot; O&apos;Neil')
   })
 })
 
@@ -632,7 +638,7 @@ describe('generateAGIXml: fail-fast on missing data', () => {
   it('throws AGIIncompleteDataError when org number is missing', () => {
     const bad = { ...company, orgNumber: '' }
     expect(() => generateAGIXml(bad, employees, totals)).toThrow(AGIIncompleteDataError)
-    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/organisationsnummer/)
+    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/organisationsnummer/i)
   })
 
   it('throws when org number has too few digits', () => {
@@ -642,12 +648,12 @@ describe('generateAGIXml: fail-fast on missing data', () => {
 
   it('throws when contact phone is missing', () => {
     const bad = { ...company, contactPhone: '' }
-    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/telefon/)
+    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/telefon/i)
   })
 
   it('throws when contact email is missing', () => {
     const bad = { ...company, contactEmail: '' }
-    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/e-post/)
+    expect(() => generateAGIXml(bad, employees, totals)).toThrow(/e-post/i)
   })
 
   it('lists all missing fields on the error', () => {
@@ -669,15 +675,151 @@ describe('findMissingCompanyData: the check generation and staging share (crm#14
     expect(findMissingCompanyData(company)).toBeNull()
   })
 
-  it('names each missing field and the settings label it is filled in under', () => {
+  it('names only the missing fields and the settings page each is filled in under', () => {
     const gap = findMissingCompanyData({ ...company, orgNumber: '', contactPhone: ' ' })
     expect(gap).toBeInstanceOf(AGIIncompleteDataError)
     expect(gap?.missingFields).toEqual(['organisationsnummer', 'telefon'])
     expect(gap?.message).toBe(
-      'AGI kan inte genereras, följande uppgifter saknas: organisationsnummer, telefon. ' +
-        'Fyll i organisationsnummer under Inställningar → Företagsuppgifter; telefon under Inställningar → Moms och skatt → ' +
-        'Kontaktperson för skatteärenden (eller Telefon under Inställningar → Företagsuppgifter).',
+      'Organisationsnummer saknas. Telefonnummer till kontaktpersonen saknas. ' +
+        'Organisationsnumret fylls i under Inställningar → Företagsuppgifter. ' +
+        'Kontaktpersonen fylls i under Inställningar → Moms och skatt → Kontaktperson för skatteärenden.',
     )
+    // The reason tells the doors to word it field by field.
+    expect(gap?.toRefusalDetails()).toEqual({
+      missing_fields: ['organisationsnummer', 'telefon'],
+      message: gap?.message,
+      reason: 'company_data_missing',
+    })
+  })
+
+  it('refuses a number that does not fit the legal form without the missing-data reason', () => {
+    const gap = findMissingCompanyData({ ...company, orgNumber: '420694-2069' })
+    expect(gap).toBeInstanceOf(AGIIncompleteDataError)
+    expect(gap?.toRefusalDetails().reason).toBeUndefined()
+  })
+})
+
+// Skatteverket's schema (arbetsgivardeklaration_component_1.1.xsd) refuses the
+// whole file over one contact value: Namn is TEXT50, Telefon TEXT20,
+// Epostadress EPOST. Every case below was checked with xmllint against it.
+describe('findMissingCompanyData: the contact as Skatteverket\'s schema takes it', () => {
+  const refusedFields = (contact: Partial<AGICompanyData>) => findMissingCompanyData({ ...company, ...contact })?.missingFields ?? []
+
+  it('takes a name of 50 characters, å, ä and ö included, and refuses one of 51', () => {
+    expect(refusedFields({ contactName: 'Åsa Öberg-Ängström ' + 'x'.repeat(31) })).toEqual([])
+    expect(refusedFields({ contactName: 'Åsa Öberg-Ängström ' + 'x'.repeat(32) })).toEqual(['kontaktperson (namn)'])
+  })
+
+  it('counts characters as the schema does, not UTF-16 code units', () => {
+    expect(refusedFields({ contactName: '\u{1F600}'.repeat(50) })).toEqual([])
+    expect(refusedFields({ contactName: '\u{1F600}'.repeat(51) })).toEqual(['kontaktperson (namn)'])
+  })
+
+  it('refuses < and > in the name and the phone, and takes &', () => {
+    expect(refusedFields({ contactName: 'Anna <Admin>' })).toEqual(['kontaktperson (namn)'])
+    expect(refusedFields({ contactPhone: '070>1234567' })).toEqual(['telefon'])
+    expect(refusedFields({ contactName: 'Anna & Bo' })).toEqual([])
+  })
+
+  it('takes a phone of 20 characters and refuses one of 21', () => {
+    expect(refusedFields({ contactPhone: '+46 70-123 45 67 891' })).toEqual([])
+    expect(refusedFields({ contactPhone: '+46 70-123 45 67 8912' })).toEqual(['telefon'])
+  })
+
+  it.each([
+    "o'neil+agi@sub.test-domain.se",
+    'ANNA_K@TEST.SE',
+    'a@b.c',
+    'a'.repeat(246) + '@test.se',
+  ])('takes the e-mail %s', (contactEmail) => {
+    expect(refusedFields({ contactEmail })).toEqual([])
+  })
+
+  it.each([
+    ['å, ä or ö', 'anna.karin@företaget.se'],
+    ['a space', 'anna karin@test.se'],
+    ['no dot in the domain', 'anna@test'],
+    ['two dots in a row', 'anna..k@test.se'],
+    ['a dot at the end', 'anna@test.se.'],
+    ['a plus in the domain', 'anna@te+st.se'],
+    ['fewer than 5 characters', 'a@b.'],
+    ['more than 254 characters', 'a'.repeat(247) + '@test.se'],
+  ])('refuses an e-mail with %s', (_case, contactEmail) => {
+    expect(refusedFields({ contactEmail })).toEqual(['e-post'])
+  })
+
+  it('names a refused value as missing and invalid, with words that say what is wrong', () => {
+    const gap = findMissingCompanyData({ ...company, contactName: 'x'.repeat(53), contactEmail: 'anna.karin@företaget.se', contactPhone: '' })
+    expect(gap?.missingFields).toEqual(['kontaktperson (namn)', 'telefon', 'e-post'])
+    expect(gap?.toRefusalDetails()).toEqual({
+      missing_fields: ['kontaktperson (namn)', 'telefon', 'e-post'],
+      invalid_fields: ['kontaktperson (namn)', 'e-post'],
+      message: gap?.message,
+      reason: 'company_data_missing',
+    })
+    expect(gap?.message).toBe(
+      'Namnet på kontaktpersonen tas inte emot av Skatteverket: det får vara högst 50 tecken och inte innehålla < eller >. ' +
+        'Telefonnummer till kontaktpersonen saknas. ' +
+        'E-postadressen till kontaktpersonen tas inte emot av Skatteverket: den får bara innehålla bokstäverna a-z (inte å, ä eller ö), ' +
+        'siffror, _, punkt och bindestreck, före @ även plus och apostrof, och vara högst 254 tecken. ' +
+        'Kontaktpersonen fylls i under Inställningar → Moms och skatt → Kontaktperson för skatteärenden.',
+    )
+  })
+
+  it('stops generation before any XML is written', () => {
+    expect(() => generateAGIXml({ ...company, contactPhone: '070-123 45 67, växel 08-123 456' }, employees, totals)).toThrow(
+      AGIIncompleteDataError,
+    )
+  })
+})
+
+describe('generateAGIXml: a negative tax is refused, never written to FK001 or FK497', () => {
+  const withTax = (specificationNumber: number, taxWithheld: number): AGIEmployeeData => ({
+    ...employees[0],
+    specificationNumber,
+    taxWithheld,
+  })
+
+  it('names every IU with a negative tax by its specifikationsnummer', () => {
+    try {
+      generateAGIXml(company, [withTax(1, 12000), withTax(2, -600), withTax(3, -45.9)], { ...totals, totalTax: 11355 })
+      throw new Error('should have thrown')
+    } catch (err) {
+      expect(err).toBeInstanceOf(AGIIncompleteDataError)
+      const refusal = err as AGIIncompleteDataError
+      expect(refusal.missingFields).toEqual(['avdragen skatt'])
+      // The quotes are Skatteverket's own (Rätta en arbetsgivardeklaration,
+      // "Så gör du om du har betalat ut för mycket ersättning" and Återkrav).
+      expect(refusal.message).toBe(
+        'Avdragen skatt kan inte vara negativ i arbetsgivardeklarationen (ruta 001), men lönekörningen har negativ skatt ' +
+          'för specifikationsnummer 2 (-600 kr), specifikationsnummer 3 (-45 kr). ' +
+          'Skatteverket: "Ett redovisat skatteavdrag kan aldrig betalas tillbaka från Skatteverket." ' +
+          'Skatt som redan dragits tillgodoförs i stället den anställda vid beslutet om slutlig skatt. ' +
+          'Har en tidigare månad fått för mycket lön kan du "kvitta löneskulden, genom att minska en senare månads löneutbetalning, ' +
+          'eller kräva tillbaka bruttoersättningen från den anställda". ' +
+          'Vid återkrav rättar du arbetsgivardeklarationen för den månaden: "Du ska göra rättelsen för den redovisningsperiod som den ' +
+          'felaktiga utbetalningen gjordes. Du ska bara rätta redovisad ersättning. Skatteavdraget ska inte ändras." ' +
+          'Ändra lönekörningen så att skatten inte blir negativ (rätta körningen om den redan är bokförd) och skapa deklarationen igen.',
+      )
+    }
+  })
+
+  it('refuses a negative FK497 even when no IU names it', () => {
+    expect(() => generateAGIXml(company, [withTax(1, 0)], { ...totals, totalTax: -600 })).toThrow(
+      /negativ skatt för hela lönekörningen \(-600 kr\)/,
+    )
+  })
+
+  it('writes 0 for less than a krona below zero: öretal bortfaller', () => {
+    const xml = generateAGIXml(company, [withTax(1, -0.5)], { ...totals, totalTax: 0 })
+    expect(xml).toContain('<gem:AvdrPrelSkatt faltkod="001">0</gem:AvdrPrelSkatt>')
+    expect(xml).not.toContain('>-')
+  })
+
+  it('leaves a borttag alone: it carries no FK001', () => {
+    const xml = generateAGIXml(company, [withTax(1, 12000), { ...withTax(2, -600), removed: true }], { ...totals, totalTax: 12000 })
+    expect(xml).toContain('<gem:Borttag faltkod="205">1</gem:Borttag>')
+    expect(xml).not.toContain('>-')
   })
 })
 
@@ -974,5 +1116,200 @@ describe('generateAGIXml: nolldeklaration (HU-only, no IU)', () => {
     expect(() =>
       generateAGIXml({ ...company, orgNumber: '' }, [], zeroTotals),
     ).toThrow(AGIIncompleteDataError)
+  })
+})
+
+// ============================================================
+// Individuppgifter on file: a correction withdraws what it no longer repeats
+// (Teknisk beskrivning 1.1.18.2, 9.1 and 9.2)
+// ============================================================
+
+describe('individuppgifter on file and their borttagsuppgift (TB 1.1.18.2, 9.2)', () => {
+  const EMP1 = '199001011234'
+  const EMP2 = '198506159876'
+  const emp3: AGIEmployeeData = {
+    personnummer: 'emp3_encrypted',
+    specificationNumber: 3,
+    grossSalary: 20000,
+    taxWithheld: 4000,
+    avgifterBasis: 20000,
+  }
+
+  function iuBlocks(xml: string): string[] {
+    return xml.split('<gem:IU>').slice(1).map((b) => b.split('</gem:IU>')[0])
+  }
+
+  /** The XML elements of an IU block, in order, without the wrapping groups. */
+  function fieldsOf(iu: string): string[] {
+    return [...iu.matchAll(/<gem:(\w+) faltkod="(\d+)">/g)].map(([, , fk]) => fk)
+  }
+
+  // The period's filed declaration: two IUs, the first ones Accounted sent.
+  const filedXml = generateAGIXml(company, employees, totals)
+  const filedRow = { status: 'submitted', xml_content: filedXml }
+
+  it('reads every IU of a declaration: FK215, FK570 and whether it is a borttag', () => {
+    const xml = generateAGIXml(company, [employees[0], { ...employees[1], removed: true }], totals)
+    expect(individuppgiftIdentities(xml)).toEqual([
+      { betalningsmottagarId: EMP1, specificationNumber: 1, borttag: false },
+      { betalningsmottagarId: EMP2, specificationNumber: 2, borttag: true },
+    ])
+  })
+
+  it('reads only what sits inside an IU: a frånvarouppgift names the payee outside one', () => {
+    const xml = generateAGIXml(
+      company,
+      [{ ...employees[0], absenceEvents: [{ date: '2026-04-03', type: 'vab', hours: 8, specifikationsnummer: 7 }] }],
+      totals,
+    )
+    expect(xml).toContain('<gem:FranvaroSpecifikationsnummer faltkod="822">7</gem:FranvaroSpecifikationsnummer>')
+    expect(individuppgiftIdentities(xml)).toEqual([{ betalningsmottagarId: EMP1, specificationNumber: 1, borttag: false }])
+  })
+
+  it('keeps an IU no borttag could name, as read, so a correction refuses instead of leaving it on file', () => {
+    const xml = filedXml
+      .replace(`<gem:BetalningsmottagarId faltkod="215">${EMP1}<`, '<gem:BetalningsmottagarId faltkod="215">12345<')
+      .replace('<gem:Specifikationsnummer faltkod="570">2<', '<gem:Specifikationsnummer faltkod="570">0<')
+    expect(individuppgiftIdentities(xml)).toEqual([
+      { betalningsmottagarId: '', specificationNumber: 1, borttag: false },
+      { betalningsmottagarId: EMP2, specificationNumber: 0, borttag: false },
+    ])
+    const plan = planIndividuppgifter([employees[0]], filedIndividuppgifter({ status: 'accepted', xml_content: xml }))
+    expect(() => generateAGIXml(company, [employees[0]], totals, true, plan.withdrawn)).toThrow(AGIIncompleteDataError)
+  })
+
+  it('a filed declaration has every IU of its XML on file, its borttag IUs excepted', () => {
+    const withBorttag = generateAGIXml(company, [employees[0], { ...employees[1], removed: true }], totals)
+    expect(filedIndividuppgifter({ status: 'accepted', xml_content: withBorttag })).toEqual([
+      { betalningsmottagarId: EMP1, specificationNumber: 1 },
+    ])
+    expect(filedIndividuppgifter(filedRow)).toEqual([
+      { betalningsmottagarId: EMP1, specificationNumber: 1 },
+      { betalningsmottagarId: EMP2, specificationNumber: 2 },
+    ])
+  })
+
+  it('a period never filed has nothing on file: its first declaration withdraws nothing', () => {
+    expect(filedIndividuppgifter(null)).toEqual([])
+    expect(filedIndividuppgifter({ status: 'generated', xml_content: filedXml, individuppgifter: [] })).toEqual([])
+    expect(filedIndividuppgifter({ status: 'pending_signature', xml_content: filedXml })).toEqual([])
+    expect(filedIndividuppgifter({ status: 'submitted', xml_content: null })).toEqual([])
+  })
+
+  it('plans a correction: a repeated IU replaces its filed one, a filed IU no one repeats is withdrawn', () => {
+    const plan = planIndividuppgifter([employees[0], emp3], filedIndividuppgifter(filedRow))
+    expect(plan.replacesFiled).toEqual([true, false])
+    expect(plan.withdrawn).toEqual([{ betalningsmottagarId: EMP2, specificationNumber: 2 }])
+  })
+
+  it('withdraws the IU filed under a personnummer that has since changed, and files the new one as new', () => {
+    const renumbered = { ...employees[1], personnummer: 'emp3_encrypted' } // same FK570, another FK215
+    const plan = planIndividuppgifter([employees[0], renumbered], filedIndividuppgifter(filedRow))
+    expect(plan.replacesFiled).toEqual([true, false])
+    expect(plan.withdrawn).toEqual([{ betalningsmottagarId: EMP2, specificationNumber: 2 }])
+  })
+
+  it('does not withdraw twice what a removed employee already withdraws (FK205 on its own IU)', () => {
+    const plan = planIndividuppgifter([employees[0], { ...employees[1], removed: true }], filedIndividuppgifter(filedRow))
+    expect(plan.withdrawn).toEqual([])
+    expect(plan.replacesFiled).toEqual([true, true])
+  })
+
+  it('writes a borttagsuppgift for each withdrawn IU, after the IUs, with the identity it was filed with and nothing else (S_003)', () => {
+    const plan = planIndividuppgifter([employees[0]], filedIndividuppgifter(filedRow))
+    const xml = generateAGIXml(company, [employees[0]], totals, true, plan.withdrawn)
+    const blocks = iuBlocks(xml)
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0]).toContain(EMP1)
+    expect(blocks[0]).not.toContain('Borttag')
+    const borttag = blocks[1]
+    expect(fieldsOf(borttag)).toEqual(['201', '215', '006', '570', '205'])
+    expect(borttag).toContain(`<gem:BetalningsmottagarId faltkod="215">${EMP2}</gem:BetalningsmottagarId>`)
+    expect(borttag).toContain('<gem:Specifikationsnummer faltkod="570">2</gem:Specifikationsnummer>')
+    expect(borttag).toContain('<gem:RedovisningsPeriod faltkod="006">202604</gem:RedovisningsPeriod>')
+    expect(borttag).toContain('<gem:Borttag faltkod="205">1</gem:Borttag>')
+    // The borttag is read back as one: the next correction knows it withdrew it.
+    expect(individuppgiftIdentities(xml).map((iu) => iu.borttag)).toEqual([false, true])
+  })
+
+  it('withdraws every filed IU of a correction that declares no one, next to an HU at 0', () => {
+    const zero = { totalTax: 0, totalAvgifterBasis: 0, totalAvgifterAmount: 0, avgifterByCategory: {} }
+    const plan = planIndividuppgifter([], filedIndividuppgifter(filedRow))
+    const xml = generateAGIXml(company, [], zero, true, plan.withdrawn)
+    expect(xml).toContain('<gem:HU>')
+    expect(iuBlocks(xml).map(fieldsOf)).toEqual([
+      ['201', '215', '006', '570', '205'],
+      ['201', '215', '006', '570', '205'],
+    ])
+  })
+
+  it('refuses a withdrawn IU it cannot name exactly rather than send a borttag for the wrong one', () => {
+    expect(() =>
+      generateAGIXml(company, [], totals, true, [{ betalningsmottagarId: '1990', specificationNumber: 2 }]),
+    ).toThrow(AGIIncompleteDataError)
+    expect(() =>
+      generateAGIXml(company, [], totals, true, [{ betalningsmottagarId: EMP2, specificationNumber: 0 }]),
+    ).toThrow(AGIIncompleteDataError)
+  })
+
+  it('marks in the snapshot which IUs are on file, and appends the withdrawn ones, still without a personnummer', () => {
+    const plan = planIndividuppgifter([employees[0], emp3], filedIndividuppgifter(filedRow))
+    const snapshot = buildIndividuppgifterSnapshot([employees[0], emp3], plan)
+    expect(snapshot).toEqual([
+      { specificationNumber: 1, grossSalary: 40000, taxWithheld: 12000, avgifterBasis: 40000, removed: false, onFile: true },
+      { specificationNumber: 3, grossSalary: 20000, taxWithheld: 4000, avgifterBasis: 20000, removed: false },
+      { specificationNumber: 2, grossSalary: 0, taxWithheld: 0, avgifterBasis: 0, removed: true, onFile: true },
+    ])
+    const stored = JSON.stringify(snapshot)
+    expect(maskPersonnummerInText(stored)).toBe(stored)
+  })
+
+  it('an unfiled correction still knows what is on file: what it repeats and what it withdraws', () => {
+    // The correction took over the filed row: its XML and snapshot replace the filed ones.
+    const roster = [employees[0], emp3]
+    const plan = planIndividuppgifter(roster, filedIndividuppgifter(filedRow))
+    const correction = {
+      status: 'generated',
+      xml_content: generateAGIXml(company, roster, totals, true, plan.withdrawn),
+      individuppgifter: buildIndividuppgifterSnapshot(roster, plan),
+    }
+    // emp3 is new in the correction, so taking it out again withdraws nothing.
+    expect(filedIndividuppgifter(correction)).toEqual([
+      { betalningsmottagarId: EMP1, specificationNumber: 1 },
+      { betalningsmottagarId: EMP2, specificationNumber: 2 },
+    ])
+    // Regenerated as it stands, it says the same again.
+    const again = planIndividuppgifter(roster, filedIndividuppgifter(correction))
+    expect(again).toEqual(plan)
+    // emp2 put back on the run: it replaces its filed IU, and no borttag is left.
+    const back = planIndividuppgifter([...employees, emp3], filedIndividuppgifter(correction))
+    expect(back).toEqual({ replacesFiled: [true, true, false], withdrawn: [] })
+  })
+})
+
+describe('generateAGIXml: where the employee works (fält 245, 246, 060)', () => {
+  // SFL 26 kap. 19 a § första stycket 7; Fältlista 1.1.18.1; S_186, S_187.
+  const withWorkplace = (workplace: AGIEmployeeData['workplace'], removed = false): AGIEmployeeData[] => [
+    { ...employees[0], workplace, removed },
+  ]
+
+  it('states the one tjänsteställe street and ort together, escaped, and the arbetsställenummer', () => {
+    const xml = generateAGIXml(company, withWorkplace({ address: { street: 'Storgatan 1 & 3', city: 'Sundsvall' }, arbetsstallenummer: 4711 }), totals)
+    expect(xml).toContain('<gem:ArbetsplatsensGatuadress faltkod="245">Storgatan 1 &amp; 3</gem:ArbetsplatsensGatuadress>')
+    expect(xml).toContain('<gem:ArbetsplatsensOrt faltkod="246">Sundsvall</gem:ArbetsplatsensOrt>')
+    expect(xml).toContain('<gem:Arbetsstallenummer faltkod="060">4711</gem:Arbetsstallenummer>')
+  })
+
+  it('leaves the address out for several tjänsteställen or no answer, and states an arbetsställenummer 0', () => {
+    const xml = generateAGIXml(company, withWorkplace({ address: null, arbetsstallenummer: 0 }), totals)
+    expect(xml).not.toContain('Arbetsplatsens')
+    expect(xml).toContain('<gem:Arbetsstallenummer faltkod="060">0</gem:Arbetsstallenummer>')
+    expect(generateAGIXml(company, employees, totals)).not.toMatch(/Arbetsplatsens|Arbetsstallenummer/)
+  })
+
+  it('never puts them on a borttag', () => {
+    const xml = generateAGIXml(company, withWorkplace({ address: { street: 'Storgatan 1', city: 'Sundsvall' }, arbetsstallenummer: 1 }, true), totals)
+    expect(xml).toContain('<gem:Borttag faltkod="205">1</gem:Borttag>')
+    expect(xml).not.toMatch(/Arbetsplatsens|Arbetsstallenummer/)
   })
 })

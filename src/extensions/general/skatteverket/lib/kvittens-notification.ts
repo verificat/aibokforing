@@ -28,6 +28,7 @@ import { getEmailService } from '@/lib/email/service'
 import { createLogger } from '@/lib/logger'
 import { resolveMemberEmail } from '@/lib/notifications/member-email'
 import { escapeHtml } from '@/lib/email/user-text'
+import { isIsoDateShaped } from '@/lib/invariants'
 
 const log = createLogger('skv-kvittens-notification')
 
@@ -35,12 +36,61 @@ export interface KvittensNotificationInput {
   companyId: string
   /** The token-owning user: recipient candidate for the email. */
   userId: string
-  kind: 'vat' | 'agi'
-  /** Human-readable period, e.g. "2026-06" or "202606". */
+  /**
+   * vat and agi: the kvittens of a momsdeklaration or an AGI. income_tax: an
+   * INK2 or INK3 Skatteverket lists as "Deklaration inlämnad" through the
+   * Inkomstdeklaration 2-4 API, which answers no kvittensnummer.
+   */
+  kind: 'vat' | 'agi' | 'income_tax'
+  /** Human-readable period, e.g. "juni 2026", "2026-06" or "räkenskapsåret 2025". */
   period: string
-  kvittensnummer: string
+  /**
+   * Skatteverket's own name for the period (YYYYMM), given after the
+   * readable one when it differs from it.
+   */
+  redovisningsperiod?: string
+  /** Skatteverket's kvittensnummer; the line is left out when the answer carried none. */
+  kvittensnummer: string | null
+  /** When Skatteverket recorded the filing (an ISO 8601 instant, or a YYYY-MM-DD day), when known. */
+  filedAt?: string | null
   /** Dedup key for the notification log (e.g. declaration id or period key). */
   referenceId: string
+}
+
+const DECLARATION_WORDS: Record<KvittensNotificationInput['kind'], { label: string; labelLower: string }> = {
+  vat: { label: 'Momsdeklarationen', labelLower: 'momsdeklaration' },
+  agi: { label: 'Arbetsgivardeklarationen', labelLower: 'arbetsgivardeklaration' },
+  income_tax: { label: 'Inkomstdeklarationen', labelLower: 'inkomstdeklaration' },
+}
+
+const FILED_AT_FORMAT = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Europe/Stockholm',
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+})
+
+const FILED_ON_FORMAT = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'long',
+  day: 'numeric',
+})
+
+/**
+ * `2 juni 2026 kl. 14:30` in Swedish time, `2 juni 2026` for a day without a
+ * time (the income tax status's statusDatum), or null for nothing readable.
+ */
+function filedAtText(filedAt: string | null | undefined): string | null {
+  if (!filedAt) return null
+  if (isIsoDateShaped(filedAt)) {
+    const day = new Date(`${filedAt}T00:00:00Z`)
+    return Number.isNaN(day.getTime()) ? null : FILED_ON_FORMAT.format(day)
+  }
+  const at = new Date(filedAt)
+  return Number.isNaN(at.getTime()) ? null : FILED_AT_FORMAT.format(at)
 }
 
 export async function sendKvittensNotification(
@@ -94,20 +144,31 @@ export async function sendKvittensNotification(
       return { sent: false, reason: 'claim_failed' }
     }
 
-    const label = input.kind === 'vat' ? 'Momsdeklarationen' : 'Arbetsgivardeklarationen'
-    const labelLower = input.kind === 'vat' ? 'momsdeklarationen' : 'arbetsgivardeklarationen'
+    const { label, labelLower } = DECLARATION_WORDS[input.kind]
+    // The status read answers no kvittens, so none is said to be kept.
+    const closing =
+      input.kind === 'income_tax' ? 'Ingen åtgärd behövs.' : 'Ingen åtgärd behövs. Kvittensen finns sparad i Accounted.'
     const subject = `${label} för ${input.period} är inlämnad`
+    const period =
+      input.redovisningsperiod && input.redovisningsperiod !== input.period
+        ? `${input.period} (redovisningsperiod ${input.redovisningsperiod})`
+        : input.period
+    const filedAt = filedAtText(input.filedAt)
+    const facts = [
+      ...(input.kvittensnummer ? [{ label: 'Kvittensnummer', value: input.kvittensnummer }] : []),
+      ...(filedAt ? [{ label: 'Inlämnad', value: filedAt }] : []),
+    ]
     const text = [
-      `Din ${labelLower} för ${input.period} har signerats och lämnats in hos Skatteverket.`,
+      `Din ${labelLower} för ${period} har signerats och lämnats in hos Skatteverket.`,
       '',
-      `Kvittensnummer: ${input.kvittensnummer}`,
-      '',
-      'Ingen åtgärd behövs. Kvittensen finns sparad i Accounted.',
+      ...facts.map((fact) => `${fact.label}: ${fact.value}`),
+      ...(facts.length > 0 ? [''] : []),
+      closing,
     ].join('\n')
     const html = [
-      `<p>Din ${labelLower} för ${escapeHtml(input.period)} har signerats och lämnats in hos Skatteverket.</p>`,
-      `<p>Kvittensnummer: <strong>${escapeHtml(input.kvittensnummer)}</strong></p>`,
-      '<p>Ingen åtgärd behövs. Kvittensen finns sparad i Accounted.</p>',
+      `<p>Din ${labelLower} för ${escapeHtml(period)} har signerats och lämnats in hos Skatteverket.</p>`,
+      ...facts.map((fact) => `<p>${fact.label}: <strong>${escapeHtml(fact.value)}</strong></p>`),
+      `<p>${closing}</p>`,
     ].join('')
 
     let result: Awaited<ReturnType<typeof email.sendEmail>>
@@ -145,7 +206,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
  * uuid-shaped SHA-256 digest so the same kvittens always resolves to the
  * same claim row.
  */
-function toReferenceUuid(referenceId: string): string {
+export function toReferenceUuid(referenceId: string): string {
   if (UUID_PATTERN.test(referenceId)) return referenceId
   const hex = createHash('sha256').update(referenceId).digest('hex')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`

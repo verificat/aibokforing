@@ -1,5 +1,5 @@
 /**
- * The archive as folders (the Dokument tree, 2026-09-24): every document
+ * The archive as folders (2026-09-24): every document
  * type has one shelf, in a fixed order that reads from the rare and
  * long-lived (agreements, authority letters, corporate records) to the many
  * and routine (receipts, invoices, statements), then the booked documents
@@ -7,7 +7,7 @@
  * and nothing types them in the background), with the documents nobody
  * has typed yet last, where their question is visible.
  */
-import { DOC_TYPES } from '@/lib/documents/classify/taxonomy'
+import { CORPORATE_DOC_TYPES, DOC_TYPES } from '@/lib/documents/classify/taxonomy'
 
 export type FolderKey =
   | 'agreements'
@@ -17,6 +17,7 @@ export type FolderKey =
   | 'supplier_invoices'
   | 'customer_invoices'
   | 'bank_statements'
+  | 'payroll'
   | 'other'
   | 'booked'
   | 'untyped'
@@ -29,28 +30,30 @@ export const FOLDER_ORDER: readonly FolderKey[] = [
   'supplier_invoices',
   'customer_invoices',
   'bank_statements',
+  'payroll',
   'other',
   'booked',
   'untyped',
 ]
-
-/** A folder with at most this many documents opens on arrival; a bigger one is a heading until clicked. */
-export const OPEN_BY_DEFAULT_MAX = 12
 
 /** Which shelf a document sits on: a booked one with no type is a verifikat's underlag, not a question. */
 export function folderFor(docType: string | null | undefined, booked = false): FolderKey {
   if (!docType) return booked ? 'booked' : 'untyped'
   if (docType.startsWith('agreement.')) return 'agreements'
   if (docType.startsWith('registration.') || docType.startsWith('filing.') || docType.startsWith('decision.')) return 'authority'
-  if (docType.startsWith('minutes.') || docType === 'share_subscription_list' || docType === 'annual_report') return 'corporate'
+  if (docType.startsWith('minutes.') || (CORPORATE_DOC_TYPES as readonly string[]).includes(docType)) return 'corporate'
   if (docType === 'receipt') return 'receipts'
   if (docType === 'supplier_invoice' || docType === 'credit_note') return 'supplier_invoices'
   if (docType === 'customer_invoice') return 'customer_invoices'
   if (docType === 'bank_statement' || docType === 'tax_account_statement') return 'bank_statements'
+  if (docType === 'payslip') return 'payroll'
   return 'other'
 }
 
 export const isFolderKey = (value: string): value is FolderKey => (FOLDER_ORDER as readonly string[]).includes(value)
+
+/** Where a folder stands open. */
+export const folderHref = (key: FolderKey): string => `/arkiv?folder=${key}`
 
 /** A folder's count and type mix over the whole archive (arkiv_document_type_counts), not over a loaded page. */
 export interface FolderCount {
@@ -93,10 +96,4 @@ export function folderQuery(key: FolderKey): { mode: 'in' | 'not_in' | 'untyped'
   if (key === 'booked') return { mode: 'booked', types: null }
   if (key === 'other') return { mode: 'not_in', types: DOC_TYPES.filter((t) => folderFor(t) !== 'other') }
   return { mode: 'in', types: DOC_TYPES.filter((t) => folderFor(t) === key) }
-}
-
-/** Open on arrival: the untyped folder always (it asks something), the others when they are small. */
-export function openByDefault(key: FolderKey, count: number): boolean {
-  // Small folders open; a large untyped one is history still being read, not a pile to sort.
-  return count <= OPEN_BY_DEFAULT_MAX
 }
