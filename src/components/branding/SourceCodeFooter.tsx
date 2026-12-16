@@ -11,7 +11,8 @@ import { cn } from '@/lib/utils'
  * inside client pages (login); next-intl supports useTranslations in both.
  */
 
-const SOURCE_REPO_URL = 'https://github.com/erp-mafia/accounted'
+// AI Bokföring fork: link the source of the modified version we run (AGPL 13).
+const SOURCE_REPO_URL = 'https://github.com/verificat/aibokforing'
 
 export function SourceCodeFooter({ className }: { className?: string }) {
   const t = useTranslations('common')
