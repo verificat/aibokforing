@@ -4,4 +4,5 @@ export const ENABLED_EXTENSION_IDS: ReadonlySet<string> = new Set([
   'arcim-migration',
   'mcp-server',
   'aibokforing',
+  'email',
 ])

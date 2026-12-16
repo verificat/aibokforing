@@ -1,1 +1,1 @@
-{"$schema":"./src/extensions/extensions.schema.json","extensions":["arcim-migration","mcp-server","aibokforing"]}
+{"$schema":"./src/extensions/extensions.schema.json","extensions":["arcim-migration","mcp-server","aibokforing","email"]}
